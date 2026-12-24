@@ -4,8 +4,8 @@
 
 This user manual provides detailed usage instructions for Siada CLI, helping you make full use of this powerful AI workflow tool.
 
-Current stable release: **1.7.41**. See the [installation guide](./browser-installation.md)
-for versioned CLI and browser installation commands.
+See the [latest CLI release](https://github.com/liauto-siada/siada-cli/releases/latest)
+and the separate [browser installation guide](./browser-installation.md).
 
 ## Overview
 
@@ -1246,8 +1246,9 @@ If running `siada-cli` directly shows command not found:
 
 For installed commands, run `uv tool update-shell` if you installed with `uv tool`.
 After running an installer, open a new terminal so its PATH changes take effect.
-The browser companion uses `siada-browser setup`, or `siada-cli --browser-setup`.
-If setup reports HTTP 404, update Siada and retry. For a custom download source,
+The legacy `siada-browser setup` and `siada-cli --browser-setup` commands
+return HTTP 404 for CLI releases without browser assets. Follow the
+[browser installation guide](./browser-installation.md). For a custom download source,
 use `siada-browser setup --base-url <release-directory>`; the equivalent CLI option
 is `siada-cli --browser-setup --browser-base-url <release-directory>`.
 

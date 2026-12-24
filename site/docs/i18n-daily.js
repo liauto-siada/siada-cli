@@ -133,7 +133,7 @@ Object.assign(window.siadaDocsEnglish ??= {}, {
   "选择": "Choose the ",
   "主题。": " theme.",
   "在交互模式开启检查点；用": "Enable checkpoints in interactive mode; use ",
-  "安装浏览器协作组件，或检查连接。": "Install the browser collaboration components or check the connection.",
+  "检查已有浏览器代理的连接状态。": "Check the connection status of an installed browser proxy.",
   "检查或停止后台进程。": "Check or stop the background process.",
   "作为标准 ACP stdio 服务，由兼容客户端启动。": "Run as a standard ACP stdio service started by a compatible client.",
   "查看版本号或完整启动参数。": "View the version number or the full launch options.",

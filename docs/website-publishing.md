@@ -3,15 +3,22 @@
 The static showcase and user guide live in `site/`. GitHub Pages serves them at
 <https://liauto-siada.github.io/siada-cli/>.
 
-The Pages source is the root of the `gh-pages` branch. That branch contains only
-the website files, including `.nojekyll`; it does not contain the CLI source.
+In **Settings → Pages → Build and deployment → Source**, select **GitHub Actions**
+once before deploying. The [Deploy website workflow](../.github/workflows/pages.yml)
+publishes `site/` and the two `scripts/install-browser.*` files used by older
+extensions. Keep these URLs available when migrating from `gh-pages`.
 
 ## Preview
 
-From the repository root:
+From the repository root, render the site into a new temporary directory.
+The build replaces `__CLI_VERSION__` in HTML and JavaScript with the stable
+version, including both languages and the pinned installation command.
 
 ```bash
-python -m http.server 8765 --directory site --bind 127.0.0.1
+preview=$(mktemp -d)
+tag=$(gh api repos/liauto-siada/siada-cli/releases/latest --jq .tag_name)
+python3 scripts/build_website.py "$tag" "$preview/site"
+python3 -m http.server 8765 --directory "$preview/site" --bind 127.0.0.1
 ```
 
 Open <http://127.0.0.1:8765/>. The site uses relative links so the same pages work
@@ -54,18 +61,29 @@ when the visitor switches between Chinese and English.
 
 ## Publish an update
 
-Review and commit the website changes first. With authorization to publish:
+Merge changes to `site/`, the site builder, the two installer scripts or
+`pages.yml` into `main` to deploy. Each build reads the latest stable GitHub
+Release. To redeploy independently, select **Actions → Deploy website → Run
+workflow** on `main`, or run
 
 ```bash
-git subtree split --prefix=site HEAD
-git push github <commit-returned-by-subtree-split>:refs/heads/gh-pages
+gh workflow run pages.yml -R liauto-siada/siada-cli --ref main
 ```
 
-Use a normal push. If Git rejects it, inspect the existing `gh-pages` history
-before changing the publishing approach.
+## CLI releases
 
-In the repository's **Settings → Pages**, select **Deploy from a branch**,
-`gh-pages`, and `/ (root)`. GitHub runs the Pages build and deployment.
+Run **Publish to PyPI** on `main` with an existing tag such as `v1.7.43`.
+The tagged commit must belong to `main` and match the CLI version in
+`pyproject.toml`. Provide optional Markdown highlights in `notes` or leave
+them empty for generated release notes. Select `test` to upload only to
+TestPyPI. Leaving it unchecked publishes to production.
+
+After a successful production upload, the workflow creates a GitHub Release
+and calls **Deploy website** for stable versions. Alpha, beta and RC tags
+create prereleases and leave the site unchanged. Chrome extensions are
+distributed independently. If a release or deployment fails after upload,
+choose **Re-run failed jobs** to avoid uploading the same distribution again.
+You can also run **Deploy website** alone to retry a deployment.
 
 After deployment, check the homepage, all user-guide pages, language switching,
 and video playback at the public URL.

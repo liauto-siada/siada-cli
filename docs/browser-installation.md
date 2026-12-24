@@ -1,16 +1,23 @@
 # Browser installation and release
 
-The browser distribution consists of one ZIP per platform. It contains
+Install and update the Chrome extension through its own distribution channel.
+The extension and proxy versions can differ from the CLI version. Follow the
+extension instructions to start the proxy and check `siada-browser status`.
+For a local build, see [Source development](#source-development).
+
+## Legacy platform packages
+
+Older releases offered one ZIP per platform. Each contains
 Node.js 24.13.0 with its license, the proxy server and locked production
 dependencies, the web client, and the Chrome extension with redistribution
 notices. The Python wheel contains the terminal UI bundle and installer,
 but does not contain these browser binaries.
 
-The current stable release is [1.7.41](https://github.com/liauto-siada/siada-cli/releases/tag/v1.7.41). Platform packages are published with the
-CLI release on GitHub Releases. Builds check the bundled runtime and proxy;
-reload the extension and check its connection after installation.
+The following commands pin [1.7.41](https://github.com/liauto-siada/siada-cli/releases/tag/v1.7.41)
+and can replace a newer CLI. Only use them for releases with a browser manifest
+and ZIP files. The regular CLI release workflow publishes no browser assets.
 
-## Install a published version
+### Install a legacy version
 
 ```bash
 uv tool install --force --python python3.12 --with pip --default-index https://pypi.org/simple "siada-cli==1.7.41"
@@ -50,16 +57,14 @@ siada-browser start
 The UI and proxy share the installed Node runtime. Terminal-only users can
 install Node.js 24 LTS themselves. Startup does not download a runtime.
 
-## Update
+## Update the CLI
 
 ```bash
 uv tool upgrade siada-cli
-siada-browser setup
 ```
 
-Reload the extension in Chrome after setup. The installed extension directory
-remains fixed. The browser ZIP version matches the CLI version; component
-versions are internal metadata.
+Update the extension separately in Chrome. A CLI upgrade does not require
+changing its version.
 
 ## Source development
 
@@ -78,7 +83,7 @@ poetry run siada-browser setup chrome-acp
 Source installation uses npm to install production dependencies from the
 committed proxy lockfile and uses an existing Node runtime.
 
-## Build and publish
+## Legacy standalone packaging
 
 After building browser components:
 
@@ -104,6 +109,5 @@ Candidate packages can be served from an HTTPS directory containing
 siada-browser setup --base-url https://example.com/candidate
 ```
 
-Before publication, verify clean installation and Chrome connection on each
-supported platform. Publish the manifest and platform ZIPs together to the
-same GitHub Release as the corresponding CLI version.
+Use this workflow only for separately requested legacy packages. Verify clean
+installation and Chrome connection on each supported platform before publishing.

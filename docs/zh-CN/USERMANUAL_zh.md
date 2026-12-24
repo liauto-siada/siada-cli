@@ -4,8 +4,8 @@
 
 本用户手册提供了 Siada CLI 的详细使用指南，帮助您充分利用这个强大的 AI 工作流工具。
 
-当前正式版本：**1.7.41**。CLI 和浏览器组件的指定版本安装命令见
-[安装指南](./browser-installation_zh.md)。
+参阅 [CLI 最新正式版](https://github.com/liauto-siada/siada-cli/releases/latest)
+和独立的[浏览器安装指南](./browser-installation_zh.md)。
 
 ## 概述
 
@@ -1087,8 +1087,8 @@ deactivate
 
 通过 `uv tool` 安装的命令，可运行 `uv tool update-shell` 配置 PATH。
 运行安装脚本后，请打开新终端使 PATH 配置生效。
-浏览器配套组件的安装命令是 `siada-browser setup`，也可使用 `siada-cli --browser-setup`。
-如果 setup 提示 HTTP 404，请更新 Siada 后重试。使用自定义下载源时，可运行
+当 CLI Release 中没有浏览器附件时，旧版 `siada-browser setup` 或 `siada-cli --browser-setup`
+会返回 HTTP 404。请参阅[浏览器安装指南](./browser-installation_zh.md)。使用自定义下载源时，可运行
 `siada-browser setup --base-url <发布目录>`，或
 `siada-cli --browser-setup --browser-base-url <发布目录>`。
 

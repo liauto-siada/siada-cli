@@ -20,7 +20,7 @@
 
 > AI's value is not in replacing people, but in making room for creativity.
 
-**Browser collaboration:** the PyPI package includes the browser installer. Node.js, the proxy, and the Chrome extension are distributed as matching platform packages through GitHub Releases. The workflows below come from the browser collaboration demos. Feishu outputs require the relevant skills and authorization.
+**Browser collaboration** uses a separately distributed Chrome extension and a local proxy. The workflows below come from the browser collaboration demos. Feishu outputs require the relevant skills and authorization.
 
 The browser collaboration preview brings Siada into the page you are reading. Your current reading, browsing history, and recent actions provide context for understanding, organizing, and creating.
 
@@ -81,7 +81,7 @@ See [Browser collaboration preview](#browser-collaboration-preview) for the inte
 | Package manager | [uv](https://docs.astral.sh/uv/) |
 | Model access | A configured provider account or your own API key |
 
-The terminal UI uses Node.js 24 LTS. Install Node.js yourself for terminal-only use, or use the runtime installed by `siada-browser setup` with a published browser platform package. The launcher does not download Node.js on startup. Source development and browser builds also need npm and Bun.
+The terminal UI uses Node.js 24 LTS. Install Node.js if you do not already have a compatible runtime. The launcher does not download Node.js on startup. Source development and browser builds also need npm and Bun.
 
 ### Install
 
@@ -97,8 +97,7 @@ Or on **Windows (PowerShell)**:
 powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
 ```
 
-Install the latest stable release from PyPI with the same command on all platforms:
-The current stable release is [1.7.41](https://github.com/liauto-siada/siada-cli/releases/tag/v1.7.41).
+Install the [latest stable CLI release](https://github.com/liauto-siada/siada-cli/releases/latest) from PyPI on any supported platform.
 
 ```bash
 uv tool install --force --python python3.12 --compile --with pip --default-index https://pypi.org/simple siada-cli@latest
@@ -111,7 +110,6 @@ Verify the installed version:
 
 ```bash
 siada-cli --version
-# siada-cli 1.7.41
 ```
 
 ### Start a Task
@@ -188,13 +186,7 @@ Checkpoints are opt-in and are unavailable in non-interactive mode. See the [Use
 
 The preview connects a Chrome extension to a local proxy and the Siada ACP agent. ACP handles the agent conversation; MCP exposes browser tools for reading pages, navigating, capturing snapshots, and adding inline annotations. Browser actions and page snapshots can be reviewed in Trace.
 
-Browser platform packages contain Node.js, the proxy, its production dependencies, the web client, and the Chrome extension. Install the package matching your CLI version and platform with:
-
-```bash
-siada-browser setup
-```
-
-Load `~/.siada-cli/browser/extension` manually through `chrome://extensions`. The extension discovers the local connection token automatically; remote connections require manual settings. Sign in from Chrome with API Key or Free Trial. After `uv tool upgrade siada-cli`, run `siada-browser setup` again and reload the extension in Chrome. See [Browser installation](./docs/browser-installation.md) for one-command installation on Linux/macOS and Windows, source installation, and release details.
+Install and update the Chrome extension through its own distribution channel. Check that it is enabled at `chrome://extensions`. The extension discovers the local connection token automatically. Remote connections require manual settings. Sign in from Chrome with API Key or Free Trial. See [Browser installation](./docs/browser-installation.md) for proxy setup and source builds.
 
 ## Development
 

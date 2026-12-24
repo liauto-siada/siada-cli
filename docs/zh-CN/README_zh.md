@@ -20,7 +20,7 @@
 
 > AI 的价值不是取代，而是营造创造的环境。
 
-**浏览器协作：** PyPI 包包含浏览器安装器；配套 Node.js、代理和 Chrome 扩展通过 GitHub Releases 的对应版本平台包分发。以下工作流来自浏览器协作演示；生成飞书产物需要相关技能与授权。
+**浏览器协作**使用独立分发的 Chrome 扩展和本机代理。以下工作流来自浏览器协作演示。生成飞书产物需要相关技能与授权。
 
 浏览器协作预览让 Siada 进入你正在阅读的页面。当前阅读、浏览历史与即时动作都能成为上下文，一起理解、整理，让眼前的信息继续成为作品。
 
@@ -81,7 +81,7 @@
 | 包管理工具 | [uv](https://docs.astral.sh/uv/) |
 | 模型访问 | 已配置的 Provider 账号或自己的 API Key |
 
-终端界面使用 Node.js 24 LTS。仅使用终端时请自行安装 Node.js；也可复用 `siada-browser setup` 从已发布浏览器平台包安装的运行时。启动器不会在启动时下载 Node.js。源码开发与浏览器组件构建还需要 npm 和 Bun。
+终端界面使用 Node.js 24 LTS。没有兼容运行时时请自行安装。启动器不会在启动时下载 Node.js。源码开发与浏览器组件构建还需要 npm 和 Bun。
 
 ### 安装
 
@@ -97,8 +97,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
 ```
 
-从 PyPI 安装最新正式版本。各平台使用相同命令：
-当前正式版本为 [1.7.41](https://github.com/liauto-siada/siada-cli/releases/tag/v1.7.41)。
+各平台使用相同命令从 PyPI 安装 [CLI 最新正式版](https://github.com/liauto-siada/siada-cli/releases/latest)。
 
 ```bash
 uv tool install --force --python python3.12 --compile --with pip --default-index https://pypi.org/simple siada-cli@latest
@@ -111,7 +110,6 @@ uv tool update-shell
 
 ```bash
 siada-cli --version
-# siada-cli 1.7.41
 ```
 
 ### 开始一个任务
@@ -186,13 +184,7 @@ siada-cli --checkpointing
 
 预览通过本地代理连接 Chrome 扩展与 Siada ACP 智能体。ACP 处理智能体对话，MCP 提供网页读取、导航、快照与就地批注等浏览器工具。浏览器动作和页面快照可以在 Trace 中回看。
 
-浏览器平台包包含 Node.js、代理服务、生产依赖、网页客户端和 Chrome 扩展。安装与 CLI 版本及当前平台匹配的组件包：
-
-```bash
-siada-browser setup
-```
-
-在 `chrome://extensions` 中手动加载 `~/.siada-cli/browser/extension`。扩展会自动发现本机连接 token；远程连接需手动配置。在 Chrome 中选择 API Key 或 Free Trial 登录。执行 `uv tool upgrade siada-cli` 后，再运行 `siada-browser setup`，然后在 Chrome 中重新加载扩展。Linux/macOS 和 Windows 一键安装、源码安装与发布说明见[浏览器安装指南](./browser-installation_zh.md)。
+通过 Chrome 扩展的分发渠道单独安装和更新扩展，在 `chrome://extensions` 中确认已启用。扩展会自动发现本机连接 token，远程连接需手动配置。在 Chrome 中选择 API Key 或 Free Trial 登录。代理配置和源码构建见[浏览器安装指南](./browser-installation_zh.md)。
 
 ## 源码开发
 
