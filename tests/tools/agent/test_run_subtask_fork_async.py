@@ -305,7 +305,9 @@ class TestRunSubtaskToolFunction(unittest.IsolatedAsyncioTestCase):
         with patch(
             "siada.tools.agent.run_subtask.register_background_subtask",
             return_value="abc123",
-        ) as mock_register:
+        ) as mock_register, patch(
+            "siada.tools.agent.run_subtask.wait_for_background_launch", new=AsyncMock(),
+        ):
             result = await run_subtask.on_invoke_tool(
                 _make_tool_context(run_ctx),
                 '{"instruction": "do something", "async": true}',

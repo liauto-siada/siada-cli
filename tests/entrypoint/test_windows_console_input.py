@@ -60,6 +60,18 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual(self.decoder.key("\t", 9, 8), "\x1b[9;5u")
         self.assertEqual(self.decoder.key("\t", 9, 0x10), "\x1b[Z")
 
+    def test_no_mouse_keeps_raw_keyboard_resize_and_native_selection(self):
+        module = load_helper()
+        for original in (0, 0x7, 0x67, 0x267, 0xFFFF):
+            full = module.console_input_mode(original)
+            native = module.console_input_mode(original, mouse_tracking=False)
+            self.assertEqual(full, (original & ~0x267) | 0x98)
+            self.assertEqual(native & 0x10, 0)
+            self.assertEqual(native & 0x80, 0x80)
+            self.assertEqual(native & 0x8, 0x8)
+            self.assertEqual(native & 0x40, 0x40)
+            self.assertEqual(native & 0x7, 0)
+
 
 @unittest.skipUnless(sys.platform == "win32", "Windows console API")
 class NativeConsoleTests(unittest.TestCase):

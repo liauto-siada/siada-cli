@@ -1,5 +1,6 @@
 import React from 'react';
 import { PassThrough } from 'node:stream';
+import { EventEmitter } from 'node:events';
 import { render } from '@jrichman/ink';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ClientConfig } from '../src/types/index.js';
@@ -75,7 +76,7 @@ afterEach(() => {
 function ready() {
   state.startupComplete = true;
   state.connectionStatus = { connected: true, connecting: false, ready: true, error: undefined };
-  state.client = {};
+  state.client = Object.assign(new EventEmitter(), { adapter: new EventEmitter() });
   state.bannerInfo = { version: '0.0.0', workingDir: config.workingDir, agent: 'coder', provider: 'synthetic', model: config.model! };
 }
 
@@ -94,7 +95,7 @@ async function rerender(message?: string) {
 
 function expectSubmittedOnce(message: string) {
   expect(state.sendMessage).toHaveBeenCalledTimes(1);
-  expect(state.sendMessage).toHaveBeenCalledWith(message, undefined);
+  expect(state.sendMessage).toHaveBeenCalledWith(message, undefined, undefined);
 }
 
 describe('interactive initial message', () => {
@@ -126,7 +127,7 @@ describe('interactive initial message', () => {
     state.client = null;
     await rerender('你好');
     expect(state.sendMessage).not.toHaveBeenCalled();
-    state.client = {};
+    state.client = Object.assign(new EventEmitter(), { adapter: new EventEmitter() });
     await rerender('你好');
     expectSubmittedOnce('你好');
   });

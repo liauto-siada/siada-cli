@@ -26,13 +26,27 @@ logger = logging.getLogger(__name__)
 
 
 def replay_uncommitted_reminder(context: Any, input_items: list, field: str) -> bool:
-    """Retry an effective-context reminder before recomputing its trigger."""
+    """Retry a reminder once at this request's boundary, retaining its queue."""
     if getattr(context, "runtime_session", None) is None:
         return False
     pending = getattr(context, field, None)
     if not pending or not isinstance(input_items, list):
         return False
-    input_items.extend(copy.deepcopy(pending))
+    tail_start = 0
+    for index in range(len(input_items) - 1, -1, -1):
+        item = input_items[index]
+        if not isinstance(item, dict):
+            continue
+        item_type = item.get("type")
+        if item.get("role") == "tool" or (isinstance(item_type, str) and item_type.endswith("_call_output")):
+            tail_start = index + 1
+            break
+    for item in pending:
+        # Repeated hook dispatch must not append the same staged item twice.
+        # An older identical reminder before the latest result belongs to a
+        # different request and must not suppress this uncommitted delivery.
+        if item not in input_items[tail_start:]:
+            input_items.append(copy.deepcopy(item))
     return True
 
 

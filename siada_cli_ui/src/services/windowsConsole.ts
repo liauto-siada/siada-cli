@@ -69,9 +69,10 @@ export class WindowsConsoleInput {
   private failure: Error | undefined;
   private readonly onExit = () => this.stop();
 
-  private constructor(private python: string, private helper: string) {
+  private constructor(private python: string, private helper: string, mouseTracking: boolean) {
     this.child = spawn(python, [
       '-I', helper, '--parent-pid', String(process.pid), '--name', this.name,
+      ...(mouseTracking ? [] : ['--no-mouse']),
     ], {
       // libuv's Windows job kills ordinary children when Node is terminated.
       // Detach so the parent-process HANDLE can wake our restoration finally.
@@ -98,8 +99,8 @@ export class WindowsConsoleInput {
     process.once('exit', this.onExit);
   }
 
-  static async start(python: string, helper: string): Promise<WindowsConsoleInput> {
-    const input = new WindowsConsoleInput(python, helper);
+  static async start(python: string, helper: string, mouseTracking = true): Promise<WindowsConsoleInput> {
+    const input = new WindowsConsoleInput(python, helper, mouseTracking);
     try {
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => done(new Error('Native input startup timed out')), 5000);
@@ -188,13 +189,14 @@ export function getTerminalInput(): NodeJS.ReadStream {
 
 export async function initializeWindowsInput(
   pythonPath: string | undefined, helperPath: string, nativeConsole = false,
+  mouseTracking = true,
 ): Promise<void> {
   if (process.platform !== 'win32' || !nativeConsole || !process.stdin.isTTY ||
     !process.stdout.isTTY || process.env.WT_SESSION || process.env.TERM_PROGRAM) return;
   if (!pythonPath) throw new Error('Native console input requires a Python interpreter');
   // Never leave libuv polling the native console while ReadConsoleInput owns it.
   process.stdin.pause();
-  nativeInput = await WindowsConsoleInput.start(pythonPath, helperPath);
+  nativeInput = await WindowsConsoleInput.start(pythonPath, helperPath, mouseTracking);
   nativeInput.stream.on('error', error => {
     logger.error('Native Windows input failed', { error: error.message });
     process.exit(1);

@@ -37,6 +37,7 @@
 import React, { useState, useCallback, useRef, useEffect, useLayoutEffect, useMemo } from 'react';
 import { Box, Text, useStdout, type DOMElement } from '@jrichman/ink';
 import { githubTheme } from './theme.js';
+import { InputStatusBar } from './InputStatusBar.js';
 import { useThemeVersion } from '../../themes/index.js';
 import chalk from 'chalk';
 import { useCommandCompletion } from '../../hooks/useCommandCompletion.js';
@@ -54,6 +55,7 @@ import { EditorDialog, useEditorDialog } from '../EditorDialog/index.js';
 import { StatusBarDialog, StatusDialog, useStatusBarDialog, useStatusDialog } from '../StatusBarDialog/index.js';
 import { resolveEditorCommand } from '../../utils/editor.js';
 import { configManager } from '../../utils/config.js';
+import { formatTokenSpeed, formatTtftP90, type TokenSpeed } from '../../utils/tokenSpeed.js';
 import { writeFileSync, unlinkSync, mkdtempSync, readFileSync, rmdirSync } from 'fs';
 import { join } from 'path';
 import { tmpdir, homedir } from 'os';
@@ -61,6 +63,7 @@ import { spawnSync, execSync } from 'child_process';
 import { logger } from '../../utils/logger.js';
 import { Message } from '../../types/index.js';
 import { useKeypress, type Key } from '../../hooks/useKeypress.js';
+import { isConversationNavigationKey } from '../../utils/conversationNavigation.js';
 import type { CtrlCContext } from '../../hooks/useQuitShortcut.js';
 import type { SelectionSurface } from '../../utils/conversationSelection.js';
 import { DemoCompletionList } from '../layouts/DemoCompletionList.js';
@@ -125,6 +128,8 @@ export interface InputPromptWithWrapUseKPCProps {
   onTipChange?: (tip: string | null) => void;
   interactionActive?: boolean;
   onDemoFocusStatus?: () => void;
+  /** Let text input reclaim focus from the surrounding Todo preview. */
+  onDemoReturnFocus?: () => void;
   onDemoCompletion?: (content: React.ReactNode | null, dialog?: boolean, dialogHeight?: number) => void;
   selectionRootOverride?: React.RefObject<DOMElement | null>;
   demoPresentation?: boolean;
@@ -136,6 +141,8 @@ export interface InputPromptWithWrapUseKPCProps {
   onExport?: (filename: string) => void;
   placeholder?: string;
   disabled?: boolean;
+  /** Keep the editor, draft and status bar visible during temporary input locks. */
+  preserveLayoutWhenDisabled?: boolean;
   /**
    * Custom message to render when the input is `disabled`.
    * Defaults to "Waiting for response..." (the main agent is busy).
@@ -146,8 +153,10 @@ export interface InputPromptWithWrapUseKPCProps {
   disabledMessage?: string;
   focus?: boolean;
   maxLines?: number;
+  onInputRowsChange?: (rows: number) => void;
   /** Reserve history navigation bindings for the surrounding conversation view. */
   conversationNavigation?: boolean;
+  historyReading?: boolean;
   selectionSurface?: React.RefObject<SelectionSurface>;
   width?: number; // Terminal width for border
   cwd?: string; // Current working directory for @ completion
@@ -163,7 +172,7 @@ export interface InputPromptWithWrapUseKPCProps {
   // Esc while busy: interrupt the current run but KEEP the queue so the backend
   // flushes and runs the queued prompts one-by-one.
   onFlushQueueAndRun?: () => void;
-  // Up (with empty input + non-empty queue): after popping the queue back into
+  // Up (at the first input row + non-empty queue): after popping the queue back into
   // the input box, tell the backend to drop those pending injections.
   onCancelPendingQueue?: () => void;
   tokenUsage?: { // Token usage information
@@ -183,7 +192,10 @@ export interface InputPromptWithWrapUseKPCProps {
   subAgentItems?: import('../../hooks/useAcp/types.js').SubAgentItem[];
   onSubAgentSelect?: (id: string) => void;
   cacheStatus?: import('../../hooks/useAcp/types.js').CacheStatusData | null;
+  cacheHitRate?: number | null;
+  tokenSpeed?: TokenSpeed | null;
   workingDir?: string;
+  draftKey?: string;
 }
 
 export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps> = React.memo(({
@@ -193,15 +205,19 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
   onExport,
   placeholder = t('输入消息、/命令或 @文件路径…', 'Type your message, /command, or @path/to/file ...'),
   disabled = false,
+  preserveLayoutWhenDisabled = false,
   disabledMessage = t('等待回复…', 'Waiting for response...'),
   focus = true,
   maxLines = 20,
+  onInputRowsChange,
   conversationNavigation = false,
+  historyReading = false,
   selectionSurface,
   demoPresentation = false,
   fullStatusBar = false,
   interactionActive = true,
   onDemoFocusStatus,
+  onDemoReturnFocus,
   onDemoCompletion,
   onTipChange,
   selectionRootOverride,
@@ -226,7 +242,10 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
   subAgentItems = [],
   onSubAgentSelect,
   cacheStatus = null,
+  cacheHitRate,
+  tokenSpeed = null,
   workingDir,
+  draftKey = 'root',
 }) => {
   useThemeVersion(); // repaint on theme change (memo blocks prop-driven re-renders)
   const uiLanguage = useUiLanguage();
@@ -239,6 +258,7 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
   const { stdout } = useStdout();
   const terminalWidth = width ?? stdout?.columns ?? 80;
   const selectionRoot = useRef<DOMElement>(null);
+  const dialogSelectionRoot = useRef<DOMElement>(null);
   const selectionLines = useRef(new Map<number, DOMElement>());
 
   const editorDialog = useEditorDialog();
@@ -248,7 +268,7 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
   // ---- 状态栏辅助函数 ----
 
   // 格式化成本金额
-  const formatCost = (cny: number): string => `¥${cny.toFixed(4)}`;
+  const formatCost = (cny: number, decimals = 4): string => `¥${cny.toFixed(decimals)}`;
 
   // 格式化 token 数量（千分位）
   const formatTokenCount = (count: number): string => count.toLocaleString('en-US');
@@ -287,32 +307,14 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
     return getGitBranch(workingDir);
   }, [workingDir]);
 
-  // 构建可见的状态栏项列表——保持单色，按逻辑分组用 │ 分割线区分，
-  // 组内仍用双空格连接。分组：① model/balance ② 5 项成本 ③ hit_rate/cost_time ④ git/workspace
-  //
-  // 3 档自适应伸缩：宽度不够时按优先级逐组丢弃（① ④ 优先保留）：
-  //   档1（完整）：全部分组
-  //   档2：丢弃 ② 5 项成本明细 (in/out/cw/cr/cost)
-  //   档3：再丢弃 ③ hit_rate/cost_time
-  const GROUP_SEPARATOR = '  │  ';
-  const ITEM_SEPARATOR = '  ';
-
-  const measureWidth = (segs: { text: string; group: number }[]): number => {
-    let width = 0;
-    segs.forEach((seg, idx) => {
-      if (idx > 0) {
-        width += segs[idx - 1].group !== seg.group ? GROUP_SEPARATOR.length : ITEM_SEPARATOR.length;
-      }
-      width += seg.text.length;
-    });
-    return width;
-  };
-
+  // Groups: model/balance, cost, speed/TTFT, cache/timing, git/workspace.
+  // InputStatusBar owns column measurement and priority-based fitting.
   const statusBarParts = useMemo(() => {
     if (demoPresentation && !fullStatusBar) return { segments: [{ key: 'model', text: model || 'offline', group: 1 }], right: null };
     const parts: { key: string; text: string; group: number }[] = [];
     const visibleKeys = statusBarDialog.visibleItems;
     const cs = cacheStatus;
+    const hitRate = cacheHitRate === undefined ? cs?.accumulated_hit_rate : cacheHitRate;
     const tu = tokenUsage;
 
     const addIfVisible = (key: string, text: string | null, group: number) => {
@@ -336,30 +338,19 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
     addIfVisible('output_cost', cs ? `out:${formatCost(cs.accumulated_output_cost)}(${formatTokenCount(cs.accumulated_output)})` : null, 2);
     addIfVisible('cache_write_cost', cs ? `cw:${formatCost(cs.accumulated_cache_write_cost)}(${formatTokenCount(cs.accumulated_cache_write)})` : null, 2);
     addIfVisible('cache_read_cost', cs ? `cr:${formatCost(cs.accumulated_cache_read_cost)}(${formatTokenCount(cs.accumulated_cache_read)})` : null, 2);
-    addIfVisible('total_cost', cs ? `cost:${formatCost(cs.accumulated_total_cost)}(${formatTokenCount(cs.accumulated_input + cs.accumulated_output + cs.accumulated_cache_read + cs.accumulated_cache_write)})` : null, 2);
-    addIfVisible('hit_rate', (cs && cs.accumulated_hit_rate != null) ? `hit:${cs.accumulated_hit_rate.toFixed(2)}%` : null, 3);
-    addIfVisible('cost_time', cs ? formatDuration(cs.cost_time_seconds) : null, 3);
-    addIfVisible('git_branch', gitBranch ? `⎇ ${gitBranch}` : null, 4);
-    addIfVisible('workspace', workingDir ? formatWorkspace(workingDir) : null, 4);
+    addIfVisible('total_cost', cs ? `cost:${formatCost(cs.accumulated_total_cost, 1)}` : null, 2);
+    addIfVisible('token_speed', formatTokenSpeed(tokenSpeed?.session_id === sessionId ? tokenSpeed : null), 3);
+    addIfVisible('ttft_p90', formatTtftP90(tokenSpeed?.session_id === sessionId ? tokenSpeed : null), 3);
+    addIfVisible('hit_rate', hitRate != null ? `hit:${hitRate.toFixed(2)}%` : null, 4);
+    addIfVisible('cost_time', cs ? formatDuration(cs.cost_time_seconds) : null, 4);
+    addIfVisible('git_branch', gitBranch ? `⎇ ${gitBranch}` : null, 5);
+    addIfVisible('workspace', workingDir ? formatWorkspace(workingDir) : null, 5);
 
     // token_usage 单独处理（放在右侧）
     const rightText = visibleKeys.includes('token_usage') && tu?.message ? tu.message : null;
 
-    // 可用宽度：终端宽度减去左右 padding(各1) 和右侧文本占位
-    const available = Math.max(terminalWidth - 2 - (rightText ? rightText.length + 2 : 0), 0);
-
-    let segments = parts;
-    if (measureWidth(segments) > available) {
-      // 档2：丢弃 4 项成本明细 (in/out/cw/cr)，保留 cost 汇总
-      segments = segments.filter((seg) => seg.group !== 2 || seg.key === 'total_cost');
-    }
-    if (measureWidth(segments) > available) {
-      // 档3：再丢弃 hit_rate/cost_time (group 3)
-      segments = segments.filter((seg) => seg.group !== 3);
-    }
-
-    return { segments, right: rightText };
-  }, [model, reasoningEffort, thinkingEnabled, quotaUsage, cacheStatus, tokenUsage, gitBranch, workingDir, statusBarDialog.visibleItems, terminalWidth, demoPresentation, fullStatusBar]);
+    return { segments: parts, right: rightText };
+  }, [model, reasoningEffort, thinkingEnabled, quotaUsage, cacheStatus, cacheHitRate, tokenSpeed, sessionId, tokenUsage, gitBranch, workingDir, statusBarDialog.visibleItems, terminalWidth, demoPresentation, fullStatusBar]);
 
   const FRAME_PADDING_AND_BORDER = 4;
   const PROMPT_PREFIX_WIDTH = 2;
@@ -414,7 +405,7 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
       onTipChange?.(null);
     };
   }, [onTipChange]);
-  const showTip = useCallback((tip: string, duration = 2200) => {
+  const showTip = useCallback((tip: string, duration = 5000) => {
     if (!mounted.current) return;
     if (tipTimer.current) clearTimeout(tipTimer.current);
     onTipChange?.(tip);
@@ -445,10 +436,10 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
   const dispatch = useAppDispatch();
   const shellModeActive = appState.shellModeActive;
   const clipboard = useClipboard({
-    active: focus && !disabled && interactionActive && !editorDialog.isOpen &&
+    active: focus && !disabled && (interactionActive || !!onDemoReturnFocus) && !editorDialog.isOpen &&
       !statusBarDialog.isOpen && !statusDialog.isOpen && !languageDialogOpen &&
       !todoFocused && !subAgentFocused,
-    owner: `${sessionId ?? ''}\0${cwd}\0${buffer.text}\0${buffer.cursorRow}:${buffer.cursorCol}`,
+    owner: `${sessionId ?? ''}\0${draftKey}\0${cwd}\0${buffer.text}\0${buffer.cursorRow}:${buffer.cursorCol}`,
     onPaste: content => {
       if (content.kind === 'image') {
         const imageId = nextImageIdRef.current++;
@@ -471,8 +462,34 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
   });
   const clipboardStatusMessage = onTipChange ? '' : clipboard.message;
   useEffect(() => {
-    if (clipboard.message) showTip(clipboard.message, 5000);
+    if (clipboard.message) showTip(clipboard.message, 10000);
   }, [clipboard.message, showTip]);
+  const agentDrafts = useRef(new Map<string, {
+    text: string; pastedTexts: Map<number, string>; imagePaths: Map<number, string>;
+    nextPasteId: number; nextImageId: number; history: string[]; shellMode: boolean;
+  }>());
+  const previousDraftKey = useRef(draftKey);
+  useLayoutEffect(() => {
+    if (previousDraftKey.current === draftKey) return;
+    agentDrafts.current.set(previousDraftKey.current, {
+      text: buffer.text, pastedTexts: new Map(pastedTextsRef.current),
+      imagePaths: new Map(imagePathsRef.current), nextPasteId: nextPasteIdRef.current,
+      nextImageId: nextImageIdRef.current, history: [...historyRef.current], shellMode: shellModeActive,
+    });
+    const draft = agentDrafts.current.get(draftKey);
+    previousDraftKey.current = draftKey;
+    buffer.setText(draft?.text ?? '');
+    pastedTextsRef.current = new Map(draft?.pastedTexts);
+    imagePathsRef.current = new Map(draft?.imagePaths);
+    nextPasteIdRef.current = draft?.nextPasteId ?? 1;
+    nextImageIdRef.current = draft?.nextImageId ?? 1;
+    historyRef.current = [...(draft?.history ?? [])];
+    interruptedDraftRef.current = null;
+    clearedDraftTextRef.current = null;
+    setHistoryIndex(-1);
+    setTempInput('');
+    dispatch(setShellMode(draft?.shellMode ?? false));
+  }, [draftKey]);
 
   // Use ref to always access latest shellModeActive value
   const shellModeRef = useRef(shellModeActive);
@@ -817,11 +834,12 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
 
 
   useKeypress((key: Key) => {
+    if (historyReading && key.name === 'escape' && !showSuggestions &&
+        !editorDialog.isOpen && !statusBarDialog.isOpen && !statusDialog.isOpen && !languageDialogOpen) return;
     // Wheel input belongs to the viewport, not draft/history or clipboard state.
     if (key.name === 'wheelup' || key.name === 'wheeldown') return;
     // Reserve conversation scrolling before completion and history handle arrows.
-    if (conversationNavigation && key.ctrl && !key.alt && !key.shift && !key.cmd &&
-      (key.name === 'up' || key.name === 'down')) return;
+    if (conversationNavigation && isConversationNavigationKey(key)) return;
     if (key.name === 'mousemiddle' && !isClipboardPasteKey(key)) return;
     if (key.name === 'mouseright' && (key.ctrl || key.cmd || key.alt || key.shift)) return;
     if (!['mousemove', 'mouserelease', 'selectioncopy', 'selectionclear'].includes(key.name)) clipboard.onKey(key);
@@ -836,7 +854,15 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
       return;
     }
     if (editorDialog.isOpen || statusBarDialog.isOpen || statusDialog.isOpen || languageDialogOpen) return;
-    if (disabled || !focus || !interactionActive) return;
+    if (disabled || !focus) return;
+    const textInput = key.name === 'paste' || isClipboardPasteKey(key) ||
+      (key.insertable && !key.ctrl && !key.cmd && !key.alt);
+    if (!interactionActive) {
+      if (!onDemoReturnFocus || !textInput) return;
+      // Process this event after releasing focus so the first character is kept.
+      onDemoReturnFocus();
+    }
+    if (todoFocused && textInput) setTodoFocused(false);
     if (key.name === 'mouseright') {
       if (!showSuggestions) clipboard.pasteOnRightClick();
       return;
@@ -1018,20 +1044,21 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
       return;
     }
 
-    // ↑ with a non-empty queue and an empty input box: pull all queued prompts
-    // back into the input box (merged) for editing. Tell the backend to drop those
-    // pending injections so the pulled-back prompts are not also consumed
+    // At the first visual row, recall queued prompts before navigating history.
+    // Preserve the current draft after the recalled content. Tell the backend
+    // to drop pending injections so the recalled prompts are not also consumed
     // mid-turn / flushed as a new turn.
     if (
       key.name === 'up' &&
       !showSuggestions &&
-      buffer.text.trim() === '' &&
+      visualRow === 0 &&
       promptQueueStore.getLength() > 0
     ) {
       const drained = promptQueueStore.popAllEditable();
       if (drained.text) {
-        buffer.setText(drained.text);
+        buffer.setText(buffer.text ? `${drained.text}\n${buffer.text}` : drained.text);
       }
+      setHistoryIndex(-1);
       onCancelPendingQueue?.();
       return;
     }
@@ -1142,11 +1169,7 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
     if (key.name === 'right' && (key.alt || key.ctrl)) { buffer.moveCursor('wordRight'); return; }
     if (key.alt && key.name === 'b') { buffer.moveCursor('wordLeft');  return; }
     if (key.alt && key.name === 'f') { buffer.moveCursor('wordRight'); return; }
-    if (conversationNavigation && (
-      ['pageup', 'pagedown', 'mouseclick', 'wheelup', 'wheeldown'].includes(key.name) ||
-      (key.alt && ['up', 'down'].includes(key.name)) ||
-      (key.ctrl && ['g', 'end'].includes(key.name))
-    )) return;
+    if (conversationNavigation && key.name === 'mouseclick') return;
     if (key.name === 'up'    && !showSuggestions) { buffer.moveCursor('up');    return; }
     if (key.name === 'down'  && !showSuggestions) { buffer.moveCursor('down');  return; }
     if (key.name === 'left')  { buffer.moveCursor('left');  return; }
@@ -1158,7 +1181,7 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
       streak.lastAt = now;
       if (streak.count === 5 && buffer.text.length >= 12 && now - streak.shownAt > 12000) {
         streak.shownAt = now;
-        showTip(INPUT_TIPS.repeatedDelete, 3500);
+        showTip(INPUT_TIPS.repeatedDelete, 7000);
       }
       // If cursor is immediately after a paste or image placeholder, delete the whole token
       const beforeCursor = buffer.text.slice(0, cursorOffset);
@@ -1224,7 +1247,7 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
     if (key.insertable && key.sequence && !key.ctrl && !key.alt) {
       buffer.insert(key.sequence);
     }
-  }, { isActive: focus && !disabled && interactionActive });
+  }, { isActive: focus && !disabled && (interactionActive || !!onDemoReturnFocus) });
 
 
   const selectLanguage = useCallback((language: UiLanguage) => {
@@ -1262,7 +1285,7 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
   }, [demoCompletion, onDemoCompletion]);
   useEffect(() => () => onDemoCompletion?.(null), [onDemoCompletion]);
 
-  const borderColor = disabled 
+  const borderColor = disabled && !preserveLayoutWhenDisabled
     ? githubTheme.border.disabled
     : (focus ? demoPresentation && !interactionActive ? '#8aa8c8'
       : githubTheme.border.focused : githubTheme.border.default);
@@ -1282,8 +1305,9 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
         cpSlice(buffer.lines[row] ?? '', 0, column).length;
       fragments.set(node, { start, end: start + (buffer.visualLines[visualIndex]?.length ?? 0) });
     }
-    selectionSurface.current.root = selectionRootOverride?.current ?? selectionRoot.current;
-    selectionSurface.current.source = { text: buffer.text, fragments };
+    const dialogRoot = !demoPresentation ? dialogSelectionRoot.current : null;
+    selectionSurface.current.root = dialogRoot ?? selectionRootOverride?.current ?? selectionRoot.current;
+    selectionSurface.current.source = dialogRoot ? undefined : { text: buffer.text, fragments };
     selectionSurface.current.onUpdate?.();
   });
   useEffect(() => () => {
@@ -1293,7 +1317,11 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
     selectionSurface.current.onUpdate?.();
   }, [selectionSurface]);
 
-  if (disabled) {
+  useLayoutEffect(() => {
+    onInputRowsChange?.(buffer.visualLines.length);
+  }, [onInputRowsChange, buffer.visualLines.length]);
+
+  if (disabled && !preserveLayoutWhenDisabled) {
     return (
       <Box ref={selectionRoot} flexDirection="column" flexShrink={0} opaque>
         <Box userSelect="none"><ShellModeIndicator active={shellModeActive} cwd={cwd} /></Box>
@@ -1338,7 +1366,7 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
         >
           <Box userSelect="none"><Text color={githubTheme.input.prompt}>{promptChar}</Text></Box>
           <Box userSelect="none" flexGrow={1} flexDirection="column">
-            {focus ? (
+            {focus && !disabled ? (
               <Text>
                 {chalk.inverse(' ')}
                 <Text color={githubTheme.input.placeholder} wrap={conversationNavigation ? 'truncate-end' : 'wrap'}>
@@ -1355,22 +1383,9 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
 
         {/* Status bar — expanded 12-item display, grouped with │ dividers between groups */}
         {!editorDialog.isOpen && !statusBarDialog.isOpen && !statusDialog.isOpen && (clipboardStatusMessage || ((!showSuggestions || demoPresentation) && statusBarParts.segments.length > 0)) && (
-          <Box marginTop={0} paddingLeft={1} paddingRight={1} height={1} flexShrink={0}
-            overflow="hidden" flexDirection="row" justifyContent="space-between">
-            <Text color={clipboardStatusMessage ? 'yellow' : undefined} wrap="truncate-end">
-              {clipboardStatusMessage || statusBarParts.segments.map((seg, idx) => (
-                <Text key={seg.key}>
-                  {idx > 0 && (seg.group !== statusBarParts.segments[idx - 1].group ? '  │  ' : '  ')}
-                  {seg.text}
-                </Text>
-              ))}
-            </Text>
-            {!clipboardStatusMessage && statusBarParts.right && (
-              <Text color="cyan" dimColor>
-                {statusBarParts.right}
-              </Text>
-            )}
-          </Box>
+          clipboardStatusMessage
+            ? <Box height={1} paddingX={1} flexShrink={0}><Text color="yellow" wrap="truncate-end">{clipboardStatusMessage}</Text></Box>
+            : <InputStatusBar width={terminalWidth} segments={statusBarParts.segments} right={statusBarParts.right} />
         )}
 
         {/* Todo display — shown below input when todos exist */}
@@ -1444,7 +1459,7 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
                 }
 
                 const cursorVisualRow = cursorVisualRowAbsolute - scrollVisualRow;
-                const isOnCursorLine = focus && visualIdxInRenderedSet === cursorVisualRow;
+                const isOnCursorLine = focus && !disabled && visualIdxInRenderedSet === cursorVisualRow;
 
                 const renderedLine: React.ReactNode[] = [];
 
@@ -1531,7 +1546,7 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
                         else selectionLines.current.delete(absoluteVisualIdx);
                       }}>
                     <CursorAwareText
-                      terminalCursorFocus={focus && isOnCursorLine}
+                      terminalCursorFocus={focus && !disabled && isOnCursorLine}
                       terminalCursorPosition={imePosition}
                     >
                       {renderedLine}
@@ -1549,22 +1564,9 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
 
       {/* Status bar — expanded 12-item display, grouped with │ dividers between groups */}
       {!editorDialog.isOpen && !statusBarDialog.isOpen && !statusDialog.isOpen && (clipboardStatusMessage || ((!showSuggestions || demoPresentation) && statusBarParts.segments.length > 0)) && (
-        <Box marginTop={0} paddingLeft={1} paddingRight={1} height={1} flexShrink={0}
-          overflow="hidden" flexDirection="row" justifyContent="space-between">
-          <Text color={clipboardStatusMessage ? 'yellow' : undefined} wrap="truncate-end">
-            {clipboardStatusMessage || statusBarParts.segments.map((seg, idx) => (
-              <Text key={seg.key}>
-                {idx > 0 && (seg.group !== statusBarParts.segments[idx - 1].group ? '  │  ' : '  ')}
-                {seg.text}
-              </Text>
-            ))}
-          </Text>
-          {!clipboardStatusMessage && statusBarParts.right && (
-            <Text color="cyan" dimColor>
-              {statusBarParts.right}
-            </Text>
-          )}
-        </Box>
+        clipboardStatusMessage
+          ? <Box height={1} paddingX={1} flexShrink={0}><Text color="yellow" wrap="truncate-end">{clipboardStatusMessage}</Text></Box>
+          : <InputStatusBar width={terminalWidth} segments={statusBarParts.segments} right={statusBarParts.right} />
       )}
 
       {/* Todo display */}
@@ -1614,10 +1616,12 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
 
       {/* Editor Dialog */}
       {!demoPresentation && languageDialogOpen && (
-        <LanguageSelector onSelect={selectLanguage} onClose={closeLanguageDialog} />
+        <Box ref={dialogSelectionRoot} flexDirection="column">
+          <LanguageSelector onSelect={selectLanguage} onClose={closeLanguageDialog} />
+        </Box>
       )}
       {!demoPresentation && editorDialog.isOpen && (
-        <Box marginTop={1}>
+        <Box ref={dialogSelectionRoot} marginTop={1}>
           <EditorDialog
             currentEditor={editorDialog.currentEditor}
             onSelect={editorDialog.handleSelect}
@@ -1628,7 +1632,7 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
 
       {/* StatusBar Dialog */}
       {!demoPresentation && statusBarDialog.isOpen && (
-        <Box marginTop={1}>
+        <Box ref={dialogSelectionRoot} marginTop={1}>
           <StatusBarDialog
             visibleItems={statusBarDialog.visibleItems}
             onToggle={statusBarDialog.handleToggle}
@@ -1639,7 +1643,7 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
 
       {/* Status Dialog */}
       {!demoPresentation && statusDialog.isOpen && (
-        <Box marginTop={1}>
+        <Box ref={dialogSelectionRoot} marginTop={1}>
           <StatusDialog
             model={model}
             agent={agent}

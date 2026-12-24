@@ -2,6 +2,7 @@
 import { getUiLanguage } from '../i18n/index.js';
 export const COMMAND_DESCRIPTIONS: Readonly<Record<string, string>> = {
   status: '查看当前会话状态',
+  diff: '查看当前项目的 Git 变动（包含未跟踪文件）',
   goal: '设置或清除会话目标，并开始执行',
   btw: '临时提问，不影响主对话',
   compact: '压缩对话历史，减少上下文占用',

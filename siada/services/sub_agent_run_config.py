@@ -196,6 +196,8 @@ def build_sub_agent_run_config(
     context: CodeAgentContext,
     effort: Optional[str] = None,
     model: Optional[str] = None,
+    *,
+    use_sub_agent_defaults: bool = True,
 ) -> SubAgentRunConfig:
     """Build a RunConfig for a sub-agent launched from inside a tool call.
 
@@ -229,7 +231,9 @@ def build_sub_agent_run_config(
             "This function must be called from within a running agent tool."
         )
 
-    llm_config = resolve_sub_agent_llm_config(context)
+    llm_config = (
+        resolve_sub_agent_llm_config(context) if use_sub_agent_defaults else context.model_run_config
+    )
 
     if model and model != llm_config.model_name:
         override = _model_override_llm_config(model, llm_config)

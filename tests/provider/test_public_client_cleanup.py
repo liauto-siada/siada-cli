@@ -16,7 +16,8 @@ async def test_cancelled_cleanup_retries_only_unfinished_clients(monkeypatch, ki
     second = SimpleNamespace(close=AsyncMock())
     clients = iter([first, second])
     module = chat_completions if kind == "chat" else responses_transport
-    monkeypatch.setattr(module, "AsyncOpenAI", lambda **kwargs: next(clients))
+    client_type = "ChatCompletionsClient" if kind == "chat" else "AsyncOpenAI"
+    monkeypatch.setattr(module, client_type, lambda **kwargs: next(clients))
     factory = (chat_completions.DefaultChatClientFactory() if kind == "chat"
                else responses_transport.DefaultResponsesTransport())
     get_client = factory.get_client if kind == "chat" else factory._get_client

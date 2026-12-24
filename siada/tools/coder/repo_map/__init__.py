@@ -20,7 +20,7 @@ from .io import IO, SilentIO, FileIO
 from .token_counter import TokenCounterModel, OptimizedTokenCounterModel
 from .dump import dump
 from .special import filter_important_files, is_important
-from .waiting import Spinner, WaitingSpinner
+from .waiting import Spinner
 
 __all__ = [
     # Core classes
@@ -43,7 +43,6 @@ __all__ = [
     
     # Wait/progress indicators
     'Spinner',
-    'WaitingSpinner',
 ]
 
 # Version info

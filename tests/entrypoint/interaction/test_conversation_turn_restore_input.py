@@ -53,6 +53,28 @@ def _restore_notifications(sent_messages):
     ]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tail", [
+    {"role": "user", "content": "fix the bug"},
+    {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+])
+async def test_interrupt_note_is_persisted_as_hidden_system_reminder(tail):
+    from siada.support.message_classifier import format_native_items_for_display
+
+    turn, sent = _make_turn(history=[tail])
+
+    await turn.handle_interrupt(input_restored=False)
+
+    note = {
+        "role": "user",
+        "content": "<system-reminder>\nNote: This Conversation Was Interrupted By User\n</system-reminder>",
+    }
+    turn.session.openai_session.add_items.assert_awaited_once_with([note])
+    human_input = {"role": "user", "content": "fix the bug"}
+    assert format_native_items_for_display([human_input, note]) == [human_input]
+    assert sent == []
+
+
 class TestRestoreUnpersistedInput:
     """Ctrl+C before persistence restores the input to the input box."""
 

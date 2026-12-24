@@ -19,7 +19,8 @@ from typing import TYPE_CHECKING, List
 from agents import function_tool, RunContextWrapper
 from siada.foundation.code_agent_context import CodeAgentContext, RuntimeSource
 from siada.foundation.ipc_client import DaemonIPCClient
-from siada.foundation.logging import logger  # project logger → file, not console
+from siada.foundation.log_category import LogCategory
+from siada.foundation.logging import logger
 
 if TYPE_CHECKING:
     from siada.agent_hub.proactive.daemon import SiadaDaemon
@@ -242,6 +243,7 @@ def get_available_lark_tools(proactive: bool = False) -> List:
     logger.info(
         "Lark tools enabled: %s",
         [t.name for t in tools],
+        extra={"log_category": LogCategory.FILE_ONLY},
     )
     return tools
 

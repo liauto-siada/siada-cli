@@ -33,14 +33,14 @@ def budget_logs(baseline, monkeypatch, caplog):
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("strategy_type", [SummarizeWithHeaderCompaction, TurnPruneSummaryCompaction])
-async def test_full_responses_buffer_crosses_shared_threshold_but_usage_and_delta_do_not(
+async def test_full_recounts_use_shared_trigger_without_inflating_responses(
     baseline, monkeypatch, caplog, stream, native, strategy_type,
 ):
     session = baseline.session()
     context = baseline.context(session)
     counter = Mock(side_effect=[506_019, 10, 10])
     monkeypatch.setattr(estimator, "calculate_tokens", counter)
-    strategy = strategy_type()
+    strategy = strategy_type(recent_tokens=1)
     summary = [{"role": "user", "content": "synthetic compacted summary"}]
     implementation = AsyncMock(return_value=CompactionResult(messages=summary, summary="synthetic summary", compacted=True))
     monkeypatch.setattr(strategy, "_compact_impl", implementation)
@@ -55,18 +55,13 @@ async def test_full_responses_buffer_crosses_shared_threshold_but_usage_and_delt
     model.model = "glm-effective"
     model.supports_native_responses_items = native
     await run_default(baseline, session, model, stream=stream, context=context, input="synthetic sensitive input")
-    assert implementation.await_count == int(native)
+    implementation.assert_not_awaited()
     assert session.state.context_token_baseline.input_tokens == 200
     assert session.state.context_token_baseline.context_tokens == 220
-    if native:
-        assert model.requests[0]["input"] == summary
-        assert "tokens=759043 context_window=1000000 threshold=750000 remaining=240957 action=compact" in caplog.text
-        assert "comparison=unavailable reason=admitted_input_changed" in caplog.text
-    else:
-        assert "tokens=506029 context_window=1000000 threshold=750000 remaining=493971 action=skip" in caplog.text
+    assert "tokens=506029 context_window=1000000 threshold=750000 remaining=493971 action=skip" in caplog.text
     await run_default(baseline, session, model, stream=stream, context=context, input="continue")
     assert counter.call_count == 3
-    assert implementation.await_count == int(native)
+    implementation.assert_not_awaited()
     assert "delta_count=1 delta_tokens=10 total=230" in caplog.text
     assert "token_mode=delta_only" in caplog.text
     assert "request_budget_tokens=230 server_input_tokens=80" in caplog.text
@@ -77,13 +72,13 @@ async def test_full_responses_buffer_crosses_shared_threshold_but_usage_and_delt
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("native", [False, True])
-@pytest.mark.parametrize("pre_buffer", [20, 200, 220])
+@pytest.mark.parametrize("effective_budget", [20, 200, 220])
 async def test_response_comparison_uses_cache_inclusive_usage_without_recounting(
-    baseline, monkeypatch, caplog, stream, native, pre_buffer,
+    baseline, monkeypatch, caplog, stream, native, effective_budget,
 ):
     session = baseline.session()
     context = baseline.context(session)
-    counter = Mock(side_effect=[pre_buffer, 0])
+    counter = Mock(side_effect=[effective_budget, 0])
     monkeypatch.setattr(estimator, "calculate_tokens", counter)
     model = baseline.model(session, [[baseline.text("synthetic sensitive reply")]], usages=[
         Usage(requests=1, input_tokens=100, output_tokens=20, total_tokens=220,
@@ -92,7 +87,6 @@ async def test_response_comparison_uses_cache_inclusive_usage_without_recounting
     model.model = "glm-effective"
     model.supports_native_responses_items = native
     await run_default(baseline, session, model, stream=stream, context=context)
-    effective_budget = pre_buffer * 3 // 2 if native else pre_buffer
     assert counter.call_count == 2
     assert f"request_budget_tokens={effective_budget} server_input_tokens=200" in caplog.text
     assert "reported_input_tokens=100 cached_tokens=100" in caplog.text
@@ -117,7 +111,8 @@ async def test_compaction_outcome_logs_preserve_original_input(baseline, monkeyp
                 {"role": "user", "content": f"old turn {index}"},
                 {"role": "assistant", "content": "synthetic answer"},
             ])
-    monkeypatch.setattr(strategy, "_count_tokens", lambda *args: 0)
+    strategy.recent_tokens = 1
+    monkeypatch.setattr(strategy, "_count_tokens", lambda messages, *_: len(messages) * 10)
     error = RuntimeError("synthetic sensitive failure") if outcome == "failed" else asyncio.CancelledError()
     summary = AsyncMock(return_value=None, side_effect=error if outcome in {"failed", "cancelled"} else None)
     monkeypatch.setattr(strategy, "call_llm_to_compact", summary)

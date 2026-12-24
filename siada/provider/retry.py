@@ -33,6 +33,55 @@ _TRANSIENT_API_ERRORS = frozenset({
 })
 _UPSTREAM_AUTH_ERROR = "gateway cannot authenticate upstream services."
 _PREMATURE_CLOSE_MESSAGE = "connection prematurely closed during response"
+# A terminal ``response.failed`` event may arrive with an empty error object.
+# Retrying is safe only while the attempt is still uncommitted; replaying an
+# attempt that already exposed text or tool calls would duplicate user output.
+_UNSTRUCTURED_STREAM_FAILURE = "responses stream failed"
+_EMPTY_LENGTH_MESSAGES = frozenset({
+    "Chat Completions response terminated with finish_reason='length' "
+    "but produced no assistant text, tool call, or refusal.",
+    "Chat Completions stream terminated with finish_reason='length' "
+    "but produced no assistant text, tool call, or refusal.",
+})
+
+
+class InvalidModelToolCallError(ModelBehaviorError):
+    """A generated tool call cannot safely reach SDK execution."""
+
+
+def _validate_tool_call_ids(items: list[Any], model_name: str | None) -> None:
+    if model_name != "lpai-glm-5.3":
+        return
+    for item in items:
+        if _field(item, "type") == "function_call":
+            call_id = _field(item, "call_id")
+            if not isinstance(call_id, str) or not call_id.strip():
+                raise InvalidModelToolCallError(
+                    "lpai-glm-5.3 returned a tool call without a non-empty call ID."
+                )
+
+
+def _is_kv_transfer_error(error: Exception, model_name: str | None = None) -> bool:
+    """Recognize the inference backend's failed prefill/decode handoff."""
+    if model_name != "lpai-glm-5.3" or not isinstance(error, APIError):
+        return False
+    details = api_error_details(error)
+    if details.get("code") and details["code"] not in _TRANSIENT_API_ERRORS:
+        return False
+    if details.get("type") and details["type"] not in _TRANSIENT_API_ERRORS:
+        return False
+    body = error.body
+    if isinstance(body, dict) and isinstance(body.get("error"), dict):
+        body = body["error"]
+    message = body.get("message") if isinstance(body, dict) else body
+    if not isinstance(message, str):
+        message = error.message
+    message = message.strip().casefold()
+    return (
+        message.startswith("decode transfer failed")
+        and "kvtransfererror" in message
+        and "failed to get kvcache from prefill instance" in message
+    )
 
 
 class MissingFinalResponseError(ModelBehaviorError):
@@ -86,10 +135,18 @@ def api_error_details(error: Exception) -> dict[str, Any]:
     return details
 
 
-def is_retryable_model_error(error: Exception) -> bool:
+def is_retryable_model_error(error: Exception, model_name: str | None = None) -> bool:
     """Retry transient API failures as well as typed transport failures."""
     if isinstance(error, MissingFinalResponseError):
         return not error.output_exposed
+    if isinstance(error, InvalidModelToolCallError):
+        return True
+    if (
+        model_name == "lpai-glm-5.3"
+        and isinstance(error, ModelBehaviorError)
+        and str(error) in _EMPTY_LENGTH_MESSAGES
+    ):
+        return True
     from siada.provider.gemini.errors import GeminiRequestError
 
     if isinstance(error, GeminiRequestError):
@@ -111,6 +168,8 @@ def is_retryable_model_error(error: Exception) -> bool:
         return error.status_code in {403, 408, 409, 429} or error.status_code >= 500
     if not isinstance(error, APIError):
         return False
+    if _is_kv_transfer_error(error, model_name):
+        return True
     details = api_error_details(error)
     code = details.get("code")
     error_type = details.get("type")
@@ -120,7 +179,9 @@ def is_retryable_model_error(error: Exception) -> bool:
         return code in _TRANSIENT_API_ERRORS
     if error_type:
         return error_type in _TRANSIENT_API_ERRORS
-    return str(error).strip().casefold() == "unknown stream error"
+    return str(error).strip().casefold() in {
+        "unknown stream error", _UNSTRUCTURED_STREAM_FAILURE,
+    }
 
 
 def is_retryable_transport_error(error: Exception) -> bool:
@@ -187,8 +248,13 @@ def model_retry_scope(num_retries: int | None) -> Iterator[None]:
         _REQUEST_MAX_RETRIES.reset(token)
 
 
-async def _backoff(retry_index: int, error: Exception) -> None:
-    delay = 2**retry_index + random.uniform(0, 1)
+async def _backoff(
+    retry_index: int, error: Exception, model_name: str | None = None,
+) -> None:
+    # A failed inference worker needs time to recover; stagger concurrent
+    # agents rather than immediately hitting the same prefill instance.
+    base = 5 if _is_kv_transfer_error(error, model_name) else 1
+    delay = base * 2**retry_index + random.uniform(0, base)
     logger.warning(
         "Model request retry %s/%s after %s; delay=%.2fs; details=%r",
         retry_index + 1, _retry_limit(), type(error).__name__, delay,
@@ -198,17 +264,22 @@ async def _backoff(retry_index: int, error: Exception) -> None:
 
 
 async def retry_model_call(
-    call: Callable[..., Awaitable[_Result]], **kwargs: Any
+    call: Callable[..., Awaitable[_Result]],
+    *,
+    model_name: str | None = None,
+    **kwargs: Any,
 ) -> _Result:
     """Retry only the provider call; admission and input processing stay outside."""
     max_retries = _retry_limit()
     for attempt in range(max_retries + 1):
         try:
-            return await call(**kwargs)
+            response = await call(**kwargs)
+            _validate_tool_call_ids(_field(response, "output") or [], model_name)
+            return response
         except Exception as error:
-            if attempt == max_retries or not is_retryable_model_error(error):
+            if attempt == max_retries or not is_retryable_model_error(error, model_name):
                 raise
-            await _backoff(attempt, error)
+            await _backoff(attempt, error, model_name)
     raise AssertionError("Unreachable retry state")
 
 
@@ -306,6 +377,13 @@ async def retry_model_stream(
                     response.get("id") if isinstance(response, dict)
                     else getattr(response, "id", None)
                 ) or response_id
+                # Validate before exposing a tool event: SDK execution happens
+                # downstream, beyond this retry boundary. Never invent IDs or
+                # replay an attempt that has already exposed another tool.
+                if event_type in {"response.output_item.added", "response.output_item.done"}:
+                    _validate_tool_call_ids([_field(event, "item")], model_name)
+                elif event_type == "response.completed":
+                    _validate_tool_call_ids(_field(response, "output") or [], model_name)
                 # Explicit failures retain their own SDK error handling.
                 if event_type in {"response.completed", "response.incomplete", "response.failed"}:
                     terminal_seen = True
@@ -345,15 +423,20 @@ async def retry_model_stream(
                 )
             return
         except Exception as error:
-            if committed or attempt == max_retries or not is_retryable_model_error(error):
+            if committed or attempt == max_retries or not is_retryable_model_error(error, model_name):
                 raise
             retry_error = error
         finally:
             close = getattr(stream, "aclose", None)
-            if close is None:
-                close = getattr(stream, "close", None)
-            if callable(close):
+            if close is not None:
                 await close()
+            else:
+                # A factory that raises before its first yield leaves a
+                # synchronous generator; awaiting its close() would replace
+                # the original provider error with a TypeError.
+                close = getattr(stream, "close", None)
+                if callable(close):
+                    close()
         # Close the failed stream before waiting or opening another request.
         assert retry_error is not None
-        await _backoff(attempt, retry_error)
+        await _backoff(attempt, retry_error, model_name)

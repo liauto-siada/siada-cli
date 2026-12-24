@@ -43,6 +43,71 @@ launches. The bootstrap file captures failures before initialization.
 Existing processes retain their old paths until restarted; existing archives
 are preserved.
 
+## PTY command diagnostics
+
+On macOS and Linux, search the CLI log for `[run_cmd][pty-spawn]` when a
+terminal-backed command fails to start. Records identify the startup attempt
+with `id` and report `waiting`, `starting`, `started`, `aborted`, or `failed`.
+They include queue time (`wait_ms`), startup time (`spawn_ms`), the child `pid`,
+platform, and installed filelock, pexpect, and ptyprocess versions. Failures
+include an exception traceback; an aborted attempt reports `cancelled` or
+`timeout`. These records are available without enabling DEBUG.
+
+Only PTY startup is serialized; commands can still run concurrently. Queue time
+counts toward the command timeout. `[run_cmd][pty]` completion records include
+the command's exit code; a started process does not imply a successful command.
+Windows uses the existing subprocess/PowerShell paths and has no PTY startup
+records. Restart the backend from the updated installation to use the fix.
+Startup metadata does not include command arguments or environment values;
+review exception details before sharing logs.
+
+## Responses prompt-cache diagnostics
+
+To compare a real main request and `/goal` verification, restart the CLI from
+the updated checkout with `SIADA_RESPONSES_CACHE_DIAGNOSTICS=1`. This opt-in mode
+writes `[RESPONSES-CACHE]` records at INFO to the CLI log file only; DEBUG is not
+required. Unset the variable and restart to stop collecting these records.
+Each request includes one digest per input prefix, so long histories increase
+log size. Preserve the relevant rotated files after reproducing the issue.
+
+`[request]` fingerprints the actual HTTP body after OpenAI SDK serialization,
+model-name conversion and `extra_body` merging. Compare adjacent main/verifier
+records from the same conversation. The verifier's `sessionId` and task ID may
+carry a `-goalverify-<sequence>` suffix; include those records when filtering by
+the parent session identifier:
+
+- `instructions_sha256`: the complete instructions.
+- `tools_sha256`: complete ordered tool schemas; array order is significant.
+- `params_sha256`: all body parameters except `input` and `stream`, including
+  cache-routing fields. A mismatch here still needs investigation even if the
+  instructions and tools match.
+- `input_count` and `input_prefix_sha256`: if the main request has `N > 0` items,
+  compare its prefix array entry `N - 1` with the verifier's entry `N - 1`.
+  Matching entries mean the first `N` serialized items match, including IDs
+  and encrypted reasoning. The verifier's full `input_sha256` normally differs
+  because verification appends input. Prefix digests use the versioned chain
+  identified by `hash_version`; they are not plain SHA-256 of an input slice.
+
+`body_sha256` fingerprints the exact HTTP bytes. Other digests use canonical
+JSON with sorted object keys, preserving array order. They are not comparable
+with older request-assembly MD5 fingerprints. No instructions, tool schemas,
+conversation bodies, credentials or cache-key values are recorded by this mode.
+
+`diagnostic_id` joins `[request]`, `[http]` and `[response]` records. `attempt`
+distinguishes HTTP retries; `wire_uuid` joins gateway traces when supplied, and
+`upstream_request_id` records the HTTP `x-request-id` when available. Task ID,
+event type and a hashed sticky key help identify routing differences without
+changing them. `prompt_cache_key_sha256`, `user_sha256` and `gateway_user_sha256`
+compare the cache key, body user and gateway user without logging their values.
+Existing session, turn and agent identifiers remain in the log
+prefix. `[response]` records raw `reported_input_tokens`, `cached_tokens`, output,
+reasoning and total tokens before usage normalization. `input_tokens_total`
+is total minus output; missing counts remain `null`, not a claimed zero.
+
+These records prove client-to-gateway request equality, not gateway-to-provider
+equality or cache recovery. Confirm cache reads on the real response and, if
+necessary, compare gateway upstream payloads, deployments and cache-routing keys.
+
 Per-key input diagnostics, per-chunk ACP parsing, session updates, lifecycle deltas, token/cache status,
 sub-agent content, stdin writes, partial JSON buffering, screen-clear traces,
 cache status, and trajectory forwarding are DEBUG events.

@@ -119,8 +119,21 @@ class TestDMDisabled:
         )
         result = build_inbound_user_context_suffix(msg, include_conversation_info=False)
         assert result is not None
+        assert result.startswith("<system-reminder>\n")
+        assert result.endswith("\n</system-reminder>")
         assert "[System:" in result
         assert "Conversation info" not in result
+
+    def test_conversation_metadata_stays_outside_mention_reminder(self):
+        msg = _make_msg(has_any_mention=True)
+        result = build_inbound_user_context_suffix(msg)
+
+        metadata, opening, reminder = result.partition("<system-reminder>\n")
+        assert opening
+        assert _parse_block(metadata, "Conversation info")["message_id"] == msg.message_id
+        assert "Conversation info" not in reminder
+        assert "Feishu @-mention tags" in reminder
+        assert reminder.endswith("\n</system-reminder>")
 
 
 # ── Test 3: Group chat basics ─────────────────────────────────────────

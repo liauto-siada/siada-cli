@@ -14,10 +14,13 @@ from ...selection.model_features import uses_gpt6_scannable_writing_style
 _TEMPLATES_DIR = Path(__file__).parent / "templates"
 _SECTION_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _DIRECTIVE = re.compile(r"\{\{(include|value):([a-z0-9]+(?:[-_][a-z0-9]+)*)\}\}")
+_GPT62_MODEL_PATTERN = re.compile(
+    r"(?:^|[^a-z0-9])gpt[-_]?6[._]2[-_./\s]+(astra|sol)(?:$|[^a-z0-9])"
+)
 
 
 def _render_gpt6_template(template_name: str) -> str:
-    """Render one common section order with defaults, group and model overrides."""
+    """Render literal sections with defaults, group and model overrides."""
     specification = tomllib.loads((_TEMPLATES_DIR / "composition.toml").read_text(encoding="utf-8"))
     if template_name not in specification["models"]:
         raise ValueError(f"Unknown GPT-6 prompt template: {template_name}")
@@ -68,12 +71,17 @@ def _render_gpt6_template(template_name: str) -> str:
         return expanded
 
     composition = specification["composition"]
-    sections = [render_section(name) for name in composition["sections"]]
+    section_names = model.get("sections", group.get("sections", composition["sections"]))
+    if not isinstance(section_names, list):
+        raise ValueError(f"GPT-6 prompt sections must be a list: {template_name}")
+    sections = [render_section(name) for name in section_names]
     return "\n\n".join(section for section in sections if section) + composition["suffix"]
 
 
 def resolve_gpt6_template_name(model_name: str | None) -> str:
     lowered = str(model_name or "").lower()
+    if match := _GPT62_MODEL_PATTERN.search(lowered):
+        return f"gpt-6.2-{match.group(1)}"
     if re.search(r"(?:^|[^a-z0-9])gpt[-_]?6[._]1[-_./\s]+terra(?:$|[^a-z0-9])", lowered):
         return "gpt-6.1-terra"
     if re.search(r"(?:^|[^a-z0-9])gpt[-_]?6\.1[-_./\s]+sol(?:$|[^a-z0-9])", lowered):
@@ -83,7 +91,7 @@ def resolve_gpt6_template_name(model_name: str | None) -> str:
     return "gpt-6-astra"
 
 
-@lru_cache(maxsize=5)
+@lru_cache(maxsize=7)
 def load_gpt6_template(template_name: str) -> str:
     return _render_gpt6_template(template_name).strip()
 

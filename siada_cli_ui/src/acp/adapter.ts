@@ -645,6 +645,11 @@ export class SiadaACPAdapter extends EventEmitter {
       
       // Check if it's a valid ACP message (JSON-RPC 2.0)
       if (json.jsonrpc === '2.0' && json.method) {
+        if (json.method === 'context/agentResponse' || json.method === 'context/agentSnapshot'
+          || json.method === 'context/agentEntry' || json.method === 'context/cacheUsage') {
+          this.emit(json.method, json.params);
+          return true;
+        }
         logger.debug('✅ Parsed ACP JSON message', {
           component: 'Adapter',
           operation: 'tryParseACPJson',
@@ -722,12 +727,36 @@ export class SiadaACPAdapter extends EventEmitter {
           return true;
         }
 
-        if (json.method === 'ui/commandResult') {
+        if (json.method === 'ui/commandResult' || json.method === '_ui/commandResult') {
           logger.info('Received ui/commandResult', {
             component: 'Adapter', commandId: json.params?.commandId,
             command: json.params?.command,
           });
           this.emit('ui:commandResult', json.params);
+          return true;
+        }
+
+        if (json.method === 'ui/diffFileResult' || json.method === '_ui/diffFileResult') {
+          logger.info('Received ui/diffFileResult', {
+            component: 'Adapter', path: json.params?.path,
+          });
+          this.emit('ui:diffFileResult', json.params);
+          return true;
+        }
+
+        if (json.method === 'ui/diffRefreshResult' || json.method === '_ui/diffRefreshResult') {
+          logger.info('Received ui/diffRefreshResult', {
+            component: 'Adapter', requestId: json.params?.requestId,
+          });
+          this.emit('ui:diffRefreshResult', json.params);
+          return true;
+        }
+
+        if (json.method === 'ui/commitFilesResult' || json.method === '_ui/commitFilesResult') {
+          logger.info('Received ui/commitFilesResult', {
+            component: 'Adapter', commit: json.params?.commit,
+          });
+          this.emit('ui:commitFilesResult', json.params);
           return true;
         }
 
@@ -739,6 +768,19 @@ export class SiadaACPAdapter extends EventEmitter {
             enabled: json.params?.enabled,
           });
           this.emit('ui:memoryStatusChanged', json.params);
+          return true;
+        }
+
+        // Handle ui/modelChanged notifications (/model <name>). A model switch
+        // keeps the session and transcript, so clients only update the status
+        // bar instead of treating the reply as a session replacement.
+        if (json.method === 'ui/modelChanged' || json.method === '_ui/modelChanged') {
+          logger.info('Received ui/modelChanged notification', {
+            component: 'Adapter',
+            operation: 'tryParseACPJson',
+            model: json.params?.model,
+          });
+          this.emit('ui:modelChanged', json.params);
           return true;
         }
 
@@ -1199,6 +1241,7 @@ export class SiadaACPAdapter extends EventEmitter {
       }
 
       case 'input_ready':
+        this.emit('turn:end');
         // Handle input_ready - stop all animations
         if (metadata.animation_control === 'stop') {
           logger.info('🛑 Animation control: STOP (input ready)', {
@@ -1350,6 +1393,13 @@ export class SiadaACPAdapter extends EventEmitter {
     const requestId = logger.getContext().requestId || randomUUID();
     return logger.withContext({ requestId, sessionId: logger.getSessionId() }, () =>
       this.sendMessageWithContext(message, requestId));
+  }
+
+  async sendAgentRequest(params: Record<string, unknown>): Promise<void> {
+    if (!this.process || !this.isReady) throw new Error('Agent transport is not ready');
+    await this.writeInputToStdin(JSON.stringify({
+      jsonrpc: '2.0', method: 'agent/control', params,
+    }), { operation: 'agentControl', method: 'agent/control' });
   }
 
   private async sendMessageWithContext(message: ACPMessage, requestId: string): Promise<void> {
@@ -1790,6 +1840,9 @@ export class SiadaACPAdapter extends EventEmitter {
         // Handle token usage - emit event for UI to display
         this.handleTokenUsage(params);
         break;
+      case 'token_speed':
+        this.emit('tokenSpeed', params);
+        break;
       case 'banner_info':
         // Handle banner_info lifecycle event - emit for UI to process
         this.handleBannerInfo(params);
@@ -1805,6 +1858,7 @@ export class SiadaACPAdapter extends EventEmitter {
         }
         break;
       case 'input_ready':
+        this.emit('turn:end');
         // Handle input_ready - stop all animations
         if (params.animation_control === 'stop') {
           logger.info('🛑 Animation control: STOP (input ready) via lifecycle', {

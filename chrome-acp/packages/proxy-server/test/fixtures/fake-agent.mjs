@@ -9,12 +9,21 @@ const rl = readline.createInterface({ input: process.stdin });
 const GENERIC_DETAILS = "BadGatewayError: Error code: 502 LiteLLM Retried: 3 times";
 const steeringEnabled = process.argv.includes("--steering");
 const retentionEnabled = process.argv.includes("--retention");
+const modelOptionsEnabled = process.argv.includes("--model-options");
 const initializationDelay = process.argv.includes("--slow-init") ? 400 : 0;
 if (retentionEnabled && process.env.SIADA_RETENTION_TEST_LAUNCH_LOG) {
   appendFileSync(process.env.SIADA_RETENTION_TEST_LAUNCH_LOG, `${process.pid}\n`);
 }
 let heldPrompt = null;
 let ignoreCancellation = false;
+let currentModel = "local-model";
+
+function modelOptions(values) {
+  return [{
+    type: "select", id: "model", name: "Model", category: "model", currentValue: currentModel,
+    options: values.map(value => ({ value, name: value })),
+  }];
+}
 
 function reply(id, payload) {
   process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, ...payload }) + "\n");
@@ -48,7 +57,19 @@ rl.on("line", (line) => {
     return;
   }
   if (message.method === "session/new") {
-    reply(message.id, { result: { sessionId: retentionEnabled ? `session-${process.pid}` : "fake-session" } });
+    reply(message.id, { result: {
+      sessionId: retentionEnabled ? `session-${process.pid}` : "fake-session",
+      ...(modelOptionsEnabled ? { configOptions: modelOptions(["local-model"]) } : {}),
+    } });
+    return;
+  }
+  if (modelOptionsEnabled && message.method === "_session/model_options") {
+    reply(message.id, { result: { configOptions: modelOptions(["local-model", "gpt-6.2-sol"]) } });
+    return;
+  }
+  if (modelOptionsEnabled && message.method === "session/set_config_option") {
+    currentModel = message.params.value;
+    reply(message.id, { result: { configOptions: modelOptions(["local-model", "gpt-6.2-sol"]) } });
     return;
   }
   if (retentionEnabled && message.method === "session/load") {

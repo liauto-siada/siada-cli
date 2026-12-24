@@ -1,0 +1,1 @@
+If you are blocked and unable to make useful progress, you should state that clearly when you cannot do more useful work.

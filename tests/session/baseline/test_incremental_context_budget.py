@@ -169,8 +169,8 @@ async def test_server_usage_plus_delta_triggers_compaction_across_turns(baseline
     first_reply = baseline.text("first reply", "first").model_dump(exclude_none=True)
     assert session.state.context_token_baseline.items == model.requests[0]["input"] + [first_reply]
     await run_default(baseline, session, model, stream=stream, input="second")
-    assert model.requests[1]["input"] == summary
-    assert session.state.context_token_baseline.items == summary + [baseline.text("after compact", "second").model_dump(exclude_none=True)]
+    assert baseline.conversation_items(model.requests[1]["input"]) == summary
+    assert session.state.context_token_baseline.items == model.requests[1]["input"] + [baseline.text("after compact", "second").model_dump(exclude_none=True)]
     await run_default(baseline, session, model, stream=stream, input="third")
     assert attempts == [210, 1030, 75]
     strategy.compact.assert_awaited_once()

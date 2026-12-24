@@ -63,6 +63,9 @@ def test_load_history_over_real_acp_connection(tmp_path):
     """Exercise restored file history through the SDK wire used by Chrome."""
     session_id = "synthetic-history"
     storage = FileSession(session_id, tmp_path)
+    reasoning = {"type": "reasoning", "id": "synthetic-reasoning", "summary": [
+        {"type": "summary_text", "text": "I will inspect the code before editing."},
+    ], "encrypted_content": "synthetic-opaque-state"}
     items = [
         {"role": "user", "content": f"<user_input>{PAGE}Explain this page.</user_input>"},
         {"role": "user", "content": "<system-reminder>Hidden reminder</system-reminder>"},
@@ -81,7 +84,14 @@ def test_load_history_over_real_acp_connection(tmp_path):
             {"type": "output_text", "text": "Done."},
         ]},
     ]
+    items.insert(4, reasoning)
     asyncio.run(storage.add_items(items))
+    asyncio.run(storage.migrate_legacy_context(allow_history_only=True))
+    snapshot = storage.get_context_snapshot_sync()
+    storage.replace_context_items_sync(
+        [{"role": "system", "content": "Compacted model context"}],
+        expected_version=snapshot["context_version"],
+    )
     runner = SiadaTurnRunner(agent_name="test-agent")
     restored = FileSession(session_id, tmp_path)
     runner._sessions[session_id] = AcpRuntimeSession(
@@ -121,8 +131,9 @@ def test_load_history_over_real_acp_connection(tmp_path):
     asyncio.run(load())
     updates = [update for sid, update in recording.updates if sid == session_id]
     assert [update.session_update for update in updates] == [
-        "user_message_chunk", "agent_message_chunk", "tool_call", "tool_call", "agent_message_chunk",
+        "user_message_chunk", "agent_thought_chunk", "agent_message_chunk", "tool_call", "tool_call", "agent_message_chunk",
     ]
+    assert updates[1].content.text == "I will inspect the code before editing."
     assert [update.content.text for update in updates if update.session_update.endswith("message_chunk")] == [
         "Explain this page.", "I will check.", "Done.",
     ]
@@ -130,9 +141,13 @@ def test_load_history_over_real_acp_connection(tmp_path):
     assert [tool.tool_call_id for tool in tools] == ["synthetic-tool", "synthetic-patch"]
     assert tools[0].title == "run_cmd"
     assert tools[0].raw_input == {"command": "echo synthetic", "timeout": 20}
-    assert tools[1].raw_input == items[7]["operation"]
+    assert tools[1].raw_input == items[8]["operation"]
     assert all(tool.content is None and tool.raw_output is None for tool in tools)
     assert restored.get_history_items_sync() == storage.get_history_items_sync()
+    assert reasoning in restored.get_history_items_sync()
+    assert restored.get_context_snapshot_sync()["items"] == [
+        {"role": "system", "content": "Compacted model context"},
+    ]
 
 
 def test_tool_preview_without_metadata_has_unique_fallback_ids():

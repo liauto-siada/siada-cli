@@ -35,6 +35,7 @@ class Controller:
         self.slash_commands = slash_commands
         self.shell_mode = shell_mode
         self.session = session
+        self._inactive_sessions: dict[str, RunningSession] = {}
         self.last_keyboard_interrupt = None
         self._preload_complete = threading.Event()
         self._preload_thread = None
@@ -43,12 +44,19 @@ class Controller:
         self._bg_wakeup_registered_ids = set()
         self._effort_command_lock = threading.Lock()
         self._loop = None
+        self._agent_request_lock = threading.Lock()
+        self._early_agent_requests = deque()
         self._active_task = None
         self._exit_requested = False
         self._exit_reason = "normal"
         self._pending_commands: deque[CommandInput] = deque()
         self._commands_available = asyncio.Event()
         self._command_tasks: set[asyncio.Task[None]] = set()
+        self._diff_file_tasks: set[asyncio.Task[None]] = set()
+        self._diff_file_inflight: set[tuple[str, str, str]] = set()
+        self._diff_refresh_inflight: set[str] = set()
+        self._diff_refresh_pending: set[str] = set()
+        self._diff_refresh_paths: dict[str, tuple[str, ...]] = {}
         self._accepting_commands = False
         self._executing_serial_command = False
         self.ui = ControllerUI(config, slash_commands, lambda: self.session)
@@ -64,6 +72,7 @@ class Controller:
         if is_monitor_active():
             get_stdin_monitor().set_btw_handler(self._handle_btw_intercept)
             get_stdin_monitor().set_effort_handler(self._handle_effort_intercept)
+        get_stdin_monitor().set_agent_handler(self._handle_agent_control)
 
     def wait_for_preload(self, timeout: float = None) -> bool:
         """Wait for background loading, or load synchronously on Windows."""
@@ -98,16 +107,22 @@ class Controller:
         from siada.io.stdin_interrupt_monitor import (
             get_stdin_monitor, install_sigint_handler, is_monitor_active,
         )
-        self._loop = asyncio.get_running_loop()
+        with self._agent_request_lock:
+            self._loop = asyncio.get_running_loop()
+            early_agent_requests = list(self._early_agent_requests)
+            self._early_agent_requests.clear()
+        for params in early_agent_requests:
+            self._handle_agent_control(params)
         self._accepting_commands = True
         previous_sigint = signal.getsignal(signal.SIGINT)
         monitor = get_stdin_monitor() if is_monitor_active() else None
         if monitor is not None:
             monitor.bind_async_reader(self._request_shutdown)
             monitor.set_command_handler(self._route_command, self._request_command_cancel)
+            monitor.set_diff_request_handler(self._handle_diff_notification)
         install_sigint_handler(self._request_interrupt)
         try:
-            self.ui.register_notification_handler()
+            self.ui.register_notification_handler(self._handle_diff_notification)
             await self.turn_policy.start_session(self.session)
             self._register_background_wakeup(self.session)
             while not self._exit_requested:
@@ -205,19 +220,34 @@ class Controller:
             self._accepting_commands = False
             if monitor is not None:
                 monitor.set_command_handler(None)
+                monitor.set_diff_request_handler(None)
             if self._command_tasks:
                 for task in tuple(self._command_tasks):
                     task.cancel()
                 await asyncio.gather(*tuple(self._command_tasks), return_exceptions=True)
+            if self._diff_file_tasks:
+                for task in tuple(self._diff_file_tasks):
+                    task.cancel()
+                await asyncio.gather(*tuple(self._diff_file_tasks), return_exceptions=True)
+            self._diff_file_inflight.clear()
+            self._diff_refresh_inflight.clear()
+            self._diff_refresh_pending.clear()
+            self._diff_refresh_paths.clear()
             self._pending_commands.clear()
             self._unregister_background_wakeups()
             from siada.io.stdin_interrupt_monitor import is_monitor_active, get_stdin_monitor
             if is_monitor_active():
                 get_stdin_monitor().set_btw_handler(None)
+                get_stdin_monitor().set_agent_handler(None)
             try:
                 try:
                     await self.turn_policy.end_session(self.session, exit_reason)
                 finally:
+                    if self._inactive_sessions:
+                        from siada.tools.agent.subagent_async import shutdown_loop_background_subtasks
+
+                        await shutdown_loop_background_subtasks()
+                        self._inactive_sessions.clear()
                     from siada.services.mcp.manager_service import _mcp_manager_service
                     if _mcp_manager_service.is_initialized:
                         await _mcp_manager_service.shutdown()
@@ -227,6 +257,13 @@ class Controller:
                 signal.signal(signal.SIGINT, previous_sigint)
                 self._loop = None
                 self.ui.close()
+                # Terminal output is admitted asynchronously. Drain it while the
+                # host still owns a live loop, before interpreter finalization.
+                from siada.io.acp.transport.stdio import StdioTransport
+                adapter = getattr(self.config.io, "acp_adapter", None)
+                transport = getattr(adapter, "transport", None)
+                if isinstance(transport, StdioTransport):
+                    await transport.disconnect()
         return 1 if exit_reason in ("error", "interrupt") else 0
 
     async def _read_input(self):
@@ -264,7 +301,13 @@ class Controller:
     def _route_command(self, prompt: str, queue_id: object, request_id: object) -> bool:
         """Reader-thread routing never executes commands or consumes tool replies."""
         prompt = prompt.strip()
-        loop = self._loop
+        with self._agent_request_lock:
+            loop = self._loop
+            # banner_info can make the UI ready just before run_async binds
+            # the session loop. Preserve bounded control requests across it.
+            if loop is None and not self._exit_requested and len(self._early_agent_requests) < 64:
+                self._early_agent_requests.append(params)
+                return
         if loop is None or not self._accepting_commands or not self.slash_commands.is_command(prompt):
             return False
         request = CommandInput(
@@ -310,25 +353,309 @@ class Controller:
         from siada.foundation.log_context import REQUEST_ID
 
         set_context_var(REQUEST_ID, command.request_id)
+        session = self.session
+        workspace = getattr(self.config, "workspace", None)
         try:
-            turn = CommandTurn(self.config, self.session, self.slash_commands)
+            turn = CommandTurn(self.config, session, self.slash_commands)
             result = await turn.execute_immediate(TurnInput(use_input=command.prompt))
-            self._send_command_result(command, result.output)
         except Exception as exc:
+            if self.session is not session or getattr(self.config, "workspace", None) != workspace:
+                return
             logging.warning("[Controller] Immediate command failed: %s", exc)
             self._send_command_result(command, str(exc), error=True)
+        else:
+            if self.session is session and getattr(self.config, "workspace", None) == workspace:
+                metadata = result.metadata if isinstance(result.metadata, dict) else {}
+                extra: dict[str, object] = {}
+                if metadata.get("diff_files") is not None:
+                    extra["files"] = metadata["diff_files"]
+                if metadata.get("diff_commits") is not None:
+                    extra["commits"] = metadata["diff_commits"]
+                self._send_command_result(
+                    command, result.output, extra=extra or None,
+                )
 
     def _send_command_result(
         self, command: CommandInput, content: str, *, error: bool = False,
+        extra: dict[str, object] | None = None,
     ) -> None:
         params = {
             "commandId": command.command_id,
+            "requestId": command.request_id,
             "command": command.prompt.split(maxsplit=1)[0][1:],
             "content": content, "error": error, "queueId": command.queue_id,
         }
+        if extra:
+            params.update(extra)
         self.ui.send_notification("ui/commandResult", params)
         logging.info("[COMMAND_RESULT] command=%s commandId=%s error=%s",
                      params["command"], command.command_id, error)
+
+    def _handle_diff_notification(self, method: str, params: dict) -> None:
+        """Dispatch diff-related notifications coming from a reader thread."""
+        if not isinstance(method, str):
+            return
+        if method.endswith("ui/requestDiffRefresh"):
+            self._handle_diff_refresh_notification(params)
+        elif method.endswith("ui/requestCommitFiles"):
+            self._handle_commit_files_notification(params)
+        elif method.endswith("ui/requestDiffFile"):
+            self._handle_diff_file_notification(params)
+
+    def _handle_diff_file_notification(self, params: dict) -> None:
+        """Schedule a per-file patch read from a stdin reader thread."""
+        loop = self._loop
+        if loop is None or not isinstance(params, dict):
+            return
+        request_id = params.get("requestId")
+        path = params.get("path")
+        commit = params.get("commit")
+        if not isinstance(request_id, str) or not request_id:
+            return
+        if not isinstance(path, str) or not path or len(path) > 4096:
+            return
+        if commit is not None and (not isinstance(commit, str) or not commit):
+            return
+        try:
+            loop.call_soon_threadsafe(
+                self._start_diff_file_request, request_id, path, commit,
+            )
+        except RuntimeError:
+            pass  # The session loop has already closed.
+
+    def _start_diff_file_request(
+        self, request_id: str, path: str, commit: str | None = None,
+    ) -> None:
+        if not self._accepting_commands or self._exit_requested:
+            return
+        key = (request_id, commit or "", path)
+        if key in self._diff_file_inflight:
+            return
+        self._diff_file_inflight.add(key)
+        task = asyncio.create_task(
+            self._fetch_diff_file(request_id, path, commit),
+            name=f"diff-file-{request_id}",
+        )
+        self._diff_file_tasks.add(task)
+
+        def _done(finished: asyncio.Task[None]) -> None:
+            self._diff_file_tasks.discard(finished)
+            self._diff_file_inflight.discard(key)
+
+        task.add_done_callback(_done)
+
+    async def _fetch_diff_file(
+        self, request_id: str, path: str, commit: str | None = None,
+    ) -> None:
+        from siada.services.workspace_diff import (
+            get_commit_file_diff, get_workspace_file_diff,
+        )
+
+        session = self.session
+        workspace = getattr(self.config, "workspace", None)
+        if not workspace:
+            return
+        try:
+            if commit:
+                content = await get_commit_file_diff(workspace, commit, path)
+            else:
+                content = await get_workspace_file_diff(workspace, path)
+            error = False
+        except Exception as exc:
+            logging.warning("[Controller] Diff file read failed for %s: %s", path, exc)
+            content = str(exc)
+            error = True
+        if self.session is not session or getattr(self.config, "workspace", None) != workspace:
+            return
+        payload: dict[str, object] = {
+            "requestId": request_id,
+            "path": path,
+            "content": content,
+            "error": error,
+        }
+        if commit:
+            payload["commit"] = commit
+        self.ui.send_notification("ui/diffFileResult", payload)
+
+    def _handle_commit_files_notification(self, params: dict) -> None:
+        """Schedule a commit file-list read from a stdin reader thread."""
+        loop = self._loop
+        if loop is None or not isinstance(params, dict):
+            return
+        request_id = params.get("requestId")
+        commit = params.get("commit")
+        if not isinstance(request_id, str) or not request_id:
+            return
+        if not isinstance(commit, str) or not commit or len(commit) > 128:
+            return
+        try:
+            loop.call_soon_threadsafe(self._start_commit_files_request, request_id, commit)
+        except RuntimeError:
+            pass  # The session loop has already closed.
+
+    def _start_commit_files_request(self, request_id: str, commit: str) -> None:
+        if not self._accepting_commands or self._exit_requested:
+            return
+        key = (request_id, "commit-files", commit)
+        if key in self._diff_file_inflight:
+            return
+        self._diff_file_inflight.add(key)
+        task = asyncio.create_task(
+            self._fetch_commit_files(request_id, commit),
+            name=f"diff-commit-{request_id}",
+        )
+        self._diff_file_tasks.add(task)
+
+        def _done(finished: asyncio.Task[None]) -> None:
+            self._diff_file_tasks.discard(finished)
+            self._diff_file_inflight.discard(key)
+
+        task.add_done_callback(_done)
+
+    async def _fetch_commit_files(self, request_id: str, commit: str) -> None:
+        from siada.services.workspace_diff import get_commit_files
+
+        session = self.session
+        workspace = getattr(self.config, "workspace", None)
+        if not workspace:
+            return
+        try:
+            files = [entry.to_dict() for entry in await get_commit_files(workspace, commit)]
+            error = False
+            message = ""
+        except Exception as exc:
+            logging.warning("[Controller] Commit file list failed for %s: %s", commit, exc)
+            files = []
+            error = True
+            message = str(exc)
+        if self.session is not session or getattr(self.config, "workspace", None) != workspace:
+            return
+        self.ui.send_notification("ui/commitFilesResult", {
+            "requestId": request_id,
+            "commit": commit,
+            "files": files,
+            "error": error,
+            "message": message,
+        })
+
+    def _handle_diff_refresh_notification(self, params: dict) -> None:
+        """Schedule a debounced working-tree refresh from a filesystem watcher."""
+        loop = self._loop
+        if loop is None or not isinstance(params, dict):
+            return
+        request_id = params.get("requestId")
+        raw_paths = params.get("paths", [])
+        if not isinstance(request_id, str) or not request_id:
+            return
+        if not isinstance(raw_paths, (list, tuple)):
+            return
+        paths = tuple(dict.fromkeys(
+            path for path in raw_paths
+            if isinstance(path, str) and path and len(path) <= 4096
+        ))[:100]
+        try:
+            loop.call_soon_threadsafe(self._start_diff_refresh_request, request_id, paths)
+        except RuntimeError:
+            pass  # The session loop has already closed.
+
+    def _start_diff_refresh_request(self, request_id: str, paths: tuple[str, ...]) -> None:
+        if not self._accepting_commands or self._exit_requested:
+            return
+        self._diff_refresh_paths[request_id] = paths
+        if request_id in self._diff_refresh_inflight:
+            # Coalesce bursts: the running refresh starts another snapshot with
+            # the latest expanded paths when it finishes.
+            self._diff_refresh_pending.add(request_id)
+            return
+        self._diff_refresh_inflight.add(request_id)
+        task = asyncio.create_task(
+            self._fetch_diff_refresh(request_id, paths),
+            name=f"diff-refresh-{request_id}",
+        )
+        self._diff_file_tasks.add(task)
+
+        def _done(finished: asyncio.Task[None]) -> None:
+            self._diff_file_tasks.discard(finished)
+
+        task.add_done_callback(_done)
+
+    async def _fetch_diff_refresh(
+        self, request_id: str, paths: tuple[str, ...],
+    ) -> None:
+        from siada.services.workspace_diff import (
+            WorkspaceDiffError,
+            get_commit_history,
+            get_workspace_diff_summary,
+            get_workspace_file_diff,
+        )
+
+        session = self.session
+        workspace = getattr(self.config, "workspace", None)
+        files: list[dict[str, object]] = []
+        commits: list[dict[str, object]] = []
+        patches: list[dict[str, object]] = []
+        error = False
+        message = ""
+        try:
+            if not workspace:
+                return
+            try:
+                files = [
+                    entry.to_dict()
+                    for entry in await get_workspace_diff_summary(workspace)
+                ]
+                try:
+                    commits = [
+                        entry.to_dict()
+                        for entry in await get_commit_history(workspace)
+                    ]
+                except WorkspaceDiffError:
+                    commits = []
+                binary_paths = {
+                    str(entry.get("path"))
+                    for entry in files
+                    if entry.get("binary") is True
+                }
+                for path in paths:
+                    if path in binary_paths:
+                        continue
+                    try:
+                        content = await get_workspace_file_diff(workspace, path)
+                        patch_error = False
+                    except Exception as exc:
+                        logging.warning(
+                            "[Controller] Live diff patch failed for %s: %s", path, exc,
+                        )
+                        content = str(exc)
+                        patch_error = True
+                    patches.append({
+                        "path": path,
+                        "content": content,
+                        "error": patch_error,
+                    })
+            except Exception as exc:
+                logging.warning("[Controller] Live diff refresh failed: %s", exc)
+                error = True
+                message = str(exc)
+            if self.session is not session or getattr(self.config, "workspace", None) != workspace:
+                return
+            self.ui.send_notification("ui/diffRefreshResult", {
+                "requestId": request_id,
+                "files": files,
+                "commits": commits,
+                "patches": patches,
+                "error": error,
+                "message": message,
+            })
+        finally:
+            self._diff_refresh_inflight.discard(request_id)
+            if request_id in self._diff_refresh_pending:
+                self._diff_refresh_pending.discard(request_id)
+                latest = self._diff_refresh_paths.get(request_id)
+                if latest is not None:
+                    self._start_diff_refresh_request(request_id, latest)
+            else:
+                self._diff_refresh_paths.pop(request_id, None)
 
     def _request_command_cancel(self) -> None:
         loop = self._loop
@@ -386,6 +713,30 @@ class Controller:
                 cancel_current_command()
                 self._active_task.cancel()
 
+    def find_live_session(self, session_id: str) -> RunningSession | None:
+        if self.session.session_id == session_id:
+            return self.session
+        return self._inactive_sessions.get(session_id)
+
+    def activate_session(self, session: RunningSession) -> None:
+        from siada.foundation.context import set_session_id
+
+        self._inactive_sessions[self.session.session_id] = self.session
+        was_inactive = self._inactive_sessions.pop(session.session_id, None) is not None
+        self._release_cli_ownership()
+        self._unregister_background_wakeups()
+        self._bg_wakeup_event.clear()
+        self.session = session
+        set_session_id(session.session_id)
+        self._register_background_wakeup(session)
+        # A child may have completed while its root was in the background.
+        # Check the new root's queued notes before waiting for another input.
+        if was_inactive:
+            self._bg_wakeup_event.set()
+        if self.config.completer:
+            self.config.completer.session_id = session.session_id
+        self.ui.reset_history_state()
+
     def _handle_switch_event(self, event: SwitchEvent):
         values = event.kwargs
         if values.get("model"):
@@ -395,6 +746,11 @@ class Controller:
             return self._build_pending_input_for_ai_analysis(
                 values["ai_analysis_prompt"], values.get("goal_command", False),
             )
+        elif values.get("resume_session") is not None:
+            self.activate_session(values["resume_session"])
+            self.show_announcements()
+            self.slash_commands.publish_resume(self.session, values["resume_data"], live=values["live"])
+            return None
         elif values.get("fork_data") is not None:
             from siada.support.session_restore import restore_into_fresh_session
 
@@ -403,14 +759,7 @@ class Controller:
                 data, target_workspace=self.config.workspace,
                 siada_config=self.config, session_id=data.session_id,
             )
-            self._release_cli_ownership()
-            self.session = new_session
-            self._unregister_background_wakeups()
-            self._bg_wakeup_event.clear()
-            self._register_background_wakeup(self.session)
-            if self.config.completer:
-                self.config.completer.session_id = self.session.session_id
-            self.ui.reset_history_state()
+            self.activate_session(new_session)
             self.show_announcements()
             if self.config.io.acp_adapter is not None:
                 self.slash_commands._send_history_to_ui(data.items)
@@ -421,13 +770,7 @@ class Controller:
             return None
         elif values.get("clear"):
             from siada.session.session_manager import RunningSessionManager
-            self.session = RunningSessionManager.create_session(siada_config=self.config)
-            self._unregister_background_wakeups()
-            self._bg_wakeup_event.clear()
-            self._register_background_wakeup(self.session)
-            if self.config.completer:
-                self.config.completer.session_id = self.session.session_id
-            self.ui.reset_history_state()
+            self.activate_session(RunningSessionManager.create_session(siada_config=self.config))
             self.config.io.print_info("New task session created")
         if values.get("shell"):
             self.shell_mode = True
@@ -440,6 +783,60 @@ class Controller:
             self._loop.call_soon_threadsafe(self._bg_wakeup_event.set)
         else:
             self._bg_wakeup_event.set()
+
+    def _handle_agent_control(self, params):
+        """Schedule bounded host requests on the loop that owns the agent tree."""
+        from siada.services.agent_protocol import dispatch_agent_request
+        from siada.services.siada_runner import SiadaRunner
+
+        if not isinstance(params, dict):
+            return
+        received_at = time.monotonic()
+        logging.info(
+            "[agent-control] received request=%s root=%s agent=%s action=%s",
+            params.get("requestId"), params.get("rootId"), params.get("agentId"), params.get("action"),
+        )
+        session = self.session
+        root_id = params.get("rootId")
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            self.ui.send_notification("context/agentResponse", {
+                "requestId": params.get("requestId"), "rootId": root_id,
+                "error": "Agent runtime is not ready",
+            })
+            return
+
+        async def dispatch():
+            request_id = params.get("requestId")
+            logging.info(
+                "[agent-control] dispatch request=%s queue_ms=%.1f",
+                request_id, (time.monotonic() - received_at) * 1000,
+            )
+            try:
+                if params.get("rootId") != session.session_id or self.session is not session:
+                    raise ValueError("Agent control target session changed")
+                context = SiadaRunner.find_session_context(session)
+                if context is None:
+                    agent = await SiadaRunner.get_agent(self.config.agent_name)
+                    context = await SiadaRunner.get_context(agent, session, self.config.workspace)
+                if self.session is not session:
+                    raise ValueError("Agent control target session changed")
+                context.root_session_id = session.session_id
+                result = await dispatch_agent_request(context, params)
+                response = {"requestId": request_id, "rootId": session.session_id, "result": result}
+            except Exception as error:
+                response = {
+                    "requestId": request_id, "rootId": root_id,
+                    "error": str(error),
+                }
+            self.ui.send_notification("context/agentResponse", response)
+            logging.info(
+                "[agent-control] replied request=%s total_ms=%.1f failed=%s",
+                request_id, (time.monotonic() - received_at) * 1000, "error" in response,
+            )
+
+        future = asyncio.run_coroutine_threadsafe(dispatch(), loop)
+        future.add_done_callback(lambda done: None if done.cancelled() else done.exception())
 
     def keyboard_interrupt(self):
         now = time.time()

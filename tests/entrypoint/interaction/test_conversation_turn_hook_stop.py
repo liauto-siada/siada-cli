@@ -35,7 +35,6 @@ async def test_hook_stop_returns_none_and_next_turn_can_complete(
     turn.session = SimpleNamespace(state=SimpleNamespace(pending_memory_task=None))
     turn.current_result = None
     turn.output_data = SimpleNamespace(output="previous turn")
-    turn._stop_waiting_spinner = Mock()
     turn._save_session_memory_if_needed = AsyncMock()
     reason = "Synthetic hook stop"
     stopped = ToolGuardrailFunctionOutput.raise_exception(output_info=reason)
@@ -51,7 +50,6 @@ async def test_hook_stop_returns_none_and_next_turn_can_complete(
     io.print_error.assert_not_called()
     turn.handle_error.assert_not_called()
     turn._save_session_memory_if_needed.assert_not_awaited()
-    turn._stop_waiting_spinner.assert_called_once()
     if render_stream:
         io.acp_adapter._send_if_acp_robust.assert_called_once()
         notification = io.acp_adapter._send_if_acp_robust.call_args.args[0]()

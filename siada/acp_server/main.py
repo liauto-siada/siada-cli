@@ -16,6 +16,7 @@ from acp import run_agent
 
 from siada.acp_server.acp_agent import SiadaAcpAgent
 from siada.acp_server.runtime import SiadaTurnRunner, is_slash_command
+from siada.models.model_base_config import refresh_remote_model_config
 
 ACP_LOG_PATH = Path.home() / ".siada-cli" / "logs" / "acp_server.log"
 
@@ -65,6 +66,7 @@ def main() -> None:
             model_lister=turn_runner.list_available_models,
             model_getter=turn_runner.get_model,
             model_setter=turn_runner.set_model,
+            model_refresher=refresh_remote_model_config,
             command_matcher=is_slash_command,
             command_lister=turn_runner.list_available_commands,
             command_runner=turn_runner.run_slash_command,
@@ -81,6 +83,7 @@ def main() -> None:
             task_setter=turn_runner.set_browser_task,
             canceller=turn_runner.cancel_browser_task,
             steerer=turn_runner.steer,
+            agent_controller=turn_runner.control_agent,
         )
         try:
             # use_unstable_protocol enables the session/resume route (marked

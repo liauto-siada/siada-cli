@@ -2,11 +2,14 @@
 
 Configuration file location: `~/.siada-cli/conf.yaml`
 
-**Important**: After modifying `conf.yaml`, restart the daemon for changes to take effect:
+After editing a daemon-backed setting in `conf.yaml`, restart the daemon with these commands.
+
 ```
 siada-cli --stop-daemon
 siada-cli
 ```
+
+For `ui.no_alt_screen` or `goal.max_turns`, relaunch the CLI instead.
 
 ---
 
@@ -40,9 +43,9 @@ llm_config:
 
 ## fast_llm_config
 
-Optional override for fast helper requests — session titles, memory analysis, context compaction and
-image transcription. Without this section the built-in fast-model policy applies (same gateway family
-as your main model; same model/provider as your config in open-source builds).
+Optional override for lightweight tasks such as session titles and memory analysis. Without
+this section, Siada uses its built-in fast-model policy, which follows the main model's
+gateway family or uses the configured model and provider in open-source builds.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
@@ -64,19 +67,22 @@ fast_llm_config:
 ```
 
 **Notes:**
-- `extra_headers` is an object, so `config_manager.py set` cannot target it — edit `conf.yaml` directly.
-- Credentials and headers stay local to helper requests and never change the main model's configuration.
-- This override applies to fast helpers, not to the separate MemoryAgent runner configuration.
+- Set `extra_headers` as a YAML mapping directly in `conf.yaml`.
+- The model and provider overrides also apply to MemoryAgent. `base_url`, `api_key`, and
+  `extra_headers` apply to direct helper requests such as session title generation.
+- Use `SIADA_COMPACT_MODEL` for the context compaction model and `llm_config.vision_model` for the vision bridge.
 
 ---
 
 ## goal
 
-Controls the automatic retry budget for the session's `/goal` verifier.
+Controls how many consecutive not-yet-achieved verdicts the session's `/goal`
+verifier allows before stopping automatic continuation. It does not cap the
+total number of verification attempts.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `goal.max_turns` | int | `6` | Maximum number of consecutive failed verifier turns before a goal is blocked and automatic continuation stops. Values below 1 are treated as 1. |
+| `goal.max_turns` | int | `6` | Block the goal when it reaches this many consecutive not-yet-achieved verdicts. Values below `1` are treated as `1`. |
 
 **Example:**
 ```yaml
@@ -84,9 +90,9 @@ goal:
   max_turns: 8
 ```
 
-Two consecutive verifier system errors still block a goal independently of this
-limit. A failed verdict with an empty `nextAction` also stops automatic
-continuation immediately.
+Relaunch the CLI after saving the new limit. System errors do not consume this
+budget; two consecutive system errors block the goal independently. A failed
+verdict with no actionable `nextAction` stops automatic continuation immediately.
 
 ---
 
@@ -180,7 +186,7 @@ Controls the sub-agent feature — the parallel task-dispatch mechanism (`run_su
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `sub_agent.enabled` | bool | `true` | Master switch for the whole feature. `false` removes `run_subtask` from the agent's tool list and drops its prompt guidance, so every task is worked inline in the main agent's own context. |
+| `sub_agent.enabled` | bool | `true` | Master switch for delegation and agent controls. With `false`, the main agent handles tasks directly and `run_subtask` and `manage_agent` are unavailable. |
 | `sub_agent.allow_recursive_subagents` | bool | `false` | Allow a sub-agent to launch its own sub-sub-agent (nesting hard-capped at 2 levels; at most 12 live agents per agent tree). Only effective while `sub_agent.enabled: true`. |
 | `sub_agent.llm_config` | object | (none) | Override the default model specifically for sub-agents (same shape as top-level `llm_config`) |
 
@@ -298,7 +304,16 @@ lark:
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `compaction_strategy` | string or null | `null` (auto-detect) | Context compression strategy. Auto-detected by session mode when unset: CLI/TUI → `"header_summary"`, IM → `"turn_prune_summary"`. Valid values: `"header_summary"` (conservative, keeps the first user/assistant pair as a header) or `"turn_prune_summary"` (multi-layer: turn limit + tool truncation + LLM summary) |
+| `compaction_strategy` | string or null | `null` (auto-detect) | CLI/TUI defaults to `"header_summary"`, IM to `"turn_prune_summary"`. Both use shared token-budgeted retention and one rolling checkpoint, without fixed first-message retention. Historical names remain compatible. |
+
+The automatic compaction trigger reserves 60,000 tokens of space for effective windows up to
+500,000 tokens. Windows of 60,000 tokens or less reach the trigger immediately. Larger windows
+above 500,000 tokens trigger at 75% usage. Compaction needs eligible history and a usable
+summary to replace the previous context.
+
+The summarizer defaults to the active agent model. Set `SIADA_COMPACT_MODEL` to use a different
+model on the same provider. The checkpoint format is selected from the active agent's model
+family. See `docs/compaction_configuration.md`.
 
 ---
 
@@ -467,8 +482,43 @@ These are configured in their own files, not `~/.siada-cli/conf.yaml`:
 
 | What | File |
 |------|------|
-| Per-model overrides (context window, pricing, thinking budget, etc.) | `~/.siada-cli/models.json` — see `docs/external_model_configuration.md` |
+| Custom model catalog (context window, pricing, thinking, and effort choices) | `~/.siada-cli/models.json` |
 | Terminal UI language, status-bar items, preferred editor (written by `/language`, `/statusbar`, `/editor`) | `~/.siada-cli/ui-config.json` |
-| MCP servers | `~/.siada-cli/mcp_config.json` |
+| MCP servers | `~/.siada-cli/mcp_config.json` and `siada_mcp_config.json` in the working directory. Project entries take priority for matching server names |
 | Cron tasks | `~/.siada-cli/workspace/cron_tasks.json` (managed via the **manage-cron-task** skill) |
 | Custom slash commands | `~/.siada-cli/commands/**/*.toml` |
+
+### Custom model reasoning levels
+
+With `llm_config.provider: default`, configure custom models in `~/.siada-cli/models.json`.
+For each model that supports reasoning effort, include `"reasoning_effort"` in
+`supports_extra_params`. Set `effort_choices` to a nonempty list of the levels your endpoint accepts.
+Supported values are `low`, `medium`, `high`, `xhigh`, and `max`. Choose a
+`default_reasoning_effort` from that list.
+
+```json
+{
+  "models": [
+    {
+      "model_name": "example-model",
+      "context_window": 128000,
+      "supports_extra_params": ["reasoning_effort"],
+      "default_reasoning_effort": "high",
+      "effort_choices": ["high", "max"]
+    }
+  ]
+}
+```
+
+`/effort` uses these choices for the hints, selector, and validation. An effort carried over
+from another model maps to an allowed level. Omit `effort_choices` to use the inferred levels.
+Relaunch the CLI after editing the catalog. See `docs/external_model_configuration.md`.
+
+## Environment variables
+
+| Variable | Effect |
+|----------|--------|
+| `SIADA_PROGRAM_STATUS` | Reports OSC 7501 on compatible terminals by default. `0` disables these reports and `1` forces them. Terminal title updates are independent |
+| `SIADA_COMPACT_MODEL` | Selects the model that produces compaction summaries |
+| `SIADA_UI_SHARE_PORT` | Sets the standalone page-sharing port before starting the Chrome ACP proxy. The default is normally the proxy port plus one (9316 for the default proxy) |
+| `SIADA_UI_DIR` | Sets the Chrome ACP proxy's interactive page storage directory, which defaults to `~/.chrome-acp/pages/` |

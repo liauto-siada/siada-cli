@@ -59,9 +59,7 @@ export function DemoWorkStatus({ goalState, tasks, agents, width, rows, onTask, 
   useEffect(() => {
     const name = hovered === 'goal' ? 'Goal' : hovered === 'agents' ? t('智能体', 'Agents') : null;
     const englishTip = `Click to ${expanded === hovered ? 'close' : 'view'} ${name}`;
-    const scrollTip = hovered === 'todo-up' ? t('向上滚动待办清单', 'Scroll Todo up')
-      : hovered === 'todo-down' ? t('向下滚动待办清单', 'Scroll Todo down') : null;
-    onHoverTipChange?.(active && scrollTip ? scrollTip : active && name ? hovered === 'goal' ? englishTip
+    onHoverTipChange?.(active && name ? hovered === 'goal' ? englishTip
       : t(`点击${expanded === hovered ? '收起' : '查看'}${name}`, englishTip) : null);
     return () => onHoverTipChange?.(null);
   }, [active, hovered, expanded, onHoverTipChange, uiLanguage]);
@@ -69,13 +67,6 @@ export function DemoWorkStatus({ goalState, tasks, agents, width, rows, onTask, 
   const sections = [goal ? 'goal' : '', tasks.length ? 'tasks' : '', agents.length ? 'agents' : ''].filter(Boolean);
   const done = tasks.filter(task => task.status === 'completed').length;
   const todoRange = getTodoVisibleRange(tasks, taskFocused ? taskIndex : -1);
-  const scrollTodo = (direction: number) => {
-    const nextStart = Math.max(0, Math.min(tasks.length - Math.min(3, tasks.length),
-      todoRange.start + direction));
-    if (nextStart === todoRange.start) return;
-    setSelectedTask(tasks[nextStart + 1]?.content ?? tasks[nextStart]?.content ?? null);
-    onFocusChange?.('tasks');
-  };
   const running = agents.filter(agent => agent.status === 'running').length;
   const failed = agents.filter(agent => agent.status === 'failed').length;
   const completed = agents.filter(agent => agent.status === 'completed').length;
@@ -84,8 +75,6 @@ export function DemoWorkStatus({ goalState, tasks, agents, width, rows, onTask, 
     : goal?.status === 'blocked' ? '待处理' : '进行中';
   const tone = goal?.status === 'complete' ? colors.success : goal?.status === 'blocked' ? colors.error : colors.content.secondary;
   const activate = (id: string) => {
-    if (id === 'todo-up') { scrollTodo(-1); return; }
-    if (id === 'todo-down') { scrollTodo(1); return; }
     if (id === 'tasks' || id.startsWith('task:')) return;
     else if (id.startsWith('agent:')) onAgent(agents[Number(id.slice(6))].id);
     else onExpandedChange(expanded === id ? null : id);
@@ -97,7 +86,7 @@ export function DemoWorkStatus({ goalState, tasks, agents, width, rows, onTask, 
       const x = Number(match[1]) - 1, y = Number(match[2]) - 1;
       const target = [...refs.current].find(([id, node]) => {
         const bounds = getBoundingBox(node);
-        const textWidth = id.startsWith('todo-') ? bounds.width : stringWidth(stripAnsi(getText(node)));
+        const textWidth = stringWidth(stripAnsi(getText(node)));
         return x >= bounds.x && x < bounds.x + Math.min(bounds.width, textWidth) &&
           y >= bounds.y && y < bounds.y + bounds.height;
       })?.[0] ?? null;
@@ -128,16 +117,17 @@ export function DemoWorkStatus({ goalState, tasks, agents, width, rows, onTask, 
           setSelectedTask(tasks[next]?.content ?? null);
           return;
         }
-        const index = sections.indexOf(focusedSection);
-        onFocusChange?.(sections[Math.max(0, Math.min(sections.length - 1, index + (key.name === 'up' ? -1 : 1)))]);
+        const arrowSections = sections.filter(section => section !== 'tasks');
+        const index = arrowSections.indexOf(focusedSection);
+        onFocusChange?.(arrowSections[Math.max(0, Math.min(arrowSections.length - 1,
+          index + (key.name === 'up' ? -1 : 1)))] ?? null);
         return;
       }
     }
     if (key.alt && key.name === 's') {
       const next = (focused + 1) % Math.max(1, sections.length);
       setFocused(next);
-      if (sections[next] === 'tasks') onFocusChange?.('tasks');
-      else onExpandedChange(sections[next]);
+      if (sections[next] !== 'tasks') onExpandedChange(sections[next]);
     }
   }, { isActive: active });
   const hoverTone = getActiveTheme() === 'dark' ? '#d0d7df' : '#39424e';
@@ -181,10 +171,8 @@ export function DemoWorkStatus({ goalState, tasks, agents, width, rows, onTask, 
   const previewAgents = agents.map((agent, index) => ({ agent, index }))
     .sort((a, b) => Number(b.agent.status === 'failed') - Number(a.agent.status === 'failed') ||
       Number(b.agent.status === 'running') - Number(a.agent.status === 'running')).slice(0, previewLimit);
-  const scrollButton = (id: string, symbol: string, enabled: boolean) => <Box marginLeft={1} userSelect="none"
-    ref={node => { if (node && enabled) refs.current.set(id, node); else refs.current.delete(id); }}
-    backgroundColor={enabled && hovered === id ? colors.content.surface : undefined}>
-    <DisclosureArrow glyph={symbol} hovered={enabled && hovered === id}
+  const scrollIndicator = (symbol: string, enabled: boolean) => <Box marginLeft={1} userSelect="none">
+    <DisclosureArrow glyph={symbol} hovered={false}
       idleColor={enabled ? undefined : colors.content.tertiary} />
   </Box>;
   return <Box width={width} paddingRight={1} flexDirection="column">
@@ -197,8 +185,8 @@ export function DemoWorkStatus({ goalState, tasks, agents, width, rows, onTask, 
       backgroundColor={taskFocused ? '#8aa8c8' : undefined}>
       <Text bold color={taskFocused ? '#1f2328' : colors.content.secondary}>› Todo</Text>
       <Box marginLeft={1}><Text color={colors.content.secondary}>{done}/{tasks.length}</Text></Box>
-      {scrollButton('todo-up', '▲', todoRange.start > 0)}
-      {scrollButton('todo-down', '▼', todoRange.end < tasks.length)}
+      {scrollIndicator('▲', todoRange.start > 0)}
+      {scrollIndicator('▼', todoRange.end < tasks.length)}
     </Box>}
     {placement !== 'below' && tasks.length > 0 && <TodoDisplay items={tasks}
       activeIndex={taskFocused ? taskIndex : -1}

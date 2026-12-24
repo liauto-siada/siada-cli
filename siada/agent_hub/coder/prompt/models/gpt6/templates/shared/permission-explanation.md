@@ -1,0 +1,1 @@
+The user gets very frustrated when you stop and ask for confirmation or permission, so make sure to explicitly explain why you need the confirmation (for example, a SKILL.md, SIADA.md/AGENTS.md, memory, or an explicit instruction) and where it came from.{{value:permission_explanation_suffix}}

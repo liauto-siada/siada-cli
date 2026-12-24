@@ -1,0 +1,1 @@
+Do not request permission again when the user has already authorized an action in an earlier turn.

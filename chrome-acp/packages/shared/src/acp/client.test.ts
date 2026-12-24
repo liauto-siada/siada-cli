@@ -801,6 +801,55 @@ describe("ACPClient frame listeners", () => {
   });
 });
 
+describe("ACPClient model options", () => {
+  test("refreshes the active catalogue and ignores another session's options", async () => {
+    const { client } = newClient();
+    const promise = client.connect();
+    const ws = FakeWebSocket.last;
+    ws.open();
+    ws.message({ type: "status", payload: { connected: true } });
+    await promise;
+    const option = (currentValue: string, values: string[]) => [{
+      id: "model", name: "Model", type: "select", category: "model", currentValue,
+      options: values.map(value => ({ name: value, value })),
+    }];
+    ws.message({ type: "session_created", payload: {
+      sessionId: "session-1", configOptions: option("local-model", ["local-model"]),
+    } });
+    const catalogues: string[][] = [];
+    client.setModelStateChangedHandler(state => {
+      catalogues.push(state?.availableModels.map(model => model.modelId) ?? []);
+    });
+
+    client.refreshModelOptions();
+    expect(ws.sent.at(-1)).toEqual({ type: "refresh_model_options", payload: { sessionId: "session-1" } });
+    ws.message({ type: "model_options", payload: {
+      sessionId: "old-session", configOptions: option("old-model", ["old-model"]),
+    } });
+    ws.message({ type: "model_options", payload: {
+      sessionId: "session-1", configOptions: [],
+    } });
+    const updatedModels = ["local-model", "gpt-6.2-sol"];
+    ws.message({ type: "model_options", payload: {
+      sessionId: "session-1", configOptions: option("local-model", updatedModels),
+    } });
+    expect(catalogues).toEqual([["local-model"], updatedModels]);
+    expect(client.modelState?.currentModelId).toBe("local-model");
+
+    await client.setSessionModel("gpt-6.2-sol");
+    expect(ws.sent.at(-1)).toEqual({
+      type: "set_config_option", payload: { configId: "model", value: "gpt-6.2-sol" },
+    });
+    ws.message({ type: "model_changed", payload: {
+      sessionId: "session-1", modelId: "gpt-6.2-sol",
+      configOptions: option("gpt-6.2-sol", ["gpt-6.2-sol"]),
+    } });
+    expect(catalogues.at(-1)).toEqual(["gpt-6.2-sol"]);
+    expect(client.modelState?.currentModelId).toBe("gpt-6.2-sol");
+    client.disconnect();
+  });
+});
+
 describe("ACPClient steering", () => {
   async function connected() {
     const { client } = newClient();

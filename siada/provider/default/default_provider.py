@@ -11,9 +11,7 @@ from siada.provider.default.chat_completions import (
     get_default_chat_wire_model,
 )
 from siada.provider.default.coverter import covert_to_litellm_model_name
-from siada.provider.default.kimi_tool_ordering import (
-    get_kimi_tool_ordering_litellm_model_cls,
-)
+from siada.provider.default.effort_channel import get_default_litellm_model_cls
 from siada.provider.llm_client import LLMClient
 from siada.provider.reasoning_replay import should_replay_reasoning_content
 from siada.provider.request_config import (
@@ -221,10 +219,8 @@ class DefaultProvider(ModelProvider):
         # Register custom aws-claude-* models so litellm recognizes their capabilities
         _register_custom_claude_model(effective_model_name)
 
-        # Keep the legacy LiteLLM model for Claude/Gemini and Responses bridge
-        # aliases. The shared Kimi ordering mixin remains available for callers
-        # that still use this legacy transport.
-        return get_kimi_tool_ordering_litellm_model_cls()(
+        # Keep the legacy LiteLLM model for Claude/Gemini and Responses bridge aliases.
+        return get_default_litellm_model_cls()(
             model=effective_model_name,
             base_url=base_url,
             api_key=api_key,

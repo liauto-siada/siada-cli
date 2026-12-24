@@ -21,8 +21,9 @@ class CommandTurn(RunTurn):
     """Handles slash command turns"""
 
     async def execute_immediate(self, turn_input: TurnInput) -> TurnOutput:
-        """Run a read-only formatter without turn hooks or input_ready events."""
-        token = turn_input.use_input.strip().split(maxsplit=1)[0]
+        """Run a read-only query without turn hooks or input_ready events."""
+        parts = turn_input.use_input.strip().split(maxsplit=1)
+        token = parts[0]
         if not token.startswith("/") or token.startswith("//"):
             raise ValueError("Immediate execution requires a slash command")
         name = token[1:]
@@ -32,6 +33,19 @@ class CommandTurn(RunTurn):
             content = self.slash_commands.get_status_text(self.session)
         elif name == "help":
             content = self.slash_commands.get_help_text()
+        elif name == "diff":
+            result = await self.slash_commands.get_diff_result(
+                self.session, parts[1] if len(parts) > 1 else "",
+            )
+            return TurnOutput(
+                output=result.content,
+                metadata={
+                    "command": name,
+                    "diff_files": result.files,
+                    "diff_commits": result.commits,
+                },
+                next_action=None,
+            )
         else:
             raise ValueError(f"/{name} has no immediate handler")
         return TurnOutput(output=content, metadata={"command": name}, next_action=None)

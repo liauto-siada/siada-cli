@@ -5,8 +5,11 @@ import { render } from '@jrichman/ink';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../src/components/App.js';
 import { SiadaACPAdapter } from '../src/acp/adapter.js';
+import { SiadaACPClient } from '../src/acp/client.js';
 import { promptQueueStore } from '../src/store/promptQueueStore.js';
 import { inputRestoreStore } from '../src/store/inputRestoreStore.js';
+import { slashCommandService } from '../src/services/slashCommandService.js';
+import { NoAltScreenContext } from '../src/contexts/TerminalModeContext.js';
 import type { ClientConfig, Message } from '../src/types/index.js';
 import type { Key } from '../src/hooks/useKeypress.js';
 import { TerminalScreen } from './helpers/terminalScreen.js';
@@ -16,6 +19,12 @@ import { join } from 'node:path';
 import { configManager } from '../src/utils/config.js';
 import { setUiLanguage } from '../src/i18n/index.js';
 import { exportConversation } from '../src/utils/conversationExport.js';
+import type { ManagedAgentView } from '../src/hooks/useManagedAgents.js';
+import type { DiffFileSummary } from '../src/hooks/useAcp/types.js';
+import * as workspaceWatcher from '../src/utils/workspaceWatcher.js';
+import { DIFF_PANE_DEFAULT_WIDTH, DIFF_RAIL_WIDTH, clampDiffPaneWidth } from '../src/components/diff/DiffRail.js';
+import { sliceByWidth } from '../src/utils/gitDiff.js';
+import stringWidth from '../src/utils/terminalWidth.js';
 vi.mock('../src/services/sessionLoader.js', () => ({
   loadSessions: vi.fn(() => []), renameSession: vi.fn(),
 }));
@@ -71,16 +80,20 @@ const pause = (ms = 100) => new Promise(resolve => setTimeout(resolve, ms));
 afterEach(() => {
   promptQueueStore.clear();
   inputRestoreStore.consume();
+  slashCommandService.clear();
   vi.restoreAllMocks();
   clipboard.image.mockReset().mockResolvedValue(null);
   clipboard.text.mockReset().mockResolvedValue(null);
 });
 
-async function harness(rows = 24, columns = 80) {
+async function harness(rows = 24, columns = 80, noAltScreen = false, initialAgents?: ManagedAgentView[]) {
   let adapter: SiadaACPAdapter;
+  const notifications: Array<{ method: string; params?: Record<string, unknown> }> = [];
   const sent = vi.spyOn(SiadaACPAdapter.prototype, 'sendMessage').mockResolvedValue(undefined);
   const interrupt = vi.spyOn(SiadaACPAdapter.prototype, 'interrupt').mockResolvedValue(undefined);
-  vi.spyOn(SiadaACPAdapter.prototype, 'sendNotification').mockImplementation(() => {});
+  vi.spyOn(SiadaACPAdapter.prototype, 'sendNotification').mockImplementation((method, params) => {
+    notifications.push({ method, params });
+  });
   vi.spyOn(SiadaACPAdapter.prototype, 'isAdapterReady').mockImplementation(function () {
     return (this as unknown as { isReady: boolean }).isReady;
   });
@@ -95,12 +108,21 @@ async function harness(rows = 24, columns = 80) {
       };
     });
   });
+  if (initialAgents) {
+    vi.spyOn(SiadaACPAdapter.prototype, 'sendAgentRequest').mockImplementation(async function (params) {
+      queueMicrotask(() => this.emit('context/agentResponse', {
+        requestId: params.requestId, rootId: params.rootId, result: { agents: initialAgents },
+      }));
+    });
+  }
   const stdout = Object.assign(new PassThrough(), { rows, columns });
   const screen = new TerminalScreen(rows, columns);
   const onExit = vi.fn();
   let frame = '';
   stdout.on('data', chunk => screen.feed(chunk.toString()));
-  const app = render(<App config={{ workingDir: '.', model: 'synthetic' } as ClientConfig} onExit={onExit} />, {
+  const app = render(<NoAltScreenContext.Provider value={noAltScreen}>
+    <App config={{ workingDir: '.', model: 'synthetic' } as ClientConfig} onExit={onExit} />
+  </NoAltScreenContext.Provider>, {
     stdout, stdin: new PassThrough(), patchConsole: false, exitOnCtrlC: false, maxFps: 0,
     onRender: ({ output }) => { frame = output.replace(/\x1b\[[0-9;]*m/g, ''); },
   });
@@ -133,13 +155,954 @@ async function harness(rows = 24, columns = 80) {
     keyboard('mouserelease', { sequence: `\x1b[<0;${x + cells};${row + 1}m` });
     await pause();
   };
-  return { adapter, app, sent, interrupt, onExit, update, lifecycle, screen, keyboard, selectText,
+  return { adapter, app, sent, interrupt, notifications, onExit, update, lifecycle, screen, keyboard, selectText,
     get frame() { return frame; },
     get messages() { return observedMessages; },
     close() { app.unmount(); app.cleanup(); } };
 }
 
+function managedWire(test: Awaited<ReturnType<typeof harness>>, deferResume = false) {
+  const rootId = 'synthetic-three-pane-acp';
+  const pendingResumes: Array<() => void> = [];
+  const views = new Map<string, ManagedAgentView>([
+    ['root', { agent_id: rootId, rootId, parentId: null, title: 'Main agent',
+      status: 'idle', turn_id: 0, model: 'synthetic', nextModel: 'synthetic',
+      controlMode: 'parent', sequence: 1, entries: [] }],
+    ['sa_a', { agent_id: 'sa_a', rootId, parentId: rootId, title: 'Agent A',
+      status: 'running', turn_id: 4, model: 'gpt-5', nextModel: 'gpt-5',
+      controlMode: 'parent', sequence: 1, entries: [{ kind: 'message', text: 'Agent A history' }] }],
+    ['sa_b', { agent_id: 'sa_b', rootId, parentId: rootId, title: 'Agent B',
+      status: 'running', turn_id: 2, model: 'gpt-5', nextModel: 'gpt-5',
+      controlMode: 'parent', sequence: 1, entries: [{ kind: 'message', text: 'Agent B history' }] }],
+  ]);
+  const requests = vi.spyOn(SiadaACPAdapter.prototype, 'sendAgentRequest').mockImplementation(async params => {
+    const target = views.get(params.agentId === rootId ? 'root' : String(params.agentId));
+    let result: unknown = target;
+    if (params.action === 'list') result = { agents: [...views.values()] };
+    if (params.action === 'input') result = { accepted: true };
+    if (params.action === 'interrupt' && target) {
+      target.status = 'cancelled';
+      target.sequence++;
+      test.adapter.emit('context/agentSnapshot', { ...target });
+    }
+    const reply = () => test.adapter.emit('context/agentResponse', {
+      requestId: params.requestId, rootId, result: JSON.parse(JSON.stringify(result)),
+    });
+    if (deferResume && params.action === 'resume') pendingResumes.push(reply);
+    else queueMicrotask(reply);
+  });
+  for (const view of views.values()) test.adapter.emit('context/agentSnapshot', view);
+  const click = async (label: string, first = false) => {
+    const lines = test.frame.split('\n');
+    const row = first ? lines.findIndex(line => line.includes(label)) : lines.findLastIndex(line => line.includes(label));
+    expect(row, test.frame).toBeGreaterThanOrEqual(0);
+    const column = lines[row].indexOf(label) + 1;
+    test.keyboard('mouseclick', { sequence: `\x1b[<0;${column};${row + 1}M` });
+    test.keyboard('mouserelease', { sequence: `\x1b[<0;${column};${row + 1}m` });
+    await pause();
+  };
+  return { views, requests, click, confirmResume: () => {
+    const reply = pendingResumes.shift();
+    expect(reply).toBeDefined();
+    reply!();
+  } };
+}
+
+describe('managed agent real UI routing', () => {
+  it('renders restored and live session cache usage for the focused agent only', async () => {
+    const previousItems = configManager.get('statusbarItems');
+    configManager.set('statusbarItems', ['model', 'hit_rate']);
+    try {
+      const test = await harness(30, 120);
+      setUiLanguage('en');
+      const wire = managedWire(test);
+      const saved = (key: string, cached: number, total: number) => {
+        const agent = wire.views.get(key)!;
+        agent.cacheUsage = { cache_read: cached, prompt_total: total };
+        test.adapter.emit('context/agentSnapshot', { ...agent });
+      };
+      try {
+        saved('root', 37, 100);
+        saved('sa_a', 83, 100);
+        await vi.waitFor(() => expect(test.frame).toContain('hit:37.00%'));
+        expect(test.frame).not.toContain('hit:83.00%');
+        await wire.click('Agent A');
+        await vi.waitFor(() => expect(test.frame).toContain('hit:83.00%'));
+        expect(test.frame).not.toContain('hit:37.00%');
+        test.adapter.emit('context/cacheUsage', {
+          session_id: 'synthetic-three-pane-acp', agent_id: 'sa_a', cache_read: 83, prompt_total: 200,
+        });
+        saved('sa_a', 83, 100);
+        await vi.waitFor(() => expect(test.frame).toContain('hit:41.50%'));
+        await wire.click('Main agent');
+        await vi.waitFor(() => expect(test.frame).toContain('hit:37.00%'));
+      } finally { test.close(); setUiLanguage('zh-CN'); }
+    } finally { configManager.set('statusbarItems', previousItems); }
+  });
+
+  it.each([false, true])('keeps /diff host-owned while a child is focused (native=%s)', async noAltScreen => {
+    const send = vi.spyOn(SiadaACPClient.prototype, 'sendMessage');
+    const test = await harness(30, 100, noAltScreen);
+    setUiLanguage('en');
+    const wire = managedWire(test);
+    try {
+      test.update({ reason: 'banner_info', content: JSON.stringify({
+        version: 'synthetic', working_dir: '.', model: 'synthetic',
+        session_id: 'synthetic-three-pane-acp',
+        slash_commands: [{ name: 'diff', description: 'Show git diff', execution_mode: 'immediate' }],
+      }) });
+      await vi.waitFor(() => expect(test.frame).toContain('Main agent'));
+      await wire.click('Agent A');
+      await vi.waitFor(() => expect(test.frame).toContain('Agent A history'));
+      test.keyboard('paste', { sequence: '/diff', insertable: true });
+      await pause();
+      test.keyboard('return');
+      await vi.waitFor(() => expect(test.frame).toContain('Reading Git diff…'));
+      const requestId = send.mock.calls.find(([content]) => content === '/diff')?.[2]?.requestId;
+      expect(requestId).toBeTruthy();
+      expect(test.sent).toHaveBeenLastCalledWith(expect.objectContaining({
+        method: 'agent/execute', params: { prompt: '/diff' },
+      }));
+      expect(wire.requests.mock.calls.some(([params]) =>
+        params.action === 'input' && params.text === '/diff')).toBe(false);
+      expect(wire.requests.mock.calls.filter(([params]) => params.action === 'resume')).toHaveLength(1);
+      expect(test.messages.some(message => message.content === '/diff')).toBe(false);
+      expect(test.interrupt).not.toHaveBeenCalled();
+      expect(test.onExit).not.toHaveBeenCalled();
+    } finally { test.close(); setUiLanguage('zh-CN'); }
+  });
+
+  it('routes resume from a child through the root and reloads restored children when history is replaced', async () => {
+    const test = await harness(30, 100);
+    setUiLanguage('en');
+    const wire = managedWire(test);
+    try {
+      await vi.waitFor(() => expect(test.frame).toContain('Main agent'));
+      await wire.click('Agent A');
+      await vi.waitFor(() => expect(test.frame).toContain('Agent A history'));
+      test.keyboard('paste', { sequence: '/resume latest', insertable: true });
+      await pause();
+      test.keyboard('escape');
+      await pause();
+      test.keyboard('return');
+      await vi.waitFor(() => expect(test.sent).toHaveBeenCalledWith(expect.objectContaining({
+        method: 'agent/execute', params: { prompt: '/resume latest' },
+      })));
+      expect(wire.requests.mock.calls.some(([params]) =>
+        params.action === 'input' && params.text === '/resume latest')).toBe(false);
+      await vi.waitFor(() => expect(test.frame).not.toContain('Main agent⌄ › Agent A'));
+      const listCount = wire.requests.mock.calls.filter(([params]) => params.action === 'list').length;
+      const restored: ManagedAgentView = { ...wire.views.get('sa_b')!, agent_id: 'sa_restored',
+        title: 'Restored child', status: 'completed', sequence: 1,
+        entries: [{ kind: 'message', text: 'Restored child history' }] };
+      wire.views.set('sa_restored', restored);
+      test.adapter.emit('ui:loadHistory', { messages: [] });
+      await vi.waitFor(() => expect(wire.requests.mock.calls.filter(([params]) =>
+        params.action === 'list').length).toBeGreaterThan(listCount));
+      await wire.click('Browse');
+      await vi.waitFor(() => expect(test.frame).toContain('Restored child'));
+      await wire.click('Restored child', true);
+      await wire.click('Switch to Restored child');
+      await vi.waitFor(() => expect(test.frame).toContain('Restored child history'));
+    } finally { test.close(); setUiLanguage('zh-CN'); }
+  });
+
+  it('hides root-only management and appears when the first child is registered', async () => {
+    const test = await harness(24, 100, false, []);
+    setUiLanguage('en');
+    try {
+      await pause();
+      expect(test.frame).not.toContain('Main agent');
+      expect(test.frame).not.toContain('Browse');
+      managedWire(test);
+      await vi.waitFor(() => expect(test.frame).toContain('Main agent'));
+      expect(test.frame).toContain('Browse');
+      expect(test.frame).not.toContain('Topology');
+      expect(test.frame.split('\n').length).toBeLessThanOrEqual(23);
+    } finally { test.close(); setUiLanguage('zh-CN'); }
+  });
+
+  it('loads restored children automatically without opening the browser or starting a turn', async () => {
+    const rootId = 'synthetic-three-pane-acp';
+    const child: ManagedAgentView = {
+      agent_id: 'sa_restored', rootId, parentId: rootId, title: '1 Alpha', displayName: '1 Alpha',
+      number: '1', ordinal: 1, status: 'cancelled', controlMode: 'parent',
+      sequence: 1, turn_id: 3, entries: [],
+    };
+    const test = await harness(24, 100, false, [child]);
+    setUiLanguage('en');
+    try {
+      await vi.waitFor(() => expect(test.frame).toContain('1 Alpha'));
+      expect(test.frame).not.toContain('1 1 Alpha');
+      expect(test.frame).not.toContain('Browse hierarchy');
+      expect(test.sent).not.toHaveBeenCalled();
+      const requests = vi.mocked(SiadaACPAdapter.prototype.sendAgentRequest).mock.calls.map(([params]) => params);
+      expect(requests.some(params => params.action === 'list' && params.rootId === rootId)).toBe(true);
+      expect(requests.some(params => params.action === 'resume' || params.action === 'input')).toBe(false);
+    } finally { test.close(); setUiLanguage('zh-CN'); }
+  });
+
+  it('switches history and input, stops only the selected agent, and retains root events', async () => {
+    const test = await harness(30, 100);
+    setUiLanguage('en');
+    const wire = managedWire(test);
+    try {
+      await vi.waitFor(() => expect(test.frame).toContain('Main agent'));
+      await wire.click('Browse');
+      await vi.waitFor(() => expect(test.frame).toContain('Browse hierarchy'));
+      expect(test.frame).not.toContain('Columns');
+      await wire.click('Agent A', true);
+      expect(wire.requests.mock.calls.some(([params]) => params.action === 'resume')).toBe(false);
+      await wire.click('Switch to Agent A');
+      await vi.waitFor(() => expect(test.frame).toContain('Main agent⌄ › Agent A'));
+      expect(test.frame).toContain('Agent A history');
+      expect(test.frame).not.toContain('Agent B history');
+      test.lifecycle({ type: 'message_start', message_type: 'answer', message_id: 'root-background' });
+      test.lifecycle({ type: 'content_delta', delta: 'Root background result', is_final: true,
+        stream_start_id: 'root-background', stream_end: true });
+      await pause();
+      expect(test.frame).not.toContain('Root background result');
+      test.keyboard('paste', { sequence: 'Direct child input', insertable: true });
+      await pause();
+      test.keyboard('return');
+      await vi.waitFor(() => expect(wire.requests.mock.calls.some(([params]) =>
+        params.action === 'input' && params.agentId === 'sa_a' && params.text === 'Direct child input')).toBe(true));
+      await vi.waitFor(() => expect(test.frame).not.toContain('Direct child input'));
+      expect(test.frame).not.toContain('Stop turn');
+      expect(test.frame).not.toContain('⋯');
+      test.keyboard('c', { ctrl: true, sequence: '\x03' });
+      await vi.waitFor(() => expect(wire.requests.mock.calls.some(([params]) =>
+        params.action === 'interrupt' && params.agentId === 'sa_a' && params.turnId === 4)).toBe(true));
+      expect(test.interrupt).not.toHaveBeenCalled();
+      expect(test.onExit).not.toHaveBeenCalled();
+      expect(wire.views.get('sa_b')!.status).toBe('running');
+      expect(wire.requests.mock.calls.some(([params]) =>
+        ['takeover', 'release', 'close'].includes(String(params.action)))).toBe(false);
+      await wire.click('Main agent');
+      await vi.waitFor(() => expect(test.frame).not.toContain('Main agent⌄ › Agent A'));
+      expect(test.frame).toContain('Root background result');
+    } finally {
+      test.close();
+      setUiLanguage('zh-CN');
+    }
+  });
+
+  it('keeps independent drafts and shows pending model changes without switching another agent', async () => {
+    const test = await harness(30, 100);
+    setUiLanguage('en');
+    const wire = managedWire(test);
+    try {
+      await vi.waitFor(() => expect(test.frame).toContain('Main agent'));
+      test.keyboard('paste', { sequence: 'Root draft text', insertable: true });
+      await pause();
+      expect(test.frame).toContain('Root draft text');
+      await wire.click('Agent A');
+      await vi.waitFor(() => expect(test.frame).toContain('Main agent⌄ › Agent A'));
+      expect(test.frame).not.toContain('Root draft text');
+      test.keyboard('paste', { sequence: 'Child draft text', insertable: true });
+      await pause();
+      expect(test.frame).toContain('Child draft text');
+      await wire.click('Main agent');
+      await vi.waitFor(() => expect(test.frame).toContain('Root draft text'));
+      expect(test.frame).not.toContain('Child draft text');
+      await wire.click('Agent A');
+      await vi.waitFor(() => expect(test.frame).toContain('Child draft text'));
+      const view = wire.views.get('sa_a')!;
+      test.adapter.emit('context/agentSnapshot', { ...view, nextModel: 'gpt-4o', sequence: 2 });
+      await vi.waitFor(() => expect(test.frame).toContain('gpt-5 → gpt-4o'));
+      expect(wire.views.get('sa_b')!.model).toBe('gpt-5');
+      expect(test.frame.split('\n').length).toBeLessThanOrEqual(29);
+    } finally {
+      test.close();
+      setUiLanguage('zh-CN');
+    }
+  });
+
+  it('keeps the child editor and draft visible while waiting for confirmation and blocks input until connected', async () => {
+    const test = await harness(30, 100);
+    setUiLanguage('en');
+    const wire = managedWire(test, true);
+    try {
+      await vi.waitFor(() => expect(test.frame).toContain('Main agent'));
+      await wire.click('Agent A');
+      await vi.waitFor(() => expect(test.frame).toContain('Connecting;'));
+      expect(test.frame).toContain('Type a message');
+      test.keyboard('paste', { sequence: 'Blocked input', insertable: true });
+      test.keyboard('return');
+      await pause();
+      expect(test.frame).not.toContain('Blocked input');
+      expect(wire.requests.mock.calls.some(([params]) => params.action === 'input')).toBe(false);
+      wire.confirmResume();
+      await vi.waitFor(() => expect(test.frame).not.toContain('Connecting;'));
+      test.keyboard('paste', { sequence: 'Child draft text', insertable: true });
+      await vi.waitFor(() => expect(test.frame).toContain('Child draft text'));
+      const draftRow = test.frame.split('\n').findIndex(line => line.includes('Child draft text'));
+      await wire.click('Main agent');
+      await vi.waitFor(() => expect(test.frame).not.toContain('Child draft text'));
+      await wire.click('Agent A');
+      await vi.waitFor(() => expect(test.frame).toContain('Connecting;'));
+      expect(test.frame).toContain('Child draft text');
+      expect(test.frame.split('\n').findIndex(line => line.includes('Child draft text'))).toBe(draftRow);
+      test.keyboard('return');
+      await pause();
+      expect(wire.requests.mock.calls.some(([params]) => params.action === 'input')).toBe(false);
+      wire.confirmResume();
+      await vi.waitFor(() => expect(test.frame).not.toContain('Connecting;'));
+      expect(test.frame).toContain('Child draft text');
+      test.keyboard('return');
+      await vi.waitFor(() => expect(wire.requests.mock.calls.some(([params]) =>
+        params.action === 'input' && params.agentId === 'sa_a' && params.text === 'Child draft text')).toBe(true));
+      expect(test.sent).not.toHaveBeenCalled();
+      expect(test.frame.split('\n').length).toBeLessThanOrEqual(29);
+    } finally { test.close(); setUiLanguage('zh-CN'); }
+  });
+
+  it.each([[20, 40], [24, 80], [43, 110]])(
+    'keeps management below input and browsing separate at %i rows by %i columns',
+    async (rows, columns) => {
+      const test = await harness(rows, columns);
+      setUiLanguage('en');
+      const wire = managedWire(test);
+      try {
+        await pause();
+        test.keyboard('paste', { sequence: 'Retained root draft', insertable: true });
+        await pause();
+        const lines = test.frame.split('\n');
+        const inputRow = lines.findIndex(line => line.includes('Retained root draft'));
+        const pathRow = lines.findLastIndex(line => line.includes('Main agent'));
+        expect(inputRow).toBeGreaterThanOrEqual(0);
+        expect(pathRow).toBeGreaterThan(inputRow);
+        if (columns < 50) {
+          // /agents is also available when the compact Browse control is a chevron.
+          await wire.click('⌄');
+        } else await wire.click('Browse');
+        await vi.waitFor(() => expect(test.frame).toContain('Browse hierarchy'));
+        expect(test.frame).toContain('Retained root draft');
+        await wire.click('Agent A', true);
+        expect(wire.requests.mock.calls.some(([params]) => params.action === 'resume')).toBe(false);
+        expect(test.frame).not.toContain('Agent A history');
+        expect(test.frame.split('\n').findIndex(line => line.includes('Retained root draft'))).toBe(inputRow);
+        test.keyboard('escape');
+        await vi.waitFor(() => expect(test.frame).not.toContain('Browse hierarchy'));
+        expect(test.frame).toContain('Retained root draft');
+        expect(test.interrupt).not.toHaveBeenCalled();
+        expect(test.frame.split('\n').length).toBeLessThanOrEqual(rows - 1);
+      } finally {
+        test.close(); setUiLanguage('zh-CN');
+      }
+    },
+  );
+
+  it('browses the single tree, closes the browser with Ctrl+C, and stops only the selected descendant', async () => {
+    const test = await harness(30, 100);
+    setUiLanguage('en');
+    const wire = managedWire(test);
+    const child: ManagedAgentView = { ...wire.views.get('sa_a')!, agent_id: 'sa_c',
+      parentId: 'sa_a', title: 'Agent C', entries: [{ kind: 'message', text: 'Agent C history' }] };
+    wire.views.set('sa_c', child);
+    test.adapter.emit('context/agentSnapshot', child);
+    try {
+      await pause();
+      await wire.click('Browse');
+      await vi.waitFor(() => expect(test.frame).toContain('Browse hierarchy'));
+      expect(test.frame).toContain('├─ ● Agent A');
+      expect(test.frame).toContain('│  └─ ● Agent C');
+      expect(test.frame).toContain('└─ ● Agent B');
+      expect(test.frame).not.toContain('Columns');
+      test.keyboard('c', { ctrl: true, sequence: '\x03' });
+      await vi.waitFor(() => expect(test.frame).not.toContain('Browse hierarchy'));
+      expect(wire.requests.mock.calls.some(([params]) => params.action === 'interrupt')).toBe(false);
+      expect(test.interrupt).not.toHaveBeenCalled();
+      expect(test.onExit).not.toHaveBeenCalled();
+      await wire.click('Browse');
+      await wire.click('Agent A', true);
+      await wire.click('Agent C', true);
+      expect(wire.requests.mock.calls.some(([params]) => params.action === 'resume')).toBe(false);
+      await wire.click('Switch to Agent C');
+      await vi.waitFor(() => expect(test.frame).toContain('Agent C history'));
+      expect(test.frame).toContain('Main agent⌄ › Agent A⌄ › Agent C');
+      for (const label of ['Stop turn', '⋯', 'Take over', 'Hand back', 'Close subtree']) {
+        expect(test.frame).not.toContain(label);
+      }
+      test.keyboard('c', { ctrl: true, sequence: '\x03' });
+      await vi.waitFor(() => expect(wire.requests.mock.calls.some(([params]) =>
+        params.action === 'interrupt' && params.agentId === 'sa_c' && params.turnId === 4)).toBe(true));
+      expect(wire.requests.mock.calls.some(([params]) =>
+        ['takeover', 'release', 'close'].includes(String(params.action)))).toBe(false);
+      expect(wire.views.get('sa_a')!.status).toBe('running');
+      expect(wire.views.get('sa_b')!.status).toBe('running');
+      expect(test.interrupt).not.toHaveBeenCalled();
+      expect(test.onExit).not.toHaveBeenCalled();
+    } finally { test.close(); setUiLanguage('zh-CN'); }
+  });
+});
+
 describe('three-pane real App and ACP state', () => {
+  it('opens and resizes the docked /diff pane from the pointer handle', async () => {
+    const send = vi.spyOn(SiadaACPClient.prototype, 'sendMessage');
+    const test = await harness(30, 200);
+    try {
+      test.update({ reason: 'banner_info', content: JSON.stringify({
+        version: 'synthetic', working_dir: '.', model: 'synthetic',
+        session_id: 'synthetic-three-pane-acp',
+        slash_commands: [{ name: 'diff', description: 'Show git diff', execution_mode: 'immediate' }],
+      }) });
+      await vi.waitFor(() => expect(test.frame).toContain('输入消息'));
+      // The transparent strip on the window's right edge reveals the pane.
+      const paneWidth = clampDiffPaneWidth(DIFF_PANE_DEFAULT_WIDTH, 200);
+      const edge = 200 - paneWidth;
+      test.keyboard('mouseclick', { sequence: '\x1b[<0;200;3M' });
+      test.keyboard('mouserelease', { sequence: '\x1b[<0;200;3m' });
+      await vi.waitFor(() => expect(send.mock.calls.some(([content]) => content === '/diff')).toBe(true));
+      await vi.waitFor(() => expect(test.frame).toContain('Reading Git diff…'));
+      expect(test.messages.some(message => message.content === '/diff')).toBe(false);
+
+      // Dragging the border widens the pane up to half of the terminal: the
+      // handle follows the pointer and stays highlighted while it is held.
+      const middleIndex = Math.floor(29 / 2);
+      test.keyboard('mouseclick', { sequence: `\x1b[<0;${edge};3M` });
+      test.keyboard('mousemove', { sequence: `\x1b[<35;${edge - 20};3M` });
+      test.keyboard('mouserelease', { sequence: `\x1b[<0;${edge - 20};3m` });
+      await vi.waitFor(() => expect(test.frame.split('\n').slice(0, 29).every((line, index) =>
+        sliceByWidth(line, 100 - DIFF_RAIL_WIDTH, 1) === (index === middleIndex ? '»' : '┃'))).toBe(true));
+
+      // Only the chevron in the middle of the border collapses the pane.
+      const middleRow = middleIndex + 1;
+      test.keyboard('mouseclick', { sequence: `\x1b[<0;${100};3M` });
+      test.keyboard('mouserelease', { sequence: `\x1b[<0;${100};3m` });
+      expect(test.frame).toContain('Reading Git diff…');
+      test.keyboard('mouseclick', { sequence: `\x1b[<0;${100};${middleRow}M` });
+      test.keyboard('mouserelease', { sequence: `\x1b[<0;${100};${middleRow}m` });
+      await vi.waitFor(() => expect(test.frame).not.toContain('Reading Git diff…'));
+      expect(send.mock.calls.filter(([content]) => content === '/diff')).toHaveLength(1);
+      expect(test.messages.some(message => message.content === '/diff')).toBe(false);
+    } finally { test.close(); }
+  });
+
+  it.each([false, true])('renders an empty /diff result once while keeping history (native=%s)', async noAltScreen => {
+    const send = vi.spyOn(SiadaACPClient.prototype, 'sendMessage');
+    const test = await harness(30, 120, noAltScreen);
+    try {
+      test.update({ reason: 'banner_info', content: JSON.stringify({
+        version: 'synthetic', working_dir: '.', model: 'synthetic',
+        session_id: 'synthetic-three-pane-acp',
+        slash_commands: [{ name: 'diff', description: 'Show git diff', execution_mode: 'immediate' }],
+      }) });
+      test.keyboard('paste', { sequence: '/diff', insertable: true });
+      await pause();
+      test.keyboard('return');
+      await vi.waitFor(() => expect(test.frame).toContain('Reading Git diff…'));
+      const requestId = send.mock.calls.find(([content]) => content === '/diff')?.[2]?.requestId;
+      expect(requestId).toBeTruthy();
+      (test.adapter as any).tryParseACPJson(JSON.stringify({
+        jsonrpc: '2.0', method: 'ui/commandResult', params: {
+          commandId: 'empty-diff-command', requestId, command: 'diff', content: '', files: [],
+          commits: [{
+            hash: 'aaa1111', shortHash: 'aaa1111', parents: [], author: 'Ada',
+            authorTime: 1_700_000_000, subject: 'Synthetic commit', refs: 'HEAD -> main',
+          }],
+        },
+      }));
+      await vi.waitFor(() => expect(test.frame.match(/No changes detected\./g)).toHaveLength(1));
+      expect(test.frame).toContain('0 files');
+      expect(test.frame).toContain('History');
+      expect(test.frame).toContain('Working tree');
+      expect(test.frame).toContain('Synthetic commit');
+      expect(test.messages.some(message => message.content.includes('No changes detected.'))).toBe(false);
+      expect(test.interrupt).not.toHaveBeenCalled();
+    } finally { test.close(); }
+  });
+
+  it.each([
+    ['escape', false], ['escape', true], ['q', false], ['ctrl-c', false],
+  ] as const)('keeps /diff independent of a live model, draft, and queue when closing with %s (native=%s)', async (closeKey, noAltScreen) => {
+    const send = vi.spyOn(SiadaACPClient.prototype, 'sendMessage');
+    const test = await harness(24, 50, noAltScreen); // below the 56-column docking threshold
+    try {
+      test.update({ reason: 'banner_info', content: JSON.stringify({
+        version: 'synthetic', working_dir: '.', model: 'synthetic',
+        session_id: 'synthetic-three-pane-acp',
+        slash_commands: [{ name: 'diff', description: 'Show git diff', execution_mode: 'immediate' }],
+      }) });
+      test.lifecycle({ type: 'processing_started', animation_control: 'start' });
+      test.lifecycle({ type: 'message_start', message_type: 'answer', message_id: 'diff-live-answer' });
+      test.lifecycle({ type: 'content_delta', delta: 'Unfinished diff task', is_final: false,
+        stream_start_id: 'diff-live-answer' });
+      await pause();
+      const answer = test.messages.find(message => message.content.includes('Unfinished diff task'));
+      expect(answer).toBeDefined();
+      const queued = promptQueueStore.enqueue('Keep the queued task');
+      test.keyboard('paste', { sequence: '/diff', insertable: true }); await pause();
+      test.keyboard('return');
+      await vi.waitFor(() => expect(test.frame).toContain('Reading Git diff…'));
+      expect(test.interrupt).not.toHaveBeenCalled();
+      const requestId = send.mock.calls.find(([content]) => content === '/diff')?.[2]?.requestId;
+      expect(requestId).toBeTruthy();
+      expect(test.sent).toHaveBeenLastCalledWith(expect.objectContaining({
+        method: 'agent/execute', params: { prompt: '/diff' },
+      }));
+      inputRestoreStore.request('Preserved diff draft');
+      (test.adapter as any).tryParseACPJson(JSON.stringify({
+        jsonrpc: '2.0', method: 'ui/commandResult', params: {
+          commandId: 'diff-command', requestId, command: 'diff',
+          content: 'diff --git a/example.txt b/example.txt\n--- a/example.txt\n+++ b/example.txt\n@@ -1 +1 @@\n-old\n+new',
+        },
+      }));
+      await vi.waitFor(() => expect(test.frame).toContain('+new'));
+      expect(test.messages.find(message => message.content.includes('Unfinished diff task'))).toBe(answer);
+      expect(test.messages.some(message => message.content === '/diff' || message.content.includes('diff --git'))).toBe(false);
+      expect(promptQueueStore.getSnapshot()).toContainEqual(queued);
+      test.lifecycle({ type: 'content_delta', delta: ' continues', is_final: false,
+        stream_start_id: 'diff-live-answer' });
+      await vi.waitFor(() => expect(test.messages.some(message => message.content.includes('Unfinished diff task continues'))).toBe(true));
+      test.lifecycle({ type: 'content_delta',
+        delta: Array.from({ length: 100 }, (_, i) => `\nContinued model row ${i}`).join(''),
+        is_final: false, stream_start_id: 'diff-live-answer' });
+      await vi.waitFor(() => expect(test.messages.some(message => message.content.includes('Continued model row 99'))).toBe(true));
+      expect(test.frame).toContain('+new');
+      test.keyboard(closeKey === 'ctrl-c' ? 'c' : closeKey, { ctrl: closeKey === 'ctrl-c' });
+      await vi.waitFor(() => expect(test.frame).not.toContain('Diff ·'));
+      expect(test.frame).toContain('Preserved diff draft');
+      expect(test.interrupt).not.toHaveBeenCalled();
+      expect(test.onExit).not.toHaveBeenCalled();
+      expect(promptQueueStore.getSnapshot()).toContainEqual(queued);
+    } finally { test.close(); }
+  });
+
+  it('ignores late /diff replies after closing, repeating, and changing sessions', async () => {
+    const send = vi.spyOn(SiadaACPClient.prototype, 'sendMessage');
+    const test = await harness(24, 50); // below the 56-column docking threshold
+    const advertise = (sessionId = 'synthetic-three-pane-acp') => test.update({
+      reason: 'banner_info', content: JSON.stringify({
+        version: 'synthetic', working_dir: '.', model: 'synthetic', session_id: sessionId,
+        slash_commands: [{ name: 'diff', description: 'Show git diff', execution_mode: 'immediate' }],
+      }),
+    });
+    const reply = (requestId: string, content: string) =>
+      (test.adapter as any).tryParseACPJson(JSON.stringify({
+        jsonrpc: '2.0', method: '_ui/commandResult',
+        params: { commandId: requestId, requestId, command: 'diff', content },
+      }));
+    const submit = async () => {
+      test.keyboard('paste', { sequence: '/diff', insertable: true }); await pause();
+      test.keyboard('escape'); await pause(40);
+      test.keyboard('return');
+      await vi.waitFor(() => expect(test.frame).toContain('Reading Git diff…'));
+      return send.mock.calls.filter(([content]) => content === '/diff').at(-1)![2]!.requestId!;
+    };
+    try {
+      advertise();
+      const oldId = await submit();
+      test.keyboard('escape');
+      await vi.waitFor(() => expect(test.frame).not.toContain('Diff ·'));
+      reply(oldId, '+closed reply');
+      await pause();
+      expect(test.frame).not.toContain('+closed reply');
+      const currentId = await submit();
+      expect(currentId).not.toBe(oldId);
+      reply(oldId, '+older reply');
+      await pause();
+      expect(test.frame).toContain('Reading Git diff…');
+      reply(currentId, '');
+      await vi.waitFor(() => expect(test.frame).toContain('No changes detected.'));
+      reply(currentId, '+duplicate reply');
+      await pause();
+      expect(test.frame).toContain('No changes detected.');
+      test.keyboard('escape');
+      await vi.waitFor(() => expect(test.frame).not.toContain('Diff ·'));
+      const sessionId = await submit();
+      advertise('different-session');
+      await vi.waitFor(() => expect(test.frame).not.toContain('Diff ·'));
+      reply(sessionId, '+previous session reply');
+      await pause();
+      expect(test.frame).not.toContain('+previous session reply');
+      expect(test.messages.some(message => message.content.includes('reply'))).toBe(false);
+    } finally { test.close(); }
+  });
+
+  it('docks the /diff file list on the right and loads a file patch on demand', async () => {
+    const send = vi.spyOn(SiadaACPClient.prototype, 'sendMessage');
+    const test = await harness(24, 120);
+    try {
+      test.update({ reason: 'banner_info', content: JSON.stringify({
+        version: 'synthetic', working_dir: '.', model: 'synthetic',
+        session_id: 'synthetic-three-pane-acp',
+        slash_commands: [{ name: 'diff', description: 'Show git diff', execution_mode: 'immediate' }],
+      }) });
+      test.keyboard('paste', { sequence: '/diff', insertable: true }); await pause();
+      test.keyboard('return');
+      await vi.waitFor(() => expect(test.frame).toContain('Reading Git diff…'));
+      expect(test.frame).toContain('输入消息');
+      const requestId = send.mock.calls.find(([content]) => content === '/diff')?.[2]?.requestId;
+      expect(requestId).toBeTruthy();
+
+      (test.adapter as any).tryParseACPJson(JSON.stringify({
+        jsonrpc: '2.0', method: '_ui/commandResult',
+        params: {
+          commandId: 'diff-command', requestId, command: 'diff', content: '',
+          files: [{ path: 'src/a.ts', status: 'M', additions: 2, deletions: 1, binary: false }],
+        },
+      }));
+      await vi.waitFor(() => expect(test.frame).toContain('src/a.ts'));
+      expect(test.frame).toContain('1 file');
+      expect(test.frame).toContain('+2');
+
+      // Click the file row inside the docked pane: focus + expand in one gesture.
+      const lines = test.frame.split('\n');
+      const row = lines.findIndex(line => line.includes('src/a.ts'));
+      expect(row, test.frame).toBeGreaterThanOrEqual(0);
+      const x = lines[row].indexOf('src/a.ts') + 2;
+      test.keyboard('mouseclick', { sequence: `\x1b[<0;${x};${row + 1}M` });
+      test.keyboard('mouserelease', { sequence: `\x1b[<0;${x};${row + 1}m` });
+      await vi.waitFor(() => expect(test.notifications.some(
+        item => item.method === 'ui/requestDiffFile',
+      )).toBe(true));
+      const request = test.notifications.find(item => item.method === 'ui/requestDiffFile')!;
+      expect(request.params).toEqual({ requestId, path: 'src/a.ts' });
+
+      (test.adapter as any).tryParseACPJson(JSON.stringify({
+        jsonrpc: '2.0', method: 'ui/diffFileResult',
+        params: { requestId, path: 'src/a.ts', content: '@@ -1 +1 @@\n-old line\n+new line' },
+      }));
+      await vi.waitFor(() => expect(test.frame).toContain('+new line'));
+      expect(test.frame).toContain('-old line');
+      expect(test.messages.some(message => message.content === '/diff' ||
+        message.content.includes('diff --git'))).toBe(false);
+      expect(test.interrupt).not.toHaveBeenCalled();
+
+      // Clicking the conversation side hands focus back; typing reaches the
+      // main composer again while the docked pane stays visible.
+      test.keyboard('mouseclick', { sequence: '\x1b[<0;5;12M' });
+      test.keyboard('mouserelease', { sequence: '\x1b[<0;5;12m' });
+      await pause();
+      for (const character of 'hello') {
+        test.keyboard(character, { sequence: character, insertable: true });
+      }
+      await vi.waitFor(() => expect(test.frame).toContain('hello'));
+      expect(test.frame).toContain('src/a.ts');
+
+      // Focus the pane again from its header, then close it with q.
+      const lines2 = test.frame.split('\n');
+      const fileRow = lines2.findIndex(line => line.includes('src/a.ts'));
+      const paneX = lines2[fileRow].indexOf('src/a.ts') + 2;
+      test.keyboard('mouseclick', { sequence: `\x1b[<0;${paneX};1M` });
+      test.keyboard('mouserelease', { sequence: `\x1b[<0;${paneX};1m` });
+      await pause();
+      test.keyboard('q');
+      await vi.waitFor(() => expect(test.frame).not.toContain('Diff ·'));
+      expect(test.onExit).not.toHaveBeenCalled();
+    } finally { test.close(); }
+  });
+
+  it.each([
+    [120, false], [48, false], [120, true],
+  ])('keeps /diff bulk actions current after working-tree additions (columns=%s, native=%s)', async (columns, noAltScreen) => {
+    clipboard.copy.mockResolvedValue('native');
+    let refresh: (() => void) | undefined;
+    const dispose = vi.fn();
+    vi.spyOn(workspaceWatcher, 'createWorkspaceWatcher').mockImplementation(options => {
+      refresh = options.onChange;
+      return dispose;
+    });
+    const send = vi.spyOn(SiadaACPClient.prototype, 'sendMessage');
+    const test = await harness(24, columns, noAltScreen);
+    try {
+      test.update({ reason: 'banner_info', content: JSON.stringify({
+        version: 'synthetic', working_dir: '.', model: 'synthetic',
+        session_id: 'synthetic-three-pane-acp',
+        slash_commands: [{ name: 'diff', description: 'Show git diff', execution_mode: 'immediate' }],
+      }) });
+      test.keyboard('paste', { sequence: '/diff', insertable: true }); await pause();
+      test.keyboard('return');
+      await vi.waitFor(() => expect(test.frame).toContain('Reading Git diff…'));
+      const requestId = send.mock.calls.find(([content]) => content === '/diff')?.[2]?.requestId;
+      expect(requestId).toBeTruthy();
+      const notify = (method: string, params: Record<string, unknown>) =>
+        (test.adapter as any).tryParseACPJson(JSON.stringify({
+          jsonrpc: '2.0', method, params: { requestId, ...params },
+        }));
+      const clickAction = (label: string) => {
+        const lines = test.frame.split('\n');
+        const row = lines.findIndex(line => line.includes(label));
+        expect(row, test.frame).toBeGreaterThanOrEqual(0);
+        const x = stringWidth(lines[row].slice(0, lines[row].indexOf(label))) + 2;
+        test.keyboard('mouseclick', { sequence: `\x1b[<0;${x};${row + 1}M` });
+        test.keyboard('mouserelease', { sequence: `\x1b[<0;${x};${row + 1}m` });
+      };
+      const fileRequests = () => test.notifications.filter(item => item.method === 'ui/requestDiffFile');
+      const first: DiffFileSummary = {
+        path: 'src/a.ts', status: 'M', additions: 1, deletions: 1, binary: false,
+      };
+      const added: DiffFileSummary = {
+        path: 'src/live.ts', status: 'A', additions: 1, deletions: 0, binary: false,
+      };
+      const binary: DiffFileSummary = {
+        path: 'assets/new.png', status: 'A', additions: 0, deletions: 0, binary: true,
+      };
+      notify('_ui/commandResult', { commandId: 'diff-live-bulk', command: 'diff', content: '', files: [first] });
+      await vi.waitFor(() => expect(test.frame).toContain('Expand all (a)'));
+      await vi.waitFor(() => expect(refresh).toBeDefined());
+      clickAction('Expand all (a)');
+      await vi.waitFor(() => expect(fileRequests().map(item => item.params)).toEqual([
+        { requestId, path: first.path },
+      ]));
+      notify('ui/diffFileResult', { path: first.path, content: '@@ -1 +1 @@\n-old\n+initial line' });
+      await vi.waitFor(() => expect(test.frame).toContain('+initial line'));
+      expect(test.frame).toContain('Collapse all (z)');
+
+      refresh!();
+      expect(test.notifications.filter(item => item.method === 'ui/requestDiffRefresh').at(-1)?.params)
+        .toEqual({ requestId, paths: [first.path] });
+      notify('ui/diffRefreshResult', {
+        files: [first, added, binary],
+        patches: [{ path: first.path, content: '@@ -1 +1 @@\n-old\n+updated line' }],
+      });
+      await vi.waitFor(() => expect(test.frame).toContain(added.path));
+      expect(test.frame).toContain('Expand all (a)');
+      expect(test.frame).toContain('+updated line');
+      expect(test.frame).not.toContain('+initial line');
+      expect(fileRequests()).toHaveLength(1);
+
+      clickAction('Expand all (a)');
+      await vi.waitFor(() => expect(fileRequests().map(item => item.params)).toEqual([
+        { requestId, path: first.path }, { requestId, path: added.path },
+      ]));
+      notify('ui/diffFileResult', { path: added.path, content: '@@ -0,0 +1 @@\n+added line' });
+      await vi.waitFor(() => expect(test.frame).toContain('+added line'));
+      expect(test.frame).toContain('Collapse all (z)');
+      expect(test.frame).toContain('Binary file');
+      refresh!();
+      expect(test.notifications.filter(item => item.method === 'ui/requestDiffRefresh').at(-1)?.params)
+        .toEqual({ requestId, paths: [first.path, added.path, binary.path] });
+
+      clickAction('Collapse all (z)');
+      await vi.waitFor(() => expect(test.frame).not.toContain('+added line'));
+      const later = { ...first, path: 'src/later.ts' };
+      refresh!();
+      expect(test.notifications.filter(item => item.method === 'ui/requestDiffRefresh').at(-1)?.params)
+        .toEqual({ requestId, paths: [] });
+      notify('ui/diffRefreshResult', { files: [first, added, binary, later], patches: [] });
+      await vi.waitFor(() => expect(test.frame).toContain(later.path));
+      expect(test.frame).toContain('Expand all (a)');
+      expect(test.frame).not.toContain('+updated line');
+      expect(fileRequests()).toHaveLength(2);
+      clickAction('Expand all (a)');
+      await vi.waitFor(() => expect(fileRequests().slice(2).map(item => item.params)).toEqual([
+        { requestId, path: first.path }, { requestId, path: added.path }, { requestId, path: later.path },
+      ]));
+      notify('ui/diffFileResult', { path: first.path, content: '@@ -1 +1 @@\n-old\n+latest line' });
+      await vi.waitFor(() => expect(test.frame).toContain('+latest line'));
+      expect(test.frame).not.toContain('+updated line');
+      expect(test.frame).toContain('Collapse all (z)');
+      expect(test.interrupt).not.toHaveBeenCalled();
+      expect(test.messages.some(message => message.content.includes('latest line'))).toBe(false);
+    } finally { test.close(); }
+    expect(dispose).toHaveBeenCalledOnce();
+  });
+
+  it('selects a commit in the docked /diff history and returns to the working tree', async () => {
+    const send = vi.spyOn(SiadaACPClient.prototype, 'sendMessage');
+    const test = await harness(28, 120);
+    try {
+      test.update({ reason: 'banner_info', content: JSON.stringify({
+        version: 'synthetic', working_dir: '.', model: 'synthetic',
+        session_id: 'synthetic-three-pane-acp',
+        slash_commands: [{ name: 'diff', description: 'Show git diff', execution_mode: 'immediate' }],
+      }) });
+      test.keyboard('paste', { sequence: '/diff', insertable: true }); await pause();
+      test.keyboard('return');
+      await vi.waitFor(() => expect(test.frame).toContain('Reading Git diff…'));
+      const requestId = send.mock.calls.find(([content]) => content === '/diff')?.[2]?.requestId;
+      expect(requestId).toBeTruthy();
+
+      (test.adapter as any).tryParseACPJson(JSON.stringify({
+        jsonrpc: '2.0', method: '_ui/commandResult',
+        params: {
+          commandId: 'diff-command', requestId, command: 'diff', content: '',
+          files: [{ path: 'src/a.ts', status: 'M', additions: 2, deletions: 1, binary: false }],
+          commits: [
+            { hash: 'aaa1111', shortHash: 'aaa1111', parents: [], author: 'Ada',
+              authorTime: 1700000000, subject: 'Add parser', refs: 'HEAD -> main' },
+            { hash: 'bbb2222', shortHash: 'bbb2222', parents: ['aaa1111'], author: 'Lin',
+              authorTime: 1690000000, subject: 'Initial import', refs: '' },
+          ],
+        },
+      }));
+      await vi.waitFor(() => expect(test.frame).toContain('History'));
+      expect(test.frame).toContain('Working tree');
+      expect(test.frame).toContain('Add parser');
+      expect(test.frame).toContain('src/a.ts');
+
+      // Expand a working-tree patch, then apply a watcher snapshot that adds a
+      // live file and refreshes the open patch in place.
+      const fileLines = test.frame.split('\n');
+      const fileRow = fileLines.findIndex(line => line.includes('src/a.ts'));
+      const fileX = fileLines[fileRow].indexOf('src/a.ts') + 2;
+      test.keyboard('mouseclick', { sequence: `\x1b[<0;${fileX};${fileRow + 1}M` });
+      test.keyboard('mouserelease', { sequence: `\x1b[<0;${fileX};${fileRow + 1}m` });
+      await vi.waitFor(() => expect(test.notifications.some(
+        item => item.method === 'ui/requestDiffFile',
+      )).toBe(true));
+      (test.adapter as any).tryParseACPJson(JSON.stringify({
+        jsonrpc: '2.0', method: 'ui/diffFileResult',
+        params: {
+          requestId, path: 'src/a.ts',
+          content: '@@ -1 +1 @@\n-old line\n+old line',
+        },
+      }));
+      await vi.waitFor(() => expect(test.frame).toContain('+old line'));
+
+      (test.adapter as any).tryParseACPJson(JSON.stringify({
+        jsonrpc: '2.0', method: 'ui/diffRefreshResult',
+        params: {
+          requestId, error: false, message: '',
+          files: [
+            { path: 'src/a.ts', status: 'M', additions: 3, deletions: 1, binary: false },
+            { path: 'src/live.ts', status: 'A', additions: 1, deletions: 0, binary: false },
+          ],
+          patches: [{
+            path: 'src/a.ts',
+            content: '@@ -1 +1 @@\n-old line\n+live line',
+            error: false,
+          }],
+        },
+      }));
+      await vi.waitFor(() => expect(test.frame).toContain('src/live.ts'));
+      expect(test.frame).toContain('+live line');
+      expect(test.frame).not.toContain('+old line');
+
+      const lines = test.frame.split('\n');
+      const row = lines.findIndex(line => line.includes('Initial import'));
+      expect(row, test.frame).toBeGreaterThanOrEqual(0);
+      const x = lines[row].indexOf('bbb2222') + 2;
+      test.keyboard('mouseclick', { sequence: `\x1b[<0;${x};${row + 1}M` });
+      test.keyboard('mouserelease', { sequence: `\x1b[<0;${x};${row + 1}m` });
+      await vi.waitFor(() => expect(test.notifications.some(
+        item => item.method === 'ui/requestCommitFiles',
+      )).toBe(true));
+      const request = test.notifications.find(item => item.method === 'ui/requestCommitFiles')!;
+      expect(request.params).toEqual({ requestId, commit: 'bbb2222' });
+      await vi.waitFor(() => expect(test.frame).toContain('Loading commit…'));
+
+      (test.adapter as any).tryParseACPJson(JSON.stringify({
+        jsonrpc: '2.0', method: 'ui/commitFilesResult',
+        params: {
+          requestId, commit: 'bbb2222', error: false, message: '',
+          files: [{ path: 'src/new.ts', status: 'A', additions: 3, deletions: 0, binary: false }],
+        },
+      }));
+      await vi.waitFor(() => expect(test.frame).toContain('src/new.ts'));
+      expect(test.frame).not.toContain('src/a.ts');
+      expect(test.frame).toContain('Initial import');
+
+      // The pinned Working tree row switches back without a backend request.
+      const workingLines = test.frame.split('\n');
+      const workingRow = workingLines.findIndex(line => line.includes('Working tree'));
+      expect(workingRow, test.frame).toBeGreaterThanOrEqual(0);
+      const workingX = workingLines[workingRow].indexOf('Working tree') + 2;
+      test.keyboard('mouseclick', { sequence: `\x1b[<0;${workingX};${workingRow + 1}M` });
+      test.keyboard('mouserelease', { sequence: `\x1b[<0;${workingX};${workingRow + 1}m` });
+      await vi.waitFor(() => expect(test.frame).toContain('src/a.ts'));
+      expect(test.frame).not.toContain('src/new.ts');
+
+      // Reopening the cached commit and pressing w still returns to the tree.
+      const commitLines = test.frame.split('\n');
+      const commitRow = commitLines.findIndex(line => line.includes('Initial import'));
+      const commitX = commitLines[commitRow].indexOf('bbb2222') + 2;
+      test.keyboard('mouseclick', { sequence: `\x1b[<0;${commitX};${commitRow + 1}M` });
+      test.keyboard('mouserelease', { sequence: `\x1b[<0;${commitX};${commitRow + 1}m` });
+      await vi.waitFor(() => expect(test.frame).toContain('src/new.ts'));
+      test.keyboard('w');
+      await vi.waitFor(() => expect(test.frame).toContain('src/a.ts'));
+      expect(test.frame).not.toContain('src/new.ts');
+      expect(test.notifications.filter(item => item.method === 'ui/requestCommitFiles')).toHaveLength(1);
+
+      test.keyboard('h');
+      await vi.waitFor(() => expect(test.frame).toContain('▸ History'));
+      expect(test.frame).not.toContain('Initial import');
+      test.keyboard('h');
+      await vi.waitFor(() => expect(test.frame).toContain('▾ History'));
+      expect(test.frame).toContain('Initial import');
+    } finally { test.close(); }
+  });
+
+  it('keeps the /diff pane docked at 80 columns instead of taking over the conversation', async () => {
+    const send = vi.spyOn(SiadaACPClient.prototype, 'sendMessage');
+    const test = await harness(24, 80);
+    setUiLanguage('en'); await pause();
+    try {
+      test.update({ reason: 'banner_info', content: JSON.stringify({
+        version: 'synthetic', working_dir: '.', model: 'synthetic',
+        session_id: 'synthetic-three-pane-acp',
+        slash_commands: [{ name: 'diff', description: 'Show git diff', execution_mode: 'immediate' }],
+      }) });
+      test.keyboard('paste', { sequence: '/diff', insertable: true }); await pause();
+      test.keyboard('return');
+      await vi.waitFor(() => expect(test.frame).toContain('Reading Git diff…'));
+      const requestId = send.mock.calls.find(([content]) => content === '/diff')?.[2]?.requestId;
+      expect(requestId).toBeTruthy();
+
+      (test.adapter as any).tryParseACPJson(JSON.stringify({
+        jsonrpc: '2.0', method: '_ui/commandResult',
+        params: {
+          commandId: 'diff-command', requestId, command: 'diff',
+          content: 'diff --git a/example.txt b/example.txt\n--- a/example.txt\n+++ b/example.txt\n@@ -1 +1 @@\n-old\n+new',
+        },
+      }));
+      await vi.waitFor(() => expect(test.frame).toContain('+new'));
+      // The conversation and composer remain visible beside the docked pane.
+      expect(test.frame).toContain('Type a message');
+
+      const lines = test.frame.split('\n');
+      const row = lines.findIndex(line => line.includes('+new'));
+      expect(row, test.frame).toBeGreaterThanOrEqual(0);
+      test.keyboard('mouseclick', { sequence: `\x1b[<0;70;${row + 1}M` });
+      await pause();
+      test.keyboard('q');
+      await vi.waitFor(() => expect(test.frame).not.toContain('Diff ·'));
+      expect(test.frame).toContain('Type a message');
+    } finally { test.close(); }
+  });
+
+  it('keeps the history header and working tree row visible in native full-screen mode', async () => {
+    const send = vi.spyOn(SiadaACPClient.prototype, 'sendMessage');
+    const test = await harness(43, 140, true);
+    try {
+      test.update({ reason: 'banner_info', content: JSON.stringify({
+        version: 'synthetic', working_dir: '.', model: 'synthetic',
+        session_id: 'synthetic-three-pane-acp',
+        slash_commands: [{ name: 'diff', description: 'Show git diff', execution_mode: 'immediate' }],
+      }) });
+      test.keyboard('paste', { sequence: '/diff', insertable: true }); await pause();
+      test.keyboard('return');
+      await vi.waitFor(() => expect(test.frame).toContain('Reading Git diff…'));
+      const requestId = send.mock.calls.find(([content]) => content === '/diff')?.[2]?.requestId;
+      expect(requestId).toBeTruthy();
+
+      const commits = Array.from({ length: 100 }, (_, index) => ({
+        hash: `c${String(index).padStart(7, '0')}`,
+        shortHash: `c${String(index).padStart(7, '0')}`,
+        parents: [],
+        author: 'Ada',
+        authorTime: 1_700_000_000,
+        subject: `Commit ${index} ${'x'.repeat(80)}`,
+        refs: index === 0 ? 'HEAD -> main' : '',
+      }));
+      (test.adapter as any).tryParseACPJson(JSON.stringify({
+        jsonrpc: '2.0', method: '_ui/commandResult',
+        params: {
+          commandId: 'diff-command', requestId, command: 'diff', content: '',
+          files: [{ path: 'src/a.ts', status: 'M', additions: 2, deletions: 1, binary: false }],
+          commits,
+        },
+      }));
+      await vi.waitFor(() => expect(test.frame).toContain('History'));
+      expect(test.frame).toContain('History · 100 commits');
+      expect(test.frame).toContain('Working tree');
+      expect(test.frame).toContain('Tab history');
+    } finally { test.close(); }
+  });
+
   it('exports through the real input and writes the rendered conversation without a backend request', async () => {
     const actual = await vi.importActual<typeof import('../src/utils/conversationExport.js')>(
       '../src/utils/conversationExport.js');
@@ -580,7 +1543,8 @@ describe('three-pane real App and ACP state', () => {
       expect(test.frame).toContain('Draft 中文 input');
       expect(test.app.getSelection().isCollapsed).toBe(true);
 
-      await test.selectText('synthetic', 9);
+      // The model also appears in the non-selectable agent navigation below input.
+      await test.selectText('synthetic  │', 9);
       expect(clipboard.copy.mock.calls.at(-1)?.[0]).toBe('synthetic');
       test.keyboard('c', { ctrl: true });
       await pause();

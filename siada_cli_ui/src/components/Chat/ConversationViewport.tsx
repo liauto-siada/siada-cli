@@ -2,7 +2,8 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { Box, Text, getBoundingBox, getVerticalScrollbarBoundingBox, measureElement, ResizeObserver, useApp, useStdout, type DOMElement } from '@jrichman/ink';
 import stringWidth from '../../utils/terminalWidth.js';
 import { useKeypress, type Key } from '../../hooks/useKeypress.js';
-import { isMermaidControlAt } from '../../utils/mermaidControls.js';
+import { isConversationNavigationKey } from '../../utils/conversationNavigation.js';
+import { isMermaidControlAt, moveVisibleMermaid } from '../../utils/mermaidControls.js';
 import { useMouseTracking } from '../../hooks/useMouseTracking.js';
 import type { CtrlCContext } from '../../hooks/useQuitShortcut.js';
 import type { Message as ChatMessage } from '../../types/index.js';
@@ -33,6 +34,11 @@ import {
 } from '../../utils/conversationSelection.js';
 
 interface ConversationViewportProps {
+  nativeLive?: boolean;
+  nativeReading?: boolean;
+  nativeNavigation?: { sequence: number; key: Key };
+  latestQuestion?: ChatMessage;
+  viewState?: ConversationViewState;
   inputTip?: string | null;
   externalHoverTip?: string | null;
   footerOffset?: number;
@@ -56,6 +62,13 @@ interface ConversationViewportProps {
   onCtrlC?: (context?: CtrlCContext) => void;
   interruptNotice?: string | null;
   composerSelection?: React.RefObject<SelectionSurface>;
+}
+
+export interface ConversationViewState {
+  top: number;
+  following: boolean;
+  anchor?: { id: string; offset: number } | null;
+  expanded?: Array<[string, boolean]>;
 }
 
 interface ContentBlock {
@@ -554,6 +567,8 @@ export const ConversationViewport: React.FC<ConversationViewportProps> = ({
   composerSelection, composerActive = active, presentation = false, activityLabel, keepMouseTracking = false,
   footerOffset = 0, externalHoverTip, mouseActive = active, mouseOverlayRef, mouseScrollBottom,
   collapsedStateRef,
+  nativeLive = false, nativeReading = false, nativeNavigation, latestQuestion,
+  viewState,
 }) => {
   const themeVersion = useThemeVersion();
   const uiLanguage = useUiLanguage();
@@ -563,6 +578,7 @@ export const ConversationViewport: React.FC<ConversationViewportProps> = ({
   const textSelection = useRef<ConversationTextSelection | null>(null);
   const composerSelectionId = '__composer__';
   const selectionOwner = useRef<'history' | 'composer' | null>(null);
+  const selectedSurfaceRoot = useRef<DOMElement | null>(null);
   const blockRefs = useRef(new Map<string, DOMElement>());
   const onBlockRef = useCallback((id: string, node: DOMElement | null) => {
     if (node) blockRefs.current.set(id, node);
@@ -628,6 +644,8 @@ export const ConversationViewport: React.FC<ConversationViewportProps> = ({
     return () => clearTimeout(timer);
   }, [copyNotice]);
   const blocks = useMemo(() => conversationBlocks(displayedMessages, presentation), [displayedMessages, presentation]);
+  // Keep wide glyphs out of the scrollbar's dedicated terminal cell.
+  const historyWidth = Math.max(1, width - 1);
   const rootRef = useRef<DOMElement>(null);
   const scrollbarDrag = useRef<{ offset: number } | null>(null);
   const pinRef = useRef<DOMElement>(null);
@@ -646,13 +664,13 @@ export const ConversationViewport: React.FC<ConversationViewportProps> = ({
     else headingRefs.current.delete(id);
   }, []);
   const [bannerRef, bannerHeight] = useMeasuredHeight();
-  const [scrollPosition, setScrollPosition] = useState({ top: 0 });
+  const [scrollPosition, setScrollPosition] = useState({ top: viewState?.top ?? 0 });
   const scrollTop = scrollPosition.top;
   // Following mode can change while the numeric offset stays the same.
   const setScrollTop = useCallback((top: number) => setScrollPosition({ top }), []);
-  const anchor = useRef<{ id: string; offset: number } | null>(null);
-  const following = useRef(!bannerProps || messages.length === 0);
-  const [expanded, setExpanded] = useState<Map<string, boolean>>(new Map());
+  const anchor = useRef<{ id: string; offset: number } | null>(viewState?.anchor ?? null);
+  const following = useRef(viewState?.following ?? (!bannerProps || messages.length === 0));
+  const [expanded, setExpanded] = useState<Map<string, boolean>>(new Map(viewState?.expanded));
   if (collapsedStateRef) collapsedStateRef.current = expanded;
   // Replace the cache before measuring a new layout, never after child layout effects.
   const measured = useMemo(() => new Map<string, number>(), [width, themeVersion, isCollapsed, uiLanguage]);
@@ -695,10 +713,10 @@ export const ConversationViewport: React.FC<ConversationViewportProps> = ({
     const result = [bannerProps ? bannerHeight : 0];
     for (const block of blocks) {
       result.push(result[result.length - 1] +
-        (measured.get(block.id) ?? estimateBlockRows(block, width, collapsed(block.id))));
+        (measured.get(block.id) ?? estimateBlockRows(block, historyWidth, collapsed(block.id))));
     }
     return result;
-  }, [blocks, width, collapsed, measured, revision, bannerProps, bannerHeight]);
+  }, [blocks, historyWidth, collapsed, measured, revision, bannerProps, bannerHeight]);
   const total = offsets[offsets.length - 1];
   const maximum = Math.max(0, total - viewportRows);
   const anchorIndex = anchor.current ? blocks.findIndex(block => block.id === anchor.current?.id) : -1;
@@ -720,6 +738,7 @@ export const ConversationViewport: React.FC<ConversationViewportProps> = ({
       }
     }
   }
+  if (nativeLive && !stickyUser && blocks.length > 0) stickyUser = latestQuestion;
   let start = 0;
   while (start < blocks.length && offsets[start + 1] < position - viewportRows) start++;
   let end = start;
@@ -729,7 +748,7 @@ export const ConversationViewport: React.FC<ConversationViewportProps> = ({
     const index = blocks.findIndex(block => block.id === id);
     const block = blocks[index];
     if (block && collapsed(id) && following.current &&
-      total + estimateBlockRows(block, width, false) - (offsets[index + 1] - offsets[index]) > viewportRows) {
+      total + estimateBlockRows(block, historyWidth, false) - (offsets[index + 1] - offsets[index]) > viewportRows) {
       // Keep the heading in view when expansion grows the history beyond its viewport.
       const first = blocks.findIndex((_, index) => offsets[index + 1] > position);
       anchor.current = first >= 0 ? { id: blocks[first].id, offset: position - offsets[first] } : null;
@@ -743,7 +762,7 @@ export const ConversationViewport: React.FC<ConversationViewportProps> = ({
       if (next.size > 256) next.delete(next.keys().next().value!);
       return next;
     });
-  }, [blocks, collapsed, defaultCollapsed, measured, offsets, position, total, viewportRows, width]);
+  }, [blocks, collapsed, defaultCollapsed, measured, offsets, position, total, viewportRows, historyWidth]);
   const scroll = (delta: number) => {
     const next = Math.max(0, Math.min(maximum, committedPosition.current + delta));
     if (next === committedPosition.current) return false;
@@ -784,6 +803,11 @@ export const ConversationViewport: React.FC<ConversationViewportProps> = ({
     }
   };
   const historyTurn = blocks.find((_, index) => offsets[index + 1] > position)?.turn ?? users.length;
+  useLayoutEffect(() => {
+    if (viewState) Object.assign(viewState, {
+      top: position, following: following.current, anchor: anchor.current, expanded: [...expanded],
+    });
+  });
   const directoryStart = Math.max(0, selectedTurn - Math.floor(viewportRows / 2));
   const mouseTarget = (point: MousePoint): string | null => {
     if (containsPoint(mouseOverlayRef?.current ?? null, point)) return null;
@@ -804,7 +828,6 @@ export const ConversationViewport: React.FC<ConversationViewportProps> = ({
   };
   const clipRef = useRef({ x: 0, y: 0, width, height: viewportRows });
   const refreshSelectionLayout = (owner = selectionOwner.current) => {
-    if (!rootRef.current || directory) return;
     if (owner === 'composer') {
       const surface = composerSelection?.current;
       if (!surface?.root) return;
@@ -818,6 +841,7 @@ export const ConversationViewport: React.FC<ConversationViewportProps> = ({
       textSelection.current?.observe(layout);
       return;
     }
+    if (!rootRef.current || directory) return;
     const bounds = getBoundingBox(rootRef.current);
     const top = stickyUser ? 1 : 0;
     const clip = { ...bounds, y: bounds.y + top, height: Math.max(0, bounds.height - top), width: Math.max(1, bounds.width - 1) };
@@ -852,6 +876,9 @@ export const ConversationViewport: React.FC<ConversationViewportProps> = ({
     } else if (!edge) stopEdgeScroll();
   };
   useLayoutEffect(() => {
+    // A panel and the draft share the selection engine, but never a text range.
+    if (selectionOwner.current === 'composer' &&
+      selectedSurfaceRoot.current !== composerSelection?.current.root) clearSelection();
     if (!mouseActive) {
       stopEdgeScroll();
       updateHover(null);
@@ -864,6 +891,11 @@ export const ConversationViewport: React.FC<ConversationViewportProps> = ({
       return;
     }
     refreshSelectionLayout();
+    if (selectionOwner.current === 'composer' &&
+      textSelection.current && !textSelection.current.matchesSource(layout)) {
+      clearSelection();
+      return;
+    }
     if (drag.current?.pointer && drag.current.moved) updateSelectionRef.current(drag.current.pointer);
     textSelection.current?.paint(layout, selection);
     // Recheck after scrolling, resizing or streaming moves a heading under the pointer.
@@ -873,6 +905,10 @@ export const ConversationViewport: React.FC<ConversationViewportProps> = ({
     if (!composerSelection) return;
     const update = () => {
       if (selectionOwner.current !== 'composer') return;
+      if (selectedSurfaceRoot.current !== composerSelection.current.root) {
+        clearSelection();
+        return;
+      }
       refreshSelectionLayout('composer');
       if (textSelection.current && !textSelection.current.matchesSource(layout)) {
         clearSelection();
@@ -885,7 +921,8 @@ export const ConversationViewport: React.FC<ConversationViewportProps> = ({
       if (composerSelection.current.onUpdate === update) composerSelection.current.onUpdate = undefined;
     };
   });
-  useKeypress(key => {
+  const handleKeypress = (key: Key) => {
+    if (nativeLive && isConversationNavigationKey(key)) return;
     const isWheel = key.name === 'wheelup' || key.name === 'wheeldown';
     if (!isWheel && !active && !mouseActive && !composerActive) return;
     if (key.name === 'escape') scrollbarDrag.current = null;
@@ -952,7 +989,7 @@ export const ConversationViewport: React.FC<ConversationViewportProps> = ({
         releasePoint = drag.current.pointer ?? drag.current.point;
       }
       const navigationTarget = mouseActive ? mouseTarget(releasePoint) : null;
-      const inComposer = navigationTarget !== 'bottom' && composerActive && !directory &&
+      const inComposer = navigationTarget !== 'bottom' && composerActive &&
         containsPoint(composerSelection?.current.root ?? null, releasePoint);
       if (!mouseActive && !inComposer &&
         !(drag.current && selectionOwner.current === 'composer' && key.name !== 'mouseclick')) {
@@ -971,7 +1008,7 @@ export const ConversationViewport: React.FC<ConversationViewportProps> = ({
         const owner = inComposer ? 'composer' : 'history';
         const extendingOwner = !selectionOwner.current || selectionOwner.current === owner;
         refreshSelectionLayout(owner);
-        const point = !directory && target !== 'pin' && target !== 'bottom' &&
+        const point = (inComposer || !directory) && target !== 'pin' && target !== 'bottom' &&
           (inComposer || mouseActive && containsPoint(rootRef.current, releasePoint))
           ? layout.hit(releasePoint, true, !inComposer) : undefined;
         const textHit = point ? layout.hit(releasePoint, false) : undefined;
@@ -996,6 +1033,7 @@ export const ConversationViewport: React.FC<ConversationViewportProps> = ({
         const unit = count === 3 ? 'line' : count === 2 ? 'word' : 'character';
         if (point) {
           selectionOwner.current = owner;
+          selectedSurfaceRoot.current = inComposer ? composerSelection?.current.root ?? null : null;
           textSelection.current ??= new ConversationTextSelection(
             inComposer ? [composerSelectionId] : blocks.map(block => block.id), point, unit, layout,
             new Set(blocks.filter(block => block.continuation).map(block => block.id)),
@@ -1084,7 +1122,27 @@ export const ConversationViewport: React.FC<ConversationViewportProps> = ({
     else if (directory && key.name === 'down') setSelectedTurn(value => Math.min(users.length - 1, value + 1));
     else if (directory && key.name === 'return') { jump(selectedTurn); setDirectory(false); }
     else if (presentation && key.name === 'escape' && !directory && !following.current) bottom();
-  }, { isActive: active || mouseActive || composerActive || keepMouseTracking });
+  };
+  useKeypress(handleKeypress, { isActive: active || mouseActive || composerActive || keepMouseTracking });
+  const navigationHandler = useRef(handleKeypress);
+  navigationHandler.current = handleKeypress;
+  const appliedNavigation = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    if (!nativeNavigation || nativeLive || appliedNavigation.current === nativeNavigation.sequence) return;
+    const key = nativeNavigation.key;
+    if (key.ctrl && key.alt && (key.name === 'left' || key.name === 'right')) {
+      // The first layout can still be measuring a remounted diagram.
+      if (!moveVisibleMermaid(stdout, key.name === 'left' ? -1 : 1)) return;
+    } else navigationHandler.current(key);
+    appliedNavigation.current = nativeNavigation.sequence;
+  }, [nativeNavigation, nativeLive, revision, stdout]);
+  useEffect(() => {
+    if (!nativeLive) return;
+    setDirectory(false);
+    following.current = true;
+    anchor.current = null;
+    setUnread(false);
+  }, [nativeLive]);
   const pinLines = useMemo(() => {
     const lines: string[] = [];
     // Wrap only the pinned prompt, using terminal display cells for CJK.
@@ -1110,6 +1168,7 @@ export const ConversationViewport: React.FC<ConversationViewportProps> = ({
   const bottomLabel = HISTORY_TIPS.bottomButton(width < 100, unread);
   const tipWidth = showBottomButton ? Math.max(1, Math.floor((width - stringWidth(bottomLabel)) / 2) - 1) : undefined;
   const footerTip = interruptNotice || copyNotice || hoverHint || inputTip ||
+    (nativeReading ? t('会话阅读 · Ctrl+End 返回实时输出 · Esc 返回', 'Conversation · Ctrl+End to live output · Esc back') : '') ||
     (presentation || following.current ? '' : HISTORY_TIPS.jump(unread));
   const visibleTip = tipWidth && stringWidth(footerTip) > tipWidth
     ? footerTip.replace(/^Click to ([a-z])/, (_match, initial: string) => initial.toUpperCase())
@@ -1128,12 +1187,13 @@ export const ConversationViewport: React.FC<ConversationViewportProps> = ({
           </Text>
         </Box>)}
     </Box> : <Box ref={rootRef} height={viewportRows} flexShrink={0} overflowY="scroll" overflowX="hidden"
+      paddingRight={1}
       scrollTop={position} scrollbarStyle="thin" scrollbarThumbColor={colors.gray[500]} flexDirection="column">
       {bannerProps && start === 0 ? <Box ref={bannerRef} flexShrink={0} flexDirection="column">
         <Banner {...bannerProps} interactive={active && !directory} />
       </Box> : null}
       <Box height={Math.max(0, offsets[start] - (bannerProps && start === 0 ? bannerHeight : 0))} flexShrink={0} />
-      {blocks.slice(start, end).map(block => <ConversationBlock key={block.id} block={block} width={width}
+      {blocks.slice(start, end).map(block => <ConversationBlock key={block.id} block={block} width={historyWidth}
         presentation={presentation}
         collapsed={collapsed(block.id)} onMeasure={onMeasure} onHeadingRef={onHeadingRef} onBlockRef={onBlockRef}
         hovered={hovered === `block:${block.id}`} />)}

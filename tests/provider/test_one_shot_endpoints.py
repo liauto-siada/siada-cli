@@ -10,6 +10,7 @@ import pytest
 from openai import AsyncOpenAI
 
 from siada.provider import one_shot, provider_factory
+from siada.provider.chat_completions import ChatCompletionsClient
 from siada.provider.default import chat_completions, responses_transport
 from siada.provider.default.default_provider import DefaultProvider
 from siada.provider.request_config import default_credentials_scope, get_default_credentials
@@ -72,20 +73,48 @@ def runtime(monkeypatch):
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=stream, request=request)
         return httpx.Response(200, json=payload, request=request)
 
-    def make_client(**kwargs):
-        client = AsyncOpenAI(
+    def make_client(client_type=AsyncOpenAI, **kwargs):
+        client = client_type(
             **kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
         )
         clients.append(client)
         return client
 
-    monkeypatch.setattr(chat_completions, "AsyncOpenAI", make_client)
+    monkeypatch.setattr(
+        chat_completions, "ChatCompletionsClient", lambda **kwargs: make_client(ChatCompletionsClient, **kwargs),
+    )
     monkeypatch.setattr(responses_transport, "AsyncOpenAI", make_client)
     monkeypatch.setenv("BASE_URL", "https://main.test/v1")
     monkeypatch.setenv("API_KEY", "synthetic-main-key")
     monkeypatch.setattr(provider_factory, "_discover_providers", lambda: None)
     monkeypatch.setattr(provider_factory, "provider_map", {"default": DefaultProvider()})
     return requests, clients
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_kimi_one_shot_preserves_parallel_history_on_wire(runtime, stream):
+    requests, _ = runtime
+    history = [{"role": "user", "content": "read two records"}]
+    history.extend(
+        {"type": "function_call", "call_id": call_id, "name": "lookup", "arguments": "{}"}
+        for call_id in ("call-a", "call-b")
+    )
+    history.extend(
+        {"type": "function_call_output", "call_id": call_id, "output": "found"}
+        for call_id in ("call-a", "call-b")
+    )
+    original = deepcopy(history)
+    async with provider_factory.provider_runtime():
+        await one_shot.one_shot_completion(
+            history, model="kimi-k3", provider="default", stream=stream,
+        )
+
+    messages = json.loads(requests[0].content)["messages"]
+    assert [message["role"] for message in messages] == ["user", "assistant", "tool", "tool"]
+    assert [call["id"] for call in messages[1]["tool_calls"]] == ["call-a", "call-b"]
+    assert [message["tool_call_id"] for message in messages[2:]] == ["call-a", "call-b"]
+    assert history == original
 
 
 @pytest.mark.asyncio
@@ -302,7 +331,7 @@ async def test_shutdown_closes_independent_clients_even_after_close_failure(monk
     monkeypatch.setenv("BASE_URL", "https://main.test/v1")
     monkeypatch.setenv("API_KEY", "synthetic-main-key")
     if protocol == "chat":
-        monkeypatch.setattr(chat_completions, "AsyncOpenAI", make_client)
+        monkeypatch.setattr(chat_completions, "ChatCompletionsClient", make_client)
         factory = chat_completions.DefaultChatClientFactory()
         lookup = factory.get_client
     else:

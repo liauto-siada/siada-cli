@@ -20,6 +20,7 @@ from siada.provider.token_counting import token_counting_info_from_model
 from siada.services.input_processor import process_input
 from siada.services.model_wrapper import ModelWrapper
 from siada.session.session_models import SessionState
+from tests.fixtures.compaction_images import png_data_url, synthetic_images
 
 
 @pytest.fixture(autouse=True)
@@ -100,9 +101,7 @@ def test_request_counts_follow_actual_protocol_not_configured_name(token_request
         context.session.state.context_token_baseline = None
     delta = [{"role": "user", "content": "continue"}]
     budget = 220 if protocol == "gemini" else 110
-    expected_tokens = (
-        1000 + budget if incremental else budget * (3 if protocol == "responses" else 2)
-    )
+    expected_tokens = 1000 + budget if incremental else budget * 2
     diagnostics = {}
     assert estimator.estimate_request_tokens(context, agent, items + delta, "# Test", diagnostics=diagnostics) == expected_tokens
     assert diagnostics == {
@@ -183,11 +182,11 @@ def test_mcp_schema_is_deferred_without_disabling_signature_or_warm_budget(token
     assert "reason=remote_prompt" in caplog.text
 
 
-@pytest.mark.parametrize("protocol, expected", [("chat", 506_029), ("responses", 759_043)])
+@pytest.mark.parametrize("protocol", ["chat", "responses"])
 @pytest.mark.parametrize("model_name", ["gpt-6-synthetic", "glm-test"])
 @pytest.mark.parametrize("signature_available", [False, True])
-def test_only_responses_full_recounts_receive_additional_buffer(
-    token_request, monkeypatch, caplog, protocol, expected, model_name, signature_available,
+def test_full_recounts_do_not_inflate_visible_content(
+    token_request, monkeypatch, caplog, protocol, model_name, signature_available,
 ):
     context, agent, items = token_request
     context.session.state.context_token_baseline = None
@@ -196,15 +195,14 @@ def test_only_responses_full_recounts_receive_additional_buffer(
     )
     counter = Mock(side_effect=[506_019, 10])
     monkeypatch.setattr(estimator, "calculate_tokens", counter)
-    assert estimator.estimate_request_tokens(context, agent, items, "# Test") == expected
+    assert estimator.estimate_request_tokens(context, agent, items, "# Test") == 506_029
     assert counter.call_count == 2
     assert f"protocol={protocol}" in caplog.text
-    assert f"pre_buffer_tokens=506029 buffer_tokens={expected - 506_029} buffer_factor={'1.5' if protocol == 'responses' else '1.0'}" in caplog.text
-    assert "conservative_responses_reasoning_buffer" in caplog.text if protocol == "responses" else "buffer_reason=none" in caplog.text
+    assert "opaque_tokens=0" in caplog.text
 
 
 @pytest.mark.parametrize("fallback", [False, True])
-def test_responses_buffer_preserves_existing_counter_safety_margin(token_request, monkeypatch, caplog, fallback):
+def test_responses_recount_preserves_counter_safety_margin(token_request, monkeypatch, caplog, fallback):
     from siada.agent_hub.context_filter import utils
 
     context, agent, items = token_request
@@ -216,29 +214,38 @@ def test_responses_buffer_preserves_existing_counter_safety_margin(token_request
     else:
         monkeypatch.setattr(utils, "_calculate_tokens", Mock(return_value=1000))
     before = utils.calculate_tokens("glm-test", items) + utils.calculate_tokens("glm-test", "# Test")
-    assert estimator.estimate_request_tokens(context, agent, items, "# Test") == before * 3 // 2
+    assert estimator.estimate_request_tokens(context, agent, items, "# Test") == before
     if not fallback:
         assert before == 2200
-        assert "raw_tokens=2000 safety_tokens=200 budget_tokens=3300" in caplog.text
+        assert "raw_tokens=2000 safety_tokens=200 budget_tokens=2200" in caplog.text
     else:
         assert "char_fallback" in caplog.text
 
 
-def test_reasoning_profile_counts_items_and_carrier_lengths_without_logging_content(token_request, monkeypatch, caplog):
+@pytest.mark.parametrize("fallback", [False, True])
+def test_responses_recount_estimates_only_opaque_items_separately(token_request, monkeypatch, caplog, fallback):
+    from siada.agent_hub.context_filter import utils
+
     context, agent, _ = token_request
     context.session.state.context_token_baseline = None
     context.runtime_session.token_counting_info = token_counting.TokenCountingInfo("glm-test", "responses")
     items = [
-        {"type": "reasoning", "encrypted_content": "synthetic-secret-carrier", "summary": [
+        {"type": "reasoning", "encrypted_content": "r" * 160, "summary": [
             {"type": "summary_text", "text": "synthetic secret thought"},
         ]},
-        {"type": "reasoning", "encrypted_content": "abcd", "summary": []},
+        {"type": "compaction", "encrypted_content": "c" * 160},
         {"role": "user", "content": 'quoted {"type":"reasoning","encrypted_content":"not-a-carrier"}'},
     ]
-    monkeypatch.setattr(estimator, "calculate_tokens", Mock(return_value=10))
-    assert estimator.estimate_request_tokens(context, agent, items, "# Test") == 30
-    assert "reasoning_items=2 encrypted_content_chars=28" in caplog.text
-    assert "synthetic-secret-carrier" not in caplog.text
+    original = copy.deepcopy(items)
+    counter = Mock(return_value=100, side_effect=ValueError if fallback else None)
+    monkeypatch.setattr(utils, "_calculate_tokens", counter)
+    projected = [{"role": "assistant", "content": "synthetic secret thought"}, items[-1]]
+    visible_tokens = utils.calculate_tokens("glm-test", projected) + utils.calculate_tokens("glm-test", "# Test")
+    assert estimator.estimate_request_tokens(context, agent, items, "# Test") == visible_tokens + 66
+    assert counter.call_args_list[-2].args[1] == projected
+    assert "opaque_tokens=60 reasoning_items=1 encrypted_content_chars=160" in caplog.text
+    assert items == original
+    assert "r" * 160 not in caplog.text and "c" * 160 not in caplog.text
     assert "synthetic secret thought" not in caplog.text
     assert "not-a-carrier" not in caplog.text
 
@@ -266,9 +273,27 @@ def test_input_profile_counts_images_without_decoding_or_parsing_user_text():
     assert profile == dict(
         image_blocks=4, inline_image_chars=2 * len(inline_url), referenced_images=2,
         text_chars=len(text) + len("tool text") + len("reasoning text"), max_text_chars=len(text),
-        reasoning_items=1, encrypted_content_chars=0,
+        reasoning_items=1, encrypted_content_chars=0, user_images=3, tool_images=1,
     )
     assert original == before
+
+
+def test_responses_counts_new_opaque_items_without_recounting_usage_prefix(token_request, monkeypatch):
+    from siada.agent_hub.context_filter import utils
+
+    context, agent, items = token_request
+    info = token_counting.TokenCountingInfo("glm-test", "responses")
+    context.runtime_session.token_counting_info = info
+    prefix = [*items, {"type": "reasoning", "encrypted_content": "r" * 1600, "summary": []}]
+    context.session.state.context_token_baseline = estimator.RequestTokenBaseline.from_response(
+        estimator.request_token_signature(context, agent, "# Test"), prefix,
+        Usage(requests=1, input_tokens=900, output_tokens=100, total_tokens=1000), session_id=context.session_id,
+    )
+    counter = Mock(return_value=100)
+    monkeypatch.setattr(utils, "_calculate_tokens", counter)
+    delta = {"type": "compaction", "encrypted_content": "c" * 160}
+    assert estimator.estimate_request_tokens(context, agent, [*prefix, delta], "# Test") == 1143
+    counter.assert_called_once_with("glm-test", [], tools=None)
 
 
 @pytest.mark.parametrize("incremental", [False, True])
@@ -296,6 +321,25 @@ def test_info_budget_logs_image_profile_with_explicit_scope(token_request, monke
     assert "max_text_chars=24" in effective.getMessage()
     assert "synthetic sensitive" not in caplog.text
     assert "synthetic-sensitive-image" not in caplog.text
+
+
+def test_delta_counts_new_tool_image_on_top_of_server_measured_prefix(token_request, synthetic_images, caplog):
+    from siada.agent_hub.context_filter.utils import calculate_tokens
+
+    context, agent, prefix = token_request
+    url = png_data_url(synthetic_images["large"])
+    delta = [
+        {"type": "function_call", "call_id": "synthetic-call", "name": "read_file", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "synthetic-call", "output": [
+            {"type": "input_image", "image_url": url, "detail": "high"},
+        ]},
+    ]
+    expected_delta = calculate_tokens("glm-test", delta)
+    assert estimator.estimate_request_tokens(context, agent, prefix + delta, "# Test") == 1000 + expected_delta
+    log = next(record.getMessage() for record in caplog.records if "[CTX-BUILD][effective]" in record.getMessage())
+    assert "token_mode=delta_only baseline_source=server_usage" in log
+    assert "user_images=0 tool_images=1 image_tokens=765" in log
+    assert "image_estimator=local:high_tiles" in log and url not in log
 
 
 def test_incremental_counts_only_post_response_additions_without_tools_or_instructions(token_request, monkeypatch, caplog):
@@ -608,11 +652,11 @@ def test_counting_semantics_invalidate_anchor(token_request, monkeypatch, change
             SimpleNamespace(model="glm-test", supports_native_responses_items=True),
         )
     else:
-        monkeypatch.setattr(estimator, "_REQUEST_TOKEN_DOMAIN_VERSION", 2)
+        monkeypatch.setattr(estimator, "_REQUEST_TOKEN_DOMAIN_VERSION", estimator._REQUEST_TOKEN_DOMAIN_VERSION + 1)
     assert estimator.request_token_signature(context, agent, "# Test") != baseline.signature
     counter = Mock(return_value=10)
     monkeypatch.setattr(estimator, "calculate_tokens", counter)
-    assert estimator.estimate_request_tokens(context, agent, items, "# Test") == (30 if change == "protocol" else 20)
+    assert estimator.estimate_request_tokens(context, agent, items, "# Test") == 20
     assert counter.call_count == 2
 
 
@@ -671,7 +715,7 @@ def test_effective_wire_schema_changes_invalidate_anchor(token_request, monkeypa
     assert estimator.request_token_signature(context, agent, "# Test") != signature
     counter = Mock(return_value=10)
     monkeypatch.setattr(estimator, "calculate_tokens", counter)
-    assert estimator.estimate_request_tokens(context, agent, items, "# Test") == (30 if native else 20)
+    assert estimator.estimate_request_tokens(context, agent, items, "# Test") == 20
     assert counter.call_count == 2
     assert context.session.state.context_token_baseline is None
 

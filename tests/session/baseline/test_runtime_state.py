@@ -157,6 +157,7 @@ def test_repeated_state_restore_keeps_usage_receipts_and_legal_empty_values(base
     response = SimpleNamespace(usage=baseline.usage(120, 30), response_id="synthetic-response")
     record_response(context, response)
     record_response(context, response)
+    assert session.state.cache_usage.to_payload() == {"cache_read": 20, "prompt_total": 140}
     current = load_state(store.session_folder, session.session_id)
     current["delivered_notifications"] = [notification_identity("already delivered task")]
     from siada.services.session_storage import write_json
@@ -165,9 +166,11 @@ def test_repeated_state_restore_keeps_usage_receipts_and_legal_empty_values(base
     for version in (current["state_version"] + 1, current["state_version"] + 2):
         with storage_transaction(store.session_folder):
             restored = restore_state(store.session_folder, session.session_id, snapshot)
+        session.state.cache_usage = None
         apply_state(context, restored)
         assert restored["state_version"] == version
         assert restored["usage_records"] == {"synthetic-response": serialize_usage(response.usage)}
+        assert session.state.cache_usage.to_payload() == {"cache_read": 20, "prompt_total": 140}
         assert restored["pending_notifications"] == []
         assert context.todos == [] and context.todo_turns_since_write == 0
         assert not (store.session_folder / "goal.json").exists()

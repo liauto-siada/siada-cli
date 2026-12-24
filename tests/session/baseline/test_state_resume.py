@@ -252,7 +252,9 @@ async def test_resume_stages_unfinished_tree_and_preserves_finished_results(base
     await SiadaRunner._prepare_context_for_run(context, fresh)
     await SiadaRunner._prepare_context_for_run(context, fresh)
     assert context.root_session_id == original.session_id
-    assert context.hook_pending_contexts == [note]
+    assert note in context.hook_pending_contexts
+    assert len(context.hook_pending_contexts) == 2
+    assert sum("[Session resume notice]" in text for text in context.hook_pending_contexts) == 1
     assert fresh.state.pending_subagent_resume_note is None
     assert (original.openai_session.session_folder / "subagents" / "index.json").read_bytes() == before
     assert "saved result" in subagent_persistence.read_log_tail(root, original.session_id, "done")
@@ -558,7 +560,8 @@ async def test_repeated_resume_does_not_duplicate_unfinished_notice(baseline):
     await SiadaRunner._prepare_context_for_run(context, fresh)
     load_and_restore(original, fresh)
     await SiadaRunner._prepare_context_for_run(context, fresh)
-    assert len(context.hook_pending_contexts) == 1
+    assert sum("[Sub-agent resume notice]" in text for text in context.hook_pending_contexts) == 1
+    assert sum("[Session resume notice]" in text for text in context.hook_pending_contexts) == 2
 
 
 @pytest.mark.asyncio

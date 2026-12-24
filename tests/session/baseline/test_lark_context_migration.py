@@ -105,7 +105,7 @@ async def test_lark_prepares_owned_context_before_initialization_and_streaming(
     monkeypatch.setattr(SiadaRunner, "get_agent", AsyncMock(return_value=driver))
     monkeypatch.setattr(SiadaRunner, "_build_agent_context", AsyncMock(return_value=context))
     monkeypatch.setattr(SiadaRunner, "_build_run_config", lambda *args: RunConfig(tracing_disabled=True))
-    monkeypatch.setattr("siada.services.siada_runner.set_trace_processors", lambda *args: None)
+    monkeypatch.setattr("siada.agent_hub.coder.tracing.processor_dispatcher.set_trace_processors", lambda *args: None)
     monkeypatch.setattr("siada.services.siada_runner.create_detailed_logger", lambda **kwargs: None)
     msg = make_message(chat_type)
 

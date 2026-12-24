@@ -85,6 +85,21 @@ const tasks: TaskItem[] = Array.from({ length: 40 }, (_, i) => ({
 }));
 
 describe('shared slash picker layout', () => {
+  it('previews response output speed while retaining the token_speed toggle key', async () => {
+    setUiLanguage('en');
+    const toggle = vi.fn();
+    const test = harness(<StatusBarDialog visibleItems={['token_speed']} onToggle={toggle} onClose={() => {}} />);
+    try {
+      await pause();
+      for (let index = 0; index < 7; index++) { test.key('down'); await pause(); }
+      expect(test.frame).toContain('42 tok/s');
+      expect(test.frame).not.toContain('avg:');
+      test.check('Status Bar Items');
+      test.key('space');
+      expect(toggle).toHaveBeenCalledWith('token_speed');
+    } finally { test.close(); }
+  });
+
   it.each([48, 80, 120])('keeps every picker within a 12-row pane at %i columns', async columns => {
     const noop = () => {};
     const cases: [string, React.ReactNode][] = [

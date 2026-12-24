@@ -124,17 +124,17 @@ async def test_mid_tool_loop_compaction_keeps_full_ui_history(baseline, stream):
     result, context, _ = await baseline.run(session, model, stream=stream, tools=[echo])
     summary = [{"role": "user", "content": "[baseline compaction summary]"}]
     history = await session.openai_session.get_all_items()
-    assert [len(request["input"]) for request in model.requests] == [1, 3, 1]
-    assert model.requests[2]["input"] == summary
+    assert [len(baseline.conversation_items(request["input"])) for request in model.requests] == [1, 3, 1]
+    assert baseline.conversation_items(model.requests[2]["input"]) == summary
     assert len(baseline.compactions) == 1
     assert len(history) == 6
     assert history[0]["content"] == "start"
     assert not any(item.get("content") == summary[0]["content"] for item in history)
-    assert await session.openai_session.get_effective_messages() == summary + history[-1:]
+    assert baseline.conversation_items(await session.openai_session.get_effective_messages()) == summary + history[-1:]
     assert result.final_output == "compacted final"
 
     await baseline.run(session, model, stream=stream, input="continue", context=context)
-    assert model.requests[3]["input"] == summary + history[-1:] + [{"role": "user", "content": "continue"}]
+    assert baseline.conversation_items(model.requests[3]["input"]) == summary + history[-1:] + [{"role": "user", "content": "continue"}]
     assert len(await session.openai_session.get_all_items()) == 8
 
 
@@ -156,9 +156,11 @@ async def test_resume_uses_compacted_snapshot_and_unsent_tail(baseline, stream):
     data = resume.session_manager.load_session(original.session_id)
     resume.restore_to_running_session(data, fresh)
     model = baseline.model(fresh, [[baseline.text("resumed reply")]])
-    await baseline.run(fresh, model, stream=stream, input="next request")
+    _, context, _ = await baseline.run(fresh, model, stream=stream, input="next request")
     assert fresh.session_id == original.session_id
     assert model.requests[0]["input"] == summary + history[-1:] + [{"role": "user", "content": "next request"}]
+    assert len(context.hook_pending_contexts) == 1
+    assert "[Session resume notice]" in context.hook_pending_contexts[0]
     restored_history = await fresh.openai_session.get_all_items()
     assert restored_history[:2] == history
     assert len(restored_history) == 4

@@ -162,8 +162,8 @@ class TestChatCompletionsRegression:
         }
 
     @pytest.mark.asyncio
-    async def test_default_provider_chat_model_accepts_rewritten_history(self):
-        """The real DefaultProvider chat-model class must get past conversion.
+    async def test_default_legacy_model_accepts_rewritten_history(self):
+        """The retained DefaultProvider LiteLLM model must get past conversion.
 
         ``litellm.acompletion`` is patched with a sentinel: reaching it proves
         the SDK's item->message conversion (the step that used to raise
@@ -175,11 +175,9 @@ class TestChatCompletionsRegression:
         from agents import ModelSettings
         from agents.models.interface import ModelTracing
 
-        from siada.provider.default.kimi_tool_ordering import (
-            get_kimi_tool_ordering_litellm_model_cls,
-        )
+        from siada.provider.default.effort_channel import get_default_litellm_model_cls
 
-        model_cls = get_kimi_tool_ordering_litellm_model_cls()
+        model_cls = get_default_litellm_model_cls()
         model = model_cls(
             model="kimi-k2-0905-preview",
             base_url="https://example.invalid",

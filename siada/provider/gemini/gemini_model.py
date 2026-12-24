@@ -50,8 +50,8 @@ class GeminiModel(Model):
             raise UserError("Gemini uses client-owned Content history, not server-owned Responses state.")
         failure = None
         try:
-            contents, extra_instructions = items_to_contents(input, self._transport.origin(self.model))
-            config = build_config(settings, tools, handoffs, output_schema, instructions, extra_instructions, self.model)
+            contents = items_to_contents(input, self._transport.origin(self.model))
+            config = build_config(settings, tools, handoffs, output_schema, instructions, self.model)
             return contents, config
         except (ValidationError, KeyError, IndexError, TypeError, ValueError):
             failure = UserError("Invalid native Gemini input or configuration; no model request was sent.")

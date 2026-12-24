@@ -1135,23 +1135,27 @@ async function handleSetConfigOption(
     return;
   }
 
+  const { connection, sessionId } = state;
   try {
     log.info("Setting session config option", {
-      sessionId: state.sessionId,
+      sessionId,
       configId: params.configId,
       value: params.value,
     });
-    const result = await state.connection.setSessionConfigOption({
-      sessionId: state.sessionId,
+    const result = await connection.setSessionConfigOption({
+      sessionId,
       configId: params.configId,
       value: params.value,
     });
+    if (clients.get(ws) !== state || state.connection !== connection || state.sessionId !== sessionId) return;
     // The response carries the full updated config option set
     state.configOptions = result.configOptions ?? null;
     const updated = state.configOptions?.find((o) => o.id === params.configId);
     const currentValue = updated?.currentValue ?? params.value;
     if (updated?.category === "model") {
-      send(ws, "model_changed", { modelId: currentValue });
+      send(ws, "model_changed", {
+        sessionId, modelId: currentValue, configOptions: result.configOptions,
+      });
     }
     log.info("Config option changed successfully", { configId: params.configId, currentValue });
   } catch (error) {
@@ -1160,6 +1164,26 @@ async function handleSetConfigOption(
     send(ws, "error", {
       message: `Failed to set config option: ${reason}`,
     });
+  }
+}
+
+async function handleRefreshModelOptions(ws: WSContext, sessionId?: string): Promise<void> {
+  const state = clients.get(ws);
+  if (!state?.connection || !sessionId || sessionId !== state.sessionId) return;
+
+  const { connection, configOptions } = state;
+  if (!configOptions?.some((option) => option.category === "model")) return;
+  try {
+    const result = await connection.extMethod("_session/model_options", { sessionId });
+    // A model selection or session change may have already supplied newer options.
+    if (clients.get(ws) !== state || state.connection !== connection
+      || state.sessionId !== sessionId || state.configOptions !== configOptions) return;
+    if (!Array.isArray(result.configOptions) || result.configOptions.length === 0) return;
+    state.configOptions = result.configOptions as acp.SessionConfigOption[];
+    send(ws, "model_options", { sessionId, configOptions: state.configOptions });
+  } catch (error) {
+    // Agents without the extension keep serving their original model options.
+    log.debug("Model options refresh unavailable", { error: describeError(error) });
   }
 }
 
@@ -1525,6 +1549,9 @@ export async function startServer(config: ServerConfig): Promise<void> {
             case "set_config_option":
               // Handle new-style model selection via session/set_config_option
               await handleSetConfigOption(ws, data.payload as { configId: string; value: string });
+              break;
+            case "refresh_model_options":
+              await handleRefreshModelOptions(ws, data.payload?.sessionId);
               break;
             // Session history operations - Reference: Zed's AgentSessionList
             case "list_sessions":

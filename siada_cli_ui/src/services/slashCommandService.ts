@@ -88,6 +88,7 @@ export class SlashCommandService {
     // Fallback: define the built-in commands based on slash_commands.py
     const builtinCommands: SlashCommandInfo[] = [
       { name: 'status', description: 'Show the current status', requiresSession: false },
+      { name: 'diff', description: 'Show git diff (including untracked files)', requiresSession: false },
       { name: 'goal', description: 'Set or clear a standing goal for this session, then kick off work', requiresSession: true, argumentHint: '[<objective> | clear]' },
       { name: 'btw', description: 'Ask a quick side question without polluting main conversation', requiresSession: true, argumentHint: '<question>' },
       { name: 'model', description: 'Switch to a different model (opens UI picker)', requiresSession: true, argumentHint: '[<model_name>]' },

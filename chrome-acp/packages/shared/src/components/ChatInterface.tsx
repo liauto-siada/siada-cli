@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from "react";
-import imageCompression from "browser-image-compression";
+import { compressImage } from "../lib/image-compression";
 import type { ACPClient } from "../acp/client";
 import { PromptQueue } from "../lib/prompt-queue";
 import { interactiveToolReferences, splitInteractiveMessage, type InteractiveUiReference } from "../lib/interactive-ui";
@@ -17,8 +17,6 @@ import {
 const IMAGE_COMPRESSION_OPTIONS = {
   maxSizeMB: 2,           // Max output size in MB
   maxWidthOrHeight: 2048, // Max dimension (scales proportionally, no cropping)
-  useWebWorker: true,     // Non-blocking compression
-  fileType: "image/jpeg" as const, // Convert to JPEG for better compression
 };
 
 // Convert data URL to Blob without using fetch()
@@ -841,11 +839,8 @@ export function ChatInterface({ client, initialSession, onSessionActive }: ChatI
 
           if (originalBlob.size > 2 * 1024 * 1024) {
             console.log("[ChatInterface] Compressing image...");
-            const imageFile = new File([originalBlob], file.filename || "image.jpg", {
-              type: originalBlob.type,
-            });
-            finalBlob = await imageCompression(imageFile, IMAGE_COMPRESSION_OPTIONS);
-            finalMimeType = "image/jpeg"; // Compressed images are JPEG
+            finalBlob = await compressImage(originalBlob, IMAGE_COMPRESSION_OPTIONS);
+            finalMimeType = finalBlob.type;
             const compressedSizeKB = Math.round(finalBlob.size / 1024);
             console.log("[ChatInterface] Compressed:", originalSizeKB, "KB ->", compressedSizeKB, "KB");
           } else {

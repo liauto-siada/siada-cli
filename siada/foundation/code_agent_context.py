@@ -25,6 +25,9 @@ class CodeAgentContext(BaseModel):
     # Per-run admission owner; not a history mirror or persisted session state.
     runtime_session: Optional[Any] = Field(default=None, exclude=True, repr=False)
 
+    # Main-run throughput publication owner; never copied into model context.
+    throughput_run: Optional[Any] = Field(default=None, exclude=True, repr=False)
+
     # Runtime source of the current agent execution.
     runtime_source: str = RuntimeSource.CLI
 
@@ -143,6 +146,9 @@ class CodeAgentContext(BaseModel):
     # siada.tools.agent.sub_agent_notifier.SubAgentItem; typed as Any to avoid
     # circular imports). Consumed by sub_agent_notifier ACP push.
     sub_agent_items: List[Any] = Field(default_factory=list)
+    # Launch facts are durable state, never evidence that asyncio tasks survived resume.
+    background_tasks: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    resume_event: Optional[dict[str, str]] = None
     # Assistant turns elapsed since the last todo_write call (maintained by TodoReminderProcessor).
     todo_turns_since_write: int = 0
     # Assistant turns elapsed since the last reminder was injected (maintained by TodoReminderProcessor).

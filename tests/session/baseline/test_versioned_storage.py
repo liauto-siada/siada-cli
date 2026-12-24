@@ -499,6 +499,7 @@ async def test_interrupted_multi_file_write_is_rolled_back_before_read(baseline)
 
 @pytest.mark.asyncio
 async def test_actual_telemetry_after_replacement_still_uses_full_history(baseline, monkeypatch):
+    pytest.importorskip("siada.internal.foundation")
     from siada.session.session_manager import RunningSessionManager
     import siada.session.session_manager as module
     if not module.telemetry.config.conversation_url:

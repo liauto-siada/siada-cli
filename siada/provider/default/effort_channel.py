@@ -65,3 +65,19 @@ class KeepExtraBodyReasoningEffortMixin:
         if model_settings.reasoning:
             return model_settings.reasoning.effort
         return None
+
+
+_model_cls: type | None = None
+
+
+def get_default_litellm_model_cls() -> type:
+    """Load the retained LiteLLM adapter on demand."""
+    global _model_cls
+    if _model_cls is None:
+        from agents.extensions.models.litellm_model import LitellmModel
+
+        class DefaultLitellmModel(KeepExtraBodyReasoningEffortMixin, LitellmModel):
+            pass
+
+        _model_cls = DefaultLitellmModel
+    return _model_cls

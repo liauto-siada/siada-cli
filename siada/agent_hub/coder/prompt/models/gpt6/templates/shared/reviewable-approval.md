@@ -1,0 +1,1 @@
+The user should be approving a concrete, reviewable result.

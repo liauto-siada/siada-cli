@@ -23,8 +23,8 @@ Isolation from the main conversation is preserved the same way ``/btw``
 preserves it: function tools are DENIED via a ``ToolInputGuardrail``
 (``reject_content``), and native patch tools use a rejecting editor, rather
 than being removed — removing tools/instructions would change the cache key.
-No ``session=`` kwarg is passed to ``Runner.run``, so
-nothing from this call is ever persisted back into the main session.
+Verifier requests are streamed and consumed privately with ``session=None``,
+so nothing from this call is ever persisted back into the main session.
 
 Judgment power stays 100% with this isolated call; the main agent has no
 create_goal/update_goal tool and cannot self-declare completion.
@@ -44,6 +44,7 @@ retry only, never on the common path.
 """
 from __future__ import annotations
 
+import asyncio
 import copy
 import dataclasses
 import json
@@ -52,7 +53,7 @@ import threading
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
-from agents import ApplyPatchTool, RunContextWrapper, RunHooks
+from agents import ApplyPatchTool, RunContextWrapper, RunHooks, RunResultStreaming
 from agents.editor import ApplyPatchOperation, ApplyPatchResult
 from siada.foundation.agent_logging import LoggingRunner as Runner
 from agents.exceptions import MaxTurnsExceeded, ModelBehaviorError
@@ -274,6 +275,18 @@ def _parse_goal_verdict(raw_text: str) -> GoalVerdict:
     return GoalVerdict.model_validate(parsed)
 
 
+async def _consume_verifier_stream(result: RunResultStreaming) -> None:
+    """Finish the private stream before parsing output, settling cancelled runs."""
+    try:
+        async for _ in result.stream_events():
+            pass
+    except BaseException:
+        result.cancel()
+        if result.run_loop_task is not None:
+            await asyncio.gather(result.run_loop_task, return_exceptions=True)
+        raise
+
+
 async def _retry_with_structured_output(
     forked_agent,
     fork_input: list,
@@ -299,7 +312,7 @@ async def _retry_with_structured_output(
 
     try:
         with context_var_scope(LLM_CONFIG, llm_config):
-            result = await Runner.run(
+            result = Runner.run_streamed(
                 forked_agent,
                 input=fork_input,
                 context=fork_ctx,
@@ -308,6 +321,7 @@ async def _retry_with_structured_output(
                 max_turns=1,
                 session=None,  # isolated — nothing persisted to the main session
             )
+            await _consume_verifier_stream(result)
     except MaxTurnsExceeded:
         return GoalVerdict(
             passed=False,
@@ -419,6 +433,9 @@ async def verify_goal_with_context(
             interactive_mode=getattr(context, "interactive_mode", False),
             combined_memory=context.combined_memory,
             preferred_language=getattr(context, "preferred_language", None),
+            # Preserve the prompt prefix without sharing mutable skill activation state.
+            subagent_enabled=getattr(context, "subagent_enabled", True),
+            activated_skill_names=set(getattr(context, "activated_skill_names", ())),
             siadaignore_controller=getattr(context, "siadaignore_controller", None),
             holographic_provider=None,
             memory_store=None,
@@ -539,7 +556,7 @@ async def verify_goal_with_context(
 
         llm_config = getattr(real_session.siada_config, "llm_config", None)
         with context_var_scope(LLM_CONFIG, llm_config):
-            result = await Runner.run(
+            result = Runner.run_streamed(
                 forked_agent,
                 input=fork_input,
                 context=fork_ctx,
@@ -548,6 +565,7 @@ async def verify_goal_with_context(
                 max_turns=1,
                 session=None,  # isolated — nothing persisted to the main session
             )
+            await _consume_verifier_stream(result)
 
         # result.final_output is now plain text (no output_type set — see
         # the module docstring / comment above), so parse it into the

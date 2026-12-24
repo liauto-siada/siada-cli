@@ -66,30 +66,101 @@ def reorder_tool_call_output_items(items: list) -> list:
     return reordered
 
 
-class KimiToolOrderingMixin:
-    """Preserve Kimi/Moonshot's required call/result adjacency before SDK conversion."""
+def is_kimi_chat_model(model_name: object) -> bool:
+    if not isinstance(model_name, str):
+        return False
+    lower = model_name.lower()
+    return "kimi" in lower or "moonshot" in lower
 
-    async def _fetch_response(self, *args: Any, **kwargs: Any) -> Any:
-        positional_args = list(args)
-        if len(positional_args) > 1:
-            input_items = positional_args[1]
-            input_in_kwargs = False
-        else:
-            input_items = kwargs.get("input")
-            input_in_kwargs = True
 
-        model_name = str(self.model).lower()
-        if (
-            isinstance(input_items, list)
-            and ("kimi" in model_name or "moonshot" in model_name)
-        ):
-            reordered = reorder_tool_call_output_items(input_items)
-            if input_in_kwargs:
-                kwargs["input"] = reordered
-            else:
-                positional_args[1] = reordered
+def repair_kimi_tool_message_ordering(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep each assistant's tool calls together and put their results directly after it.
 
-        return await super()._fetch_response(*positional_args, **kwargs)
+    Repair only complete, unambiguous blocks. Once all outstanding calls have
+    results, start a fresh block so a later round can safely reuse a call ID.
+    """
+    pending: set[str] = set()
+    results: dict[str, dict[str, Any]] = {}
+    assistants: list[tuple[dict[str, Any], list[str]]] = []
+    block_start = 0
+    copied_through = 0
+    ambiguous = False
+    repaired: list[dict[str, Any]] | None = None
+
+    for index, message in enumerate(messages):
+        role = message.get("role") if isinstance(message, dict) else None
+        if role not in ("assistant", "tool"):
+            pending.clear()
+            results.clear()
+            assistants.clear()
+            ambiguous = False
+            continue
+        if ambiguous:
+            continue
+
+        if role == "assistant":
+            calls = message.get("tool_calls") or []
+            if not calls and not pending:
+                continue
+            if not isinstance(calls, list) or not all(
+                isinstance(call, dict) and isinstance(call.get("id"), str) and call["id"]
+                for call in calls
+            ):
+                ambiguous = True
+                continue
+            call_ids = [call["id"] for call in calls]
+            if len(call_ids) != len(set(call_ids)) or any(
+                call_id in pending or call_id in results for call_id in call_ids
+            ):
+                ambiguous = True
+                continue
+            if not pending:
+                block_start = index
+            assistants.append((message, call_ids))
+            pending.update(call_ids)
+            continue
+
+        if not pending:
+            continue
+        call_id = message.get("tool_call_id")
+        if not isinstance(call_id, str) or call_id not in pending:
+            ambiguous = True
+            continue
+        results[call_id] = message
+        pending.remove(call_id)
+        if pending:
+            continue
+
+        # A single assistant followed by all of its results is already valid,
+        # including when the result order differs from the call order.
+        if len(assistants) > 1:
+            if repaired is None:
+                repaired = []
+            repaired.extend(messages[copied_through:block_start])
+            for assistant, call_ids in assistants:
+                repaired.append(assistant)
+                repaired.extend(results[call_id] for call_id in call_ids)
+            copied_through = index + 1
+        assistants.clear()
+        results.clear()
+
+    if repaired is None:
+        return messages
+    repaired.extend(messages[copied_through:])
+    return repaired
+
+
+class ChatCompletionsClient(AsyncOpenAI):
+    """Apply Kimi tool-result pairing to converted Chat Completions messages."""
+
+    async def post(self, path: str, *, body: object | None = None, **kwargs: Any) -> Any:
+        if path == "/chat/completions" and isinstance(body, dict):
+            messages = body.get("messages")
+            if is_kimi_chat_model(body.get("model")) and isinstance(messages, list):
+                repaired = repair_kimi_tool_message_ordering(messages)
+                if repaired is not messages:
+                    body = {**body, "messages": repaired}
+        return await super().post(path, body=body, **kwargs)
 
 
 class RefreshingOpenAIClientMixin:

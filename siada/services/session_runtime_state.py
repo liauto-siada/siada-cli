@@ -9,6 +9,8 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from siada.services.cache_usage import CacheUsage, cache_usage_from_records
+from siada.services.response_throughput import CommittedTiming, ResponseTimingSample, publish_throughput
 from siada.services.session_storage import SessionStorageError, recover_transaction, session_storage_lock, storage_transaction, write_json
 from siada.support.usage_utils import deserialize_usage, serialize_usage
 
@@ -32,6 +34,7 @@ def empty_state(session_id: str) -> dict:
         "pending_reminder_items": [], "pending_hallucination_reminder_items": [],
         "pending_repeated_tool_reminder_items": [], "delivered_notifications": [],
         "usage": None, "usage_records": {}, "request_counters": {}, "context_token_baseline": None,
+        "background_tasks": {}, "resume_event": None,
     }
 
 
@@ -66,9 +69,30 @@ def validate_state(data: Any, session_id: str) -> dict:
         usage = data.get("usage")
         if usage is not None and (not isinstance(usage, dict) or deserialize_usage(usage) is None):
             raise ValueError("invalid usage")
+        tasks = data.get("background_tasks", {})
+        if not isinstance(tasks, dict):
+            raise ValueError("invalid background tasks")
+        for task_id, task in tasks.items():
+            if (not isinstance(task_id, str) or not isinstance(task, dict)
+                    or task.get("task_id") != task_id
+                    or task.get("result_status") not in ("pending", "completed", "failed", "cancelled")
+                    or not all(isinstance(task.get(key), str) for key in ("title", "launch_message", "launched_at", "launch_resume_id"))
+                    or task.get("notification_status") not in ("none", "pending", "delivered")
+                    or (task.get("notification_id") is not None and not isinstance(task["notification_id"], str))
+                    or (task.get("notification_text") is not None and not isinstance(task["notification_text"], str))):
+                raise ValueError("invalid background task record")
+        event = data.get("resume_event")
+        if event is not None and (not isinstance(event, dict) or not all(isinstance(event.get(key), str) for key in ("id", "resumed_at"))):
+            raise ValueError("invalid resume event")
     except (ValueError, TypeError, KeyError) as error:
         raise SessionStorageError("Invalid structured session state") from error
-    return copy.deepcopy(data)
+    # Historical speed aggregates cannot describe the latest response.
+    result = copy.deepcopy({
+        key: value for key, value in data.items() if key not in {"throughput", "request_throughput"}
+    })
+    result.setdefault("background_tasks", {})
+    result.setdefault("resume_event", None)
+    return result
 
 
 def load_state(folder: Path, session_id: str) -> dict | None:
@@ -94,7 +118,16 @@ def capture_context(context) -> dict:
         value = getattr(context, name)
         state[name] = [item.model_dump() for item in value] if name == "todos" else copy.deepcopy(value)
     state["pending_notifications"] = list(context.hook_pending_contexts)
+    # A background result may commit between hook capture and request admission.
+    # Preserve its durable outbox entry even before its producer updates the live queue.
+    for task in state["background_tasks"].values():
+        note = task.get("notification_text")
+        if (task.get("notification_status") == "pending" and isinstance(note, str)
+                and note not in state["pending_notifications"]):
+            state["pending_notifications"].append(note)
     state["goal"] = context.goal.model_dump() if context.goal is not None else None
+    context.background_tasks = copy.deepcopy(state["background_tasks"])
+    state["resume_event"] = copy.deepcopy(context.resume_event)
     if state["usage"] is None:
         state["usage"] = serialize_usage(session.state.usage)
     return state
@@ -112,6 +145,8 @@ def save_context(context) -> None:
         raise SessionStorageError("Context no longer owns the current session")
     with storage_transaction(store.session_folder):
         current = load_state(store.session_folder, session.session_id) or empty_state(session.session_id)
+        if current["resume_event"] != context.resume_event:
+            raise SessionStorageError("Context belongs to an earlier session resume")
         snapshot = capture_context(context)
         # Request budget overwrites SessionState.usage on legacy filters; actual
         # response usage is updated only by record_response below.
@@ -131,17 +166,28 @@ def apply_state(context, data: dict) -> None:
         value = data[name]
         setattr(context, name, [TodoItem.model_validate(item) for item in value] if name == "todos" else copy.deepcopy(value))
     context.hook_pending_contexts = list(data["pending_notifications"])
-    restore_response_usage(context.session, data)
+    context.background_tasks = copy.deepcopy(data["background_tasks"])
+    context.resume_event = copy.deepcopy(data["resume_event"])
+    # Rehydrating an agent context is not a session switch or resume.
+    restore_response_usage(context.session, data, reset_metrics=False)
 
 
-def restore_response_usage(session: Any, data: dict | None, *, context_snapshot: dict | None = None) -> None:
+def restore_response_usage(session: Any, data: dict | None, *, context_snapshot: dict | None = None,
+                           reset_metrics: bool = True) -> None:
     """Restore actual usage and a validated optional anchor before the next run."""
     from siada.agent_hub.context_filter.request_token_estimator import RequestTokenBaseline
     from siada.services.file_session import FileSession
     from siada.foundation.logging import logger
 
     state = session.state
+    state.throughput_run = None
+    if reset_metrics:
+        state.latest_response_timing = None
+        state.timed_response_ids.clear()
+        state.ttft_samples = []
+        publish_throughput(session, restored=True)
     state.usage = deserialize_usage(data.get("usage")) if data is not None else None
+    state.cache_usage = cache_usage_from_records(data.get("usage_records", {}).values()) if data is not None else None
     state.context_token_baseline = None
     payload = data.get("context_token_baseline") if data is not None else None
     if payload is None:
@@ -176,7 +222,7 @@ def restore_response_usage(session: Any, data: dict | None, *, context_snapshot:
 
 
 def record_response(context, response, *, identity: str | None = None, baseline: RequestTokenBaseline | None = None,
-                    publish: bool = True) -> None:
+                    publish: bool = True) -> CommittedTiming | None:
     """Persist actual usage, optionally with an already admitted response anchor.
 
     The bridge defers live publication when joining a message transaction; only
@@ -188,6 +234,12 @@ def record_response(context, response, *, identity: str | None = None, baseline:
     session = getattr(context, "session", None)
     store = session.state.openai_session if session is not None else None
     if not isinstance(store, FileSession):
+        if publish and session is not None:
+            usage = getattr(response, "usage", None)
+            details = getattr(usage, "input_tokens_details", None)
+            sample = CacheUsage.from_tokens(getattr(usage, "input_tokens", 0), getattr(details, "cached_tokens", 0))
+            if sample.prompt_total:
+                session.state.cache_usage = (getattr(session.state, "cache_usage", None) or CacheUsage()) + sample
         return
     if context.bound_session_id != session.session_id or store.session_id != session.session_id:
         raise SessionStorageError("Response belongs to a replaced session")
@@ -203,6 +255,14 @@ def record_response(context, response, *, identity: str | None = None, baseline:
         response._siada_usage_identity = identity
     with storage_transaction(store.session_folder):
         current = load_state(store.session_folder, session.session_id) or empty_state(session.session_id)
+        run = getattr(context, "throughput_run", None)
+        sample = getattr(response, "_siada_output_sample", None)
+        timing = (identity, sample) if (
+            run is not None and run.context is context and not getattr(context, "is_subagent", False)
+            and run.is_current() and current["resume_event"] == context.resume_event
+            and getattr(response, "_siada_output_sample_owner", run) is run
+            and isinstance(sample, ResponseTimingSample) and sample.output_tokens == response.usage.output_tokens
+        ) else None
         records = current["usage_records"]
         if identity in records and records[identity] != usage:
             raise SessionStorageError("Response identity was reused with different usage")
@@ -215,12 +275,18 @@ def record_response(context, response, *, identity: str | None = None, baseline:
     if publish:
         session.state.usage = response.usage
         session.state.context_token_baseline = baseline
+        session.state.cache_usage = cache_usage_from_records(records.values())
+        if run is not None:
+            run.committed(timing)
+    return timing
 
 
 def commit_request_state(context, delivered: list[str], *, request_identity: str) -> None:
     """Run inside message admission's transaction before clearing live queues."""
     store = context.session.state.openai_session
     current = load_state(store.session_folder, store.session_id) or empty_state(store.session_id)
+    if current["resume_event"] != context.resume_event:
+        raise SessionStorageError("Request belongs to an earlier session resume")
     snapshot = capture_context(context)
     for name in CONTEXT_FIELDS:
         current[name] = snapshot[name]
@@ -231,6 +297,9 @@ def commit_request_state(context, delivered: list[str], *, request_identity: str
         identity = notification_identity(text)
         if identity not in current["delivered_notifications"]:
             current["delivered_notifications"].append(identity)
+        for task in current["background_tasks"].values():
+            if task.get("notification_id") == identity:
+                task["notification_status"] = "delivered"
     for name in CONTEXT_FIELDS[4:]:
         current[name] = []
     current["request_counters"][request_identity] = {
@@ -239,6 +308,7 @@ def commit_request_state(context, delivered: list[str], *, request_identity: str
     }
     current["state_version"] += 1
     write_json(store.session_folder / STATE_FILE, validate_state(current, store.session_id))
+    context.background_tasks = copy.deepcopy(current["background_tasks"])
 
 
 def restore_state(folder: Path, session_id: str, snapshot: dict) -> dict:
@@ -258,6 +328,9 @@ def restore_state(folder: Path, session_id: str, snapshot: dict) -> dict:
     saved["pending_notifications"] = [text for text in saved["pending_notifications"]
                                       if notification_identity(text) not in saved["delivered_notifications"]]
     saved["request_counters"] = {**saved["request_counters"], **current["request_counters"]}
+    # A checkpoint rollback cannot recreate tasks or roll back the current restore event.
+    saved["background_tasks"] = {**saved["background_tasks"], **current["background_tasks"]}
+    saved["resume_event"] = current["resume_event"]
     write_json(folder / STATE_FILE, saved)
     if goal is None:
         (folder / "goal.json").unlink(missing_ok=True)
@@ -267,5 +340,70 @@ def restore_state(folder: Path, session_id: str, snapshot: dict) -> dict:
 
 
 def stage_notification(context, text: str) -> None:
-    context.hook_pending_contexts.append(text)
-    save_context(context)
+    """Late background producers must not requeue an already admitted notice."""
+    from siada.services.file_session import FileSession
+
+    session = getattr(context, "session", None)
+    store = session.state.openai_session if session is not None else None
+    if not isinstance(store, FileSession):
+        if text not in context.hook_pending_contexts:
+            context.hook_pending_contexts.append(text)
+        return
+    with storage_transaction(store.session_folder):
+        state = load_state(store.session_folder, store.session_id) or empty_state(store.session_id)
+        if notification_identity(text) in state["delivered_notifications"]:
+            return
+        if text not in context.hook_pending_contexts:
+            context.hook_pending_contexts.append(text)
+        save_context(context)
+
+
+def stage_session_notification(session: Any, text: str) -> None:
+    """Stage lifecycle output before a live agent context has been built.
+
+    Restored state takes precedence over a stale live context. Keep the staged
+    snapshot in memory on write failure so preparation retries cannot lose it.
+    """
+    state = session.state
+    context = getattr(state, "agent_context", None)
+    if context is not None and state.pending_runtime_state is None:
+        if getattr(context, "session", None) is not session:
+            raise SessionStorageError("Hook context no longer owns the current session")
+        stage_notification(context, text)
+        return
+
+    from siada.services.file_session import FileSession
+
+    store = state.openai_session
+    if isinstance(store, FileSession) and store.session_id != session.session_id:
+        raise SessionStorageError("Hook output belongs to a replaced session")
+    if isinstance(store, FileSession):
+        with storage_transaction(store.session_folder):
+            current = (state.pending_runtime_state
+                       or load_state(store.session_folder, session.session_id)
+                       or empty_state(session.session_id))
+            current = validate_state(current, session.session_id)
+            current["pending_notifications"].append(text)
+            state.pending_runtime_state = current
+            current["state_version"] += 1
+            write_json(store.session_folder / STATE_FILE, current)
+    else:
+        current = state.pending_runtime_state or empty_state(session.session_id)
+        current["pending_notifications"].append(text)
+        state.pending_runtime_state = current
+
+
+async def stage_session_notification_async(session: Any, text: str) -> None:
+    """Finish staging before cancellation releases the turn's ownership lock."""
+    import asyncio
+
+    task = asyncio.create_task(asyncio.to_thread(stage_session_notification, session, text))
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    task.result()
+    if cancelled:
+        raise asyncio.CancelledError

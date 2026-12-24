@@ -16,6 +16,8 @@ import { EffortSelector } from './EffortSelector/EffortSelector.js';
 import { ThemeSelector } from './ThemeSelector/index.js';
 import type { SideQuestionItem } from './SideQuestion/index.js';
 import { useACP } from '../hooks/useACP.js';
+import { useManagedAgents, managedAgentMessages } from '../hooks/useManagedAgents.js';
+import { cacheHitForAgent } from '../utils/cacheUsage.js';
 import { useThemeVersion } from '../themes/index.js';
 import { t, useUiLanguage } from '../i18n/index.js';
 import { ClientConfig, Message } from '../types/index.js';
@@ -34,6 +36,9 @@ import { usePromptDrain } from '../hooks/usePromptDrain.js';
 import { usePromptQueueSnapshot } from '../hooks/usePromptQueueSnapshot.js';
 import { recordFlicker } from '../utils/flickerMonitor.js';
 import { slashCommandService } from '../services/slashCommandService.js';
+import { GitDiffView } from './diff/GitDiffView.js';
+import { DIFF_PANE_DEFAULT_WIDTH, DIFF_RAIL_WIDTH, clampDiffPaneWidth } from './diff/DiffRail.js';
+import { useNoAltScreen } from '../contexts/TerminalModeContext.js';
 
 const LoadingView: React.FC<{ message: string; footer?: string }> = ({ message, footer }) => (
   <Box flexDirection="column" padding={1}>
@@ -160,19 +165,26 @@ export const App: React.FC<AppProps> = ({ config, initialPrompt, onExit }) => {
 
   const icons = getIcons();
   const {
-    messages,
+    messages: rootMessages,
     connectionStatus,
-    loading,
+    loading: rootLoading,
     startupComplete,
     activeStep,
-    bannerInfo,
+    bannerInfo: rootBannerInfo,
     tokenUsage,
     interactiveInput,
     loginState,
-    sendMessage,
+    diffView,
+    closeDiffView,
+    openDiffView,
+    toggleDiffFile,
+    toggleAllDiffFiles,
+    selectDiffCommit,
+    showWorkingTree,
+    sendMessage: sendRootMessage,
     sendInteractiveInput,
-    stopExecution,
-    cancelPendingQueue,
+    stopExecution: stopRootExecution,
+    cancelPendingQueue: cancelRootPendingQueue,
     addMessage,
     updateMessage,
     removeMessage,
@@ -182,10 +194,55 @@ export const App: React.FC<AppProps> = ({ config, initialPrompt, onExit }) => {
     todoItems,
     todoMessageRanges,
     cacheStatus,
+    cacheUsageByAgent,
+    tokenSpeed,
     goalState,
     subAgentItems,
     subAgentMessages,
   } = useACP(config);
+  const managed = useManagedAgents(client, sessionId);
+  const [agentNotices, setAgentNotices] = useState<Map<string, string | null>>(new Map());
+  const noticeKey = `${sessionId}:${managed.focusedId ?? 'root'}`;
+  const agentNotice = agentNotices.get(noticeKey) ?? null;
+  const setAgentNotice = useCallback((text: string | null) => {
+    setAgentNotices(previous => new Map(previous).set(noticeKey, text));
+  }, [noticeKey]);
+  const [agentPickerActive, setAgentPickerActive] = useState(false);
+  const currentAgent = managed.current;
+  const cacheAgent = managed.focusedId ? currentAgent : managed.agents.find(agent => agent.agent_id === sessionId);
+  const cacheHitRate = cacheHitForAgent(cacheUsageByAgent, sessionId, managed.focusedId,
+    cacheAgent?.rootId === sessionId ? cacheAgent?.cacheUsage : null);
+  const messages = managed.focusedId
+    ? currentAgent ? managedAgentMessages(currentAgent) : [] : rootMessages;
+  const loading = managed.focusedId
+    ? managed.connection?.status === 'connected' && currentAgent?.status === 'running' : rootLoading;
+  const bannerInfo = currentAgent && rootBannerInfo
+    ? { ...rootBannerInfo, agent: currentAgent.title, model: currentAgent.model ?? rootBannerInfo.model }
+    : rootBannerInfo;
+  const sendMessage = useCallback(async (text: string, imagePaths?: string[], options?: { queueId?: string }) => {
+    // The host handles workspace queries and session navigation. Keep the
+    // current agent selected until the backend confirms a new session ID.
+    if (!managed.focusedId || /^\/(?:diff|resume)(?:\s|$)/.test(text.trim())) {
+      return sendRootMessage(text, imagePaths, options);
+    }
+    setAgentNotice(null);
+    try {
+      if (imagePaths?.length) throw new Error('Targeted agent input currently accepts text only');
+      await managed.perform('input', { text, turnId: currentAgent?.turn_id });
+    } catch (error) { setAgentNotice(String(error)); }
+  }, [managed.focusedId, managed.perform, sendRootMessage, currentAgent?.turn_id]);
+  const stopExecution = useCallback(async (showNotice = true) => {
+    if (!managed.focusedId) return stopRootExecution(showNotice);
+    try { await managed.perform('interrupt', { turnId: currentAgent?.turn_id }); }
+    catch (error) { setAgentNotice(String(error)); }
+  }, [managed.focusedId, managed.perform, stopRootExecution, currentAgent?.turn_id]);
+  const cancelPendingQueue = useCallback(() => {
+    if (!managed.focusedId) cancelRootPendingQueue();
+  }, [managed.focusedId, cancelRootPendingQueue]);
+  const retryManagedAgent = useCallback(() => {
+    setAgentNotice(null);
+    managed.retry().catch(error => setAgentNotice(String(error)));
+  }, [managed.retry, setAgentNotice]);
 
   // Backend pushed a one-shot notice (goal set / verification pass-fail) on
   // this context/goalState update — surface it as the transient flash.
@@ -281,6 +338,7 @@ export const App: React.FC<AppProps> = ({ config, initialPrompt, onExit }) => {
   });
 
   const stableSendMessage = useCallback((message: string, imagePaths?: string[]) => {
+    if (managed.focusedId) { void sendMessage(message, imagePaths); return; }
     const trimmed = message.trim();
     if (/^\/effort(?:\s|$)/.test(trimmed)) {
       sendMessage(message);
@@ -314,17 +372,17 @@ export const App: React.FC<AppProps> = ({ config, initialPrompt, onExit }) => {
       return;
     }
     sendMessage(message, imagePaths);
-  }, [sendMessage, appendPendingSideQuestion, showSideQuestionUsage, loading]);
+  }, [sendMessage, appendPendingSideQuestion, showSideQuestionUsage, loading, managed.focusedId]);
 
 
-  usePromptDrain(loading);
+  usePromptDrain(rootLoading);
   const promptQueue = usePromptQueueSnapshot();
 
   const stableStopExecution = useCallback(() => {
     cancelPendingQueue();      // tell backend to drop pending injections
-    promptQueueStore.clear();  // clear UI preview
+    if (!managed.focusedId) promptQueueStore.clear();
     stopExecution();
-  }, [cancelPendingQueue, stopExecution]);
+  }, [cancelPendingQueue, stopExecution, managed.focusedId]);
 
   // Esc while busy: interrupt the current run but KEEP the queue. The backend
   // ends the turn, flushes _pending_injections into a fresh turn and runs the
@@ -502,16 +560,16 @@ export const App: React.FC<AppProps> = ({ config, initialPrompt, onExit }) => {
     }
   }, [client, clientRef, isSubmittingLogin, clearLoginSubmitTimer, loginRequestId]);
 
-  const handleResumeSession = useCallback(async (sessionId: string) => {
+  const handleResumeSession = useCallback(async (targetSessionId: string) => {
     try {
-      if (client) {
-        await client.sendMessage(`/resume ${sessionId}`);
+      if (client && targetSessionId !== sessionId) {
+        await client.sendMessage(`/resume ${targetSessionId}`);
       }
       setShowSessionBrowser(false);
     } catch (error) {
       logger.error('Failed to resume session', { error });
     }
-  }, [client]);
+  }, [client, sessionId]);
 
   const handleCloseSessionBrowser = useCallback(() => {
     setShowSessionBrowser(false);
@@ -520,12 +578,53 @@ export const App: React.FC<AppProps> = ({ config, initialPrompt, onExit }) => {
   useMemoryMonitor(messages, config.workingDir, config.model);
 
   const lastMessage = messages.length > 0 ? messages[messages.length - 1] : undefined;
-  const modalActive = Boolean(pluginManagerData || modelSelectorData || effortSelectorData ||
-    themeSelectorData || taskSelectorTasks !== null || showSessionBrowser || sideQuestionPanelVisible ||
+  const [diffFocused, setDiffFocused] = useState(false);
+  // Pane width chosen by dragging its left edge; null until the user does.
+  const [diffPaneWidth, setDiffPaneWidth] = useState<number | null>(null);
+  const paneSize = useTerminalSize();
+  const noAltScreen = useNoAltScreen();
+  // A 28-column pane needs at least 56 terminal columns to stay within half
+  // of the terminal; below that, fall back to the full-screen view.
+  const diffDocked = Boolean(diffView) && !noAltScreen && paneSize.columns >= 56;
+  // The pane defaults to 80 columns, stays at least 60 and never exceeds half
+  // of the terminal.
+  const diffDockWidth = diffDocked
+    ? clampDiffPaneWidth(diffPaneWidth ?? DIFF_PANE_DEFAULT_WIDTH, paneSize.columns)
+    : 0;
+  const resizeDiffPane = useCallback((width: number) => {
+    setDiffPaneWidth(clampDiffPaneWidth(width, paneSize.columns));
+  }, [paneSize.columns]);
+  const dockedDiffView = diffDocked ? diffView : null;
+  // The pointer handle owns both directions: the window's right edge opens the
+  // pane, the pane's left edge closes it again.
+  const toggleDiffView = useCallback(() => {
+    if (diffView) closeDiffView();
+    else openDiffView();
+  }, [diffView, closeDiffView, openDiffView]);
+  const renderDiffPane = useCallback(({ width, height }: { width: number; height: number }) => {
+    if (!dockedDiffView) return null;
+    return <GitDiffView view={dockedDiffView} width={width} height={height} docked
+      focused={diffFocused}
+      onFocus={() => setDiffFocused(true)}
+      onBlur={() => setDiffFocused(false)}
+      onClose={closeDiffView}
+      onToggleFile={toggleDiffFile}
+      onToggleAll={toggleAllDiffFiles}
+      onSelectCommit={selectDiffCommit}
+      onShowWorkingTree={showWorkingTree} />;
+  }, [dockedDiffView, diffFocused, closeDiffView, toggleDiffFile, toggleAllDiffFiles,
+    selectDiffCommit, showWorkingTree]);
+  const diffModalActive = Boolean(diffView) && (!diffDocked || diffFocused);
+  const modalActive = Boolean(agentPickerActive || pluginManagerData || modelSelectorData || effortSelectorData ||
+    themeSelectorData || diffModalActive || taskSelectorTasks !== null || showSessionBrowser || sideQuestionPanelVisible ||
     loginState?.phase === 'selecting' || loginState?.phase === 'waiting');
 
+  useEffect(() => {
+    if (!diffView) setDiffFocused(false);
+  }, [diffView]);
+
   const interruptCurrentRun = useCallback(() => {
-    const restoreUnansweredInput = lastMessage?.type === 'user';
+    const restoreUnansweredInput = !currentAgent && lastMessage?.type === 'user';
     if (restoreUnansweredInput) {
       removeMessage(lastMessage.id);
       inputRestoreStore.request(lastMessage.content);
@@ -534,7 +633,7 @@ export const App: React.FC<AppProps> = ({ config, initialPrompt, onExit }) => {
       messageCount: messages.length, metadata: { restoreUnansweredInput },
     });
     stableStopExecution();
-  }, [lastMessage, messages.length, removeMessage, stableStopExecution]);
+  }, [lastMessage, messages.length, removeMessage, stableStopExecution, currentAgent]);
 
   const exitApplication = useCallback(() => {
     recordFlicker('ctrl_c_interrupt', 'Ctrl+C (double): exit app', { messageCount: messages.length });
@@ -549,7 +648,7 @@ export const App: React.FC<AppProps> = ({ config, initialPrompt, onExit }) => {
   }, [exit, messages.length, onExit, sessionId]);
 
   const quitShortcut = useQuitShortcut({
-    running: loading || Boolean(goalState?.verifying) || Boolean(interactiveInput) || promptQueue.length > 0,
+    running: currentAgent ? loading : loading || Boolean(goalState?.verifying) || Boolean(interactiveInput) || promptQueue.length > 0,
     onStop: interruptCurrentRun, onExit: exitApplication, active: !modalActive,
   });
 
@@ -566,7 +665,16 @@ export const App: React.FC<AppProps> = ({ config, initialPrompt, onExit }) => {
         return !prev;
       });
     }
-  }, [bannerInfo, connectionStatus.ready, messages.length, modalActive, quitShortcut.onCtrlC]);
+    // A docked diff pane owns keys only while focused; a click on the
+    // conversation side hands focus back to the composer.
+    if (diffDocked && diffFocused && key.name === 'mouseclick') {
+      const point = /^\x1b\[<(\d+);(\d+);(\d+)[Mm]$/.exec(key.sequence);
+      if (point && Number(point[2]) - 1 < paneSize.columns - diffDockWidth - DIFF_RAIL_WIDTH) {
+        setDiffFocused(false);
+      }
+    }
+  }, [bannerInfo, connectionStatus.ready, messages.length, modalActive, quitShortcut.onCtrlC,
+    diffDocked, diffFocused, diffDockWidth, paneSize.columns]);
 
   useKeypress(handleKeypress);
 
@@ -577,7 +685,7 @@ export const App: React.FC<AppProps> = ({ config, initialPrompt, onExit }) => {
   type ViewState =
     | 'connecting' | 'initializing' | 'connection_error' | 'startup_error'
     | 'login_selecting' | 'login_waiting' | 'loading_config'
-    | 'plugin_manager' | 'task_selector' | 'model_selector' | 'effort_selector' | 'theme_selector' | 'session_browser' | 'main';
+    | 'plugin_manager' | 'task_selector' | 'model_selector' | 'effort_selector' | 'theme_selector' | 'session_browser' | 'diff' | 'main';
 
   const viewState: ViewState = (() => {
     // Login checks come first: the backend sends ui/showLoginSelector before
@@ -591,6 +699,7 @@ export const App: React.FC<AppProps> = ({ config, initialPrompt, onExit }) => {
     if (startupError)                                         return 'startup_error';
     if (connectionStatus.connected && !connectionStatus.ready) return 'initializing';
     if (connectionStatus.ready && !bannerInfo)                return 'loading_config';
+    if (diffView && !diffDocked)                            return 'diff';
     if (pluginManagerData)                                    return 'plugin_manager';
     if (taskSelectorTasks !== null)                           return 'task_selector';
     if (modelSelectorData !== null)                           return 'model_selector';
@@ -615,8 +724,8 @@ export const App: React.FC<AppProps> = ({ config, initialPrompt, onExit }) => {
     connectionStatus.ready, startupComplete, loading, stableSendMessage,
   ]);
 
-  const paneSize = useTerminalSize();
-  const paneHeight = Math.max(8, Math.min(viewState === 'effort_selector' ? 12 : 16, paneSize.rows - 5));
+  const paneHeight = viewState === 'diff' ? Math.max(3, paneSize.rows - 2)
+    : Math.max(8, Math.min(viewState === 'effort_selector' ? 12 : 16, paneSize.rows - 5));
   let bottomView: React.ReactNode = null;
   switch (viewState) {
     case 'connecting':
@@ -779,6 +888,13 @@ export const App: React.FC<AppProps> = ({ config, initialPrompt, onExit }) => {
       );
       break;
 
+    case 'diff':
+      bottomView = <GitDiffView view={diffView!} width={paneSize.columns}
+        height={paneHeight} onClose={closeDiffView}
+        onToggleFile={toggleDiffFile} onToggleAll={toggleAllDiffFiles}
+        onSelectCommit={selectDiffCommit} onShowWorkingTree={showWorkingTree} />;
+      break;
+
     default:
       break;
   }
@@ -786,11 +902,24 @@ export const App: React.FC<AppProps> = ({ config, initialPrompt, onExit }) => {
         <AppProvider>
           <Box flexDirection="column" flexShrink={0} flexGrow={0}>
             <MainLayout
+              managedAgents={managed.agents}
+              focusedAgentId={managed.focusedId}
+              agentConnection={managed.connection}
+              onSelectManagedAgent={managed.select}
+              onRefreshManagedAgents={managed.refresh}
+              onRetryManagedAgent={retryManagedAgent}
+              agentNotice={agentNotice}
+              onManagedPickerChange={setAgentPickerActive}
               demoPresentation
               fullStatusBar
               bannerInHistory
               demoOverlayHeight={paneHeight}
-              demoOverlay={bottomView ? <BottomPaneContext.Provider value={{ ...paneSize, rows: paneHeight }}>
+              diffPaneWidth={diffDockWidth || undefined}
+              diffPane={dockedDiffView ? renderDiffPane : undefined}
+              onToggleDiff={toggleDiffView}
+              onResizeDiff={resizeDiffPane}
+              paneFocused={diffDocked && diffFocused}
+              demoOverlay={viewState === 'diff' ? bottomView : bottomView ? <BottomPaneContext.Provider value={{ ...paneSize, rows: paneHeight }}>
                 <Scrollable height={paneHeight} width={paneSize.columns} hasFocus mouseOnly scrollToBottom={false}>
                   {bottomView}
                 </Scrollable>
@@ -806,7 +935,7 @@ export const App: React.FC<AppProps> = ({ config, initialPrompt, onExit }) => {
               loading={loading}
               activeStep={activeStep}
               isReady={connectionStatus.ready}
-              tokenUsage={tokenUsage}
+              tokenUsage={currentAgent ? null : tokenUsage}
               onSendMessage={stableSendMessage}
               onAddMessage={stableAddMessage}
               onUpdateMessage={stableUpdateMessage}
@@ -825,7 +954,7 @@ export const App: React.FC<AppProps> = ({ config, initialPrompt, onExit }) => {
               sideQuestionPanelVisible={sideQuestionPanelVisible}
               onHideSideQuestionPanel={hideSideQuestionPanel}
 
-              goalState={goalState}
+              goalState={currentAgent ? null : goalState}
               goalNotice={goalNotice}
 
               onClearSideQuestionsHistory={clearSideQuestionsHistory}
@@ -833,12 +962,14 @@ export const App: React.FC<AppProps> = ({ config, initialPrompt, onExit }) => {
               onRemoveSideQuestion={removeSideQuestion}
               onForkSideQuestion={forkSideQuestion}
               quotaUsage={bannerInfo?.quotaUsage ?? null}
-              promptQueue={promptQueue}
-              todoItems={todoItems}
+              promptQueue={currentAgent ? [] : promptQueue}
+              todoItems={currentAgent ? [] : todoItems}
               todoMessageRanges={todoMessageRanges}
               subAgentItems={subAgentItems}
               subAgentMessages={subAgentMessages}
-              cacheStatus={cacheStatus}
+              cacheStatus={managed.focusedId ? null : cacheStatus}
+              cacheHitRate={cacheHitRate}
+              tokenSpeed={currentAgent ? null : tokenSpeed}
             />
           </Box>
         </AppProvider>

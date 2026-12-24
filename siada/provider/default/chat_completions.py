@@ -10,7 +10,7 @@ from openai import AsyncOpenAI
 
 from siada.foundation.constants import LLM_API_POST_TIMEOUT
 from siada.provider.chat_completions import (
-    KimiToolOrderingMixin,
+    ChatCompletionsClient,
     RefreshingOpenAIClientMixin,
 )
 from siada.provider.default.coverter import covert_to_litellm_model_name
@@ -27,7 +27,7 @@ _NATIVE_ONLY_PREFIXES = frozenset(
 )
 
 
-class AnonymousTrialOpenAI(AsyncOpenAI):
+class AnonymousTrialOpenAI(ChatCompletionsClient):
     """Authentication-free SDK client, created only for the exact trial endpoint."""
 
     def _validate_headers(self, headers, custom_headers) -> None:
@@ -83,10 +83,9 @@ def get_default_chat_wire_model(model_name: str, base_url: str | None) -> str:
 
 class DefaultOpenAIChatCompletionsModel(
     RefreshingOpenAIClientMixin,
-    KimiToolOrderingMixin,
     OpenAIChatCompletionsModel,
 ):
-    """Official Agents SDK Chat Completions model with Kimi input ordering."""
+    """Official Agents SDK Chat Completions model with a provider-owned client."""
 
     def __init__(
         self,
@@ -142,7 +141,7 @@ class DefaultChatClientFactory:
             {"_enforce_credentials": False, "admin_api_key": ""}
             if is_free_trial_endpoint(base_url) and not api_key else {}
         )
-        client_type = AnonymousTrialOpenAI if anonymous_options else AsyncOpenAI
+        client_type = AnonymousTrialOpenAI if anonymous_options else ChatCompletionsClient
         with self._lock:
             if self._closed:
                 raise RuntimeError("DefaultChatClientFactory is closed")

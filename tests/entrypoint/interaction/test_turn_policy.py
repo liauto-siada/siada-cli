@@ -3,8 +3,8 @@ Tests for TurnPolicy: session lifecycle (start_session / end_session) and the
 turn-level policy around execute() -- hook ordering, retry priority over the
 goal verifier, exception/cancellation cleanup, and ownership conflicts.
 
-TurnPolicy owns no UI: notifications go through the injected callback, a
-WaitingSpinner was removed from the background-await path, and an ownership
+TurnPolicy owns no UI: notifications go through the injected callback, the
+console spinner was removed from the background-await path, and an ownership
 conflict makes execute() return None (stop-animation is the controller's job).
 """
 import asyncio
@@ -44,7 +44,7 @@ class _FakeHookRunner:
 
     async def run_with_result(self, event, context=None):
         self.events.append((event, "sync" if event in ("UserPromptSubmit", "Stop") else "run", context))
-        return self._responses
+        return self._responses if event in ("UserPromptSubmit", "Stop") else []
 
 
 def _make_policy(hook_runner=None, send_notification=None, acp_mode=False):
@@ -76,7 +76,7 @@ def _make_session(session_id="sess-1", workspace="/ws"):
     return SimpleNamespace(
         session_id=session_id,
         siada_config=SimpleNamespace(workspace=workspace),
-        state=SimpleNamespace(openai_session=None),
+        state=SimpleNamespace(openai_session=None, pending_runtime_state=None, usage=None),
     )
 
 

@@ -11,7 +11,7 @@ The policy deliberately owns no input-loop and no UI responsibilities:
 * background sub-agent *wakeup* registration stays with the controller's input
   loop (``_on_background_subtask_wakeup`` / ``register_session_wakeup`` are NOT
   migrated here);
-* all WaitingSpinner/Rich rendering is dropped -- notifications are emitted
+* all console/Rich rendering is dropped -- notifications are emitted
   through the injected ``send_notification`` callback;
 * an ownership conflict makes ``execute`` return ``None`` so the controller
   can stop the animation after the IO warning.
@@ -64,6 +64,7 @@ class TurnPolicy:
         self.slash_commands = slash_commands
         self._send_acp_notification = send_notification
         self._session_end_fired = False  # Prevent SessionEnd firing twice
+        self._session_start_stopped = False
         self._auto_retry_count = 0  # Consecutive-retry streak for _maybe_retry_turn's retry_reason mechanism
 
     # ── session lifecycle ────────────────────────────────────────────────
@@ -74,10 +75,15 @@ class TurnPolicy:
         if hook_runner is None:
             return
         try:
-            await hook_runner.run_with_result(
+            hook_runner.set_workspace(getattr(session.siada_config, "workspace", None))
+            responses = await hook_runner.run_with_result(
                 "SessionStart", self._build_session_hook_context(session),
             )
+            self._session_start_stopped = not await self._handle_hook_responses(responses, "SessionStart", session)
         except Exception as e:
+            from siada.services.session_storage import SessionStorageError
+            if isinstance(e, (SessionStorageError, OSError)):
+                raise
             logging.warning(f"[TurnPolicy] SessionStart hook error: {e}")
 
     async def end_session(self, session: RunningSession, exit_reason: str) -> None:
@@ -94,12 +100,12 @@ class TurnPolicy:
         # Background children and model clients share the entry-point loop.
         try:
             from siada.tools.agent.subagent_async import (
-                has_pending_background_subtasks,
                 shutdown_session_background_subtasks,
             )
             session_id = session.session_id
-            if has_pending_background_subtasks(session_id):
-                await shutdown_session_background_subtasks(session_id)
+            from siada.services.agent_control import close_agent_control
+            await close_agent_control(session_id)
+            await shutdown_session_background_subtasks(session_id)
             pending = getattr(getattr(session, "state", None), "pending_memory_task", None)
             if pending is not None:
                 try:
@@ -113,10 +119,11 @@ class TurnPolicy:
         hook_runner = getattr(self.slash_commands, "hook_runner", None)
         if hook_runner is not None:
             try:
-                await hook_runner.run_with_result(
+                responses = await hook_runner.run_with_result(
                     "SessionEnd",
                     self._build_session_hook_context(session, exit_reason),
                 )
+                await self._handle_hook_responses(responses, "SessionEnd", session)
             except Exception as e:
                 logging.warning(f"[TurnPolicy] SessionEnd hook error: {e}")
 
@@ -175,6 +182,29 @@ class TurnPolicy:
 
     # ── turn execution ───────────────────────────────────────────────────
 
+    async def _handle_hook_responses(self, responses, event: str, session) -> bool:
+        """Stage pre-run context; end-of-turn notices never leak into a new turn."""
+        from siada.services.plugins.hook_output import display_hook_response
+        from siada.services.session_runtime_state import stage_session_notification_async
+
+        can_inject = event in ("PreTurn", "UserPromptSubmit", "SessionStart")
+        for response in responses:
+            if can_inject and (
+                not getattr(response, "continue_", True)
+                or getattr(response, "decision", None) == "block"
+            ):
+                self.config.io.print_hook(
+                    getattr(response, "stop_reason", "")
+                    or getattr(response, "reason", None)
+                    or "Hook stopped this turn.",
+                    event, status="stopped",
+                )
+                return False
+            display_hook_response(self.config.io, response, event)
+            if can_inject and response.additional_context:
+                await stage_session_notification_async(session, response.additional_context)
+        return True
+
     async def execute(self, turn, user_input, session, *, user_initiated: bool = True):
         """Execute a turn with ownership guard.
 
@@ -187,6 +217,9 @@ class TurnPolicy:
         stop the animation after the IO warning; on any other
         exception the ``OnError`` hook runs and the exception propagates.
         """
+        if self._session_start_stopped:
+            return None
+
         from siada.session.ownership import SessionOwnershipManager, SessionOwner, OwnershipError
         from siada.entrypoint.interaction.turn import TurnInput  # lazy: agents SDK
         # Mark the agent turn as in-progress so the StdinInterruptMonitor diverts
@@ -217,30 +250,28 @@ class TurnPolicy:
 
         from siada.services.plugins.hook_runner import set_active as _set_active_hook_runner
 
-        def _print_hook_notifications(responses, event):
-            for resp in responses:
-                if resp.additional_context:
-                    self.config.io.print_hook(resp.additional_context, event)
-
         try:
             if hook_runner is not None:
                 workspace = getattr(getattr(session, "siada_config", None), "workspace", None)
                 hook_runner.set_workspace(workspace)
             _set_active_hook_runner(hook_runner)
-            if hook_runner is not None:
-                await hook_runner.run_with_result("PreTurn")
-                if isinstance(user_input, str):
-                    resps = await hook_runner.run_with_result(
-                        "UserPromptSubmit", {"user_prompt": user_input}
-                    )
-                    _print_hook_notifications(resps, "UserPromptSubmit")
             with SessionOwnershipManager.owned_turn(session_dir, SessionOwner.CLI):
+                if hook_runner is not None:
+                    resps = await hook_runner.run_with_result("PreTurn")
+                    if not await self._handle_hook_responses(resps, "PreTurn", session):
+                        return None
+                    if isinstance(user_input, str):
+                        resps = await hook_runner.run_with_result(
+                            "UserPromptSubmit", {"user_prompt": user_input}
+                        )
+                        if not await self._handle_hook_responses(resps, "UserPromptSubmit", session):
+                            return None
                 result = await turn.execute(TurnInput(use_input=user_input))
             if hook_runner is not None:
                 stop_resps = await hook_runner.run_with_result(
                     "Stop", {"hook_event_name": "Stop", "tool_input": {"content": ""}}
                 )
-                _print_hook_notifications(stop_resps, "Stop")
+                await self._handle_hook_responses(stop_resps, "Stop", session)
 
             retried = self._maybe_retry_turn(result)
             if retried is not result:
@@ -249,13 +280,15 @@ class TurnPolicy:
                 # real attempt at the objective) and go straight to PostTurn.
                 result = retried
                 if hook_runner is not None:
-                    await hook_runner.run_with_result("PostTurn")
+                    resps = await hook_runner.run_with_result("PostTurn")
+                    await self._handle_hook_responses(resps, "PostTurn", session)
                 return result
 
             result = await self._maybe_run_goal_verifier(turn, session, session_dir, result)
             result = await self._maybe_await_background_subtask_summary(turn, session, result)
             if hook_runner is not None:
-                await hook_runner.run_with_result("PostTurn")
+                resps = await hook_runner.run_with_result("PostTurn")
+                await self._handle_hook_responses(resps, "PostTurn", session)
             return result
         except OwnershipError as e:
             self.config.io.print_warning(
@@ -277,13 +310,14 @@ class TurnPolicy:
                 shutdown_session_background_subtasks,
             )
             session_id = getattr(session, "session_id", None)
-            if session_id:
+            if session_id and getattr(turn, "_agent_control", None) is None:
                 cancel_session_background_subtasks(session_id)
                 await shutdown_session_background_subtasks(session_id)
             raise
         except Exception:
             if hook_runner is not None:
-                await hook_runner.run_with_result("OnError")
+                resps = await hook_runner.run_with_result("OnError")
+                await self._handle_hook_responses(resps, "OnError", session)
             raise
         finally:
             _set_active_hook_runner(None)

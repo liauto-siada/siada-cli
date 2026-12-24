@@ -6,6 +6,7 @@ import time
 from .base_filter import ContextFilter
 from .message_history_capture_filter import MessageHistoryCaptureFilter
 from .api_message_transfer_filter import ApiMessageTransferFilter
+from .compaction_strategy import CompactionError
 from .pending_user_input_filter import PendingUserInputInjector
 from .tool_output_offload import ToolOutputOffloadFilter
 from .malformed_tool_call_filter import MalformedToolCallFilter
@@ -90,6 +91,10 @@ async def context_capture_filter(data: CallModelData['CodeAgentContext']) -> Mod
         The ModelInputData after all filters have been applied
     """
     _t_pipeline_start = time.perf_counter()
+    from asyncio import to_thread
+    from siada.services.background_task_state import consume_resume_event
+
+    await to_thread(consume_resume_event, data.context)
 
     # Deep copy the model_data to avoid modifying the original
     _t0 = time.perf_counter()
@@ -123,6 +128,8 @@ async def context_capture_filter(data: CallModelData['CodeAgentContext']) -> Mod
             (time.perf_counter() - _t_pipeline_start) * 1000,
         )
         return model_data_copy
+    except CompactionError:
+        raise
     except Exception as e:
         logging.warning(f"context_capture_filter error : {e}")
 

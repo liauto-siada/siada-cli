@@ -232,7 +232,12 @@ def control(name, action):
             api.kernel.CloseHandle(handle)
 
 
-def bridge(parent_pid, name):
+def console_input_mode(original: int, mouse_tracking: bool = True) -> int:
+    """Keep raw keyboard records and resize events independent of mouse ownership."""
+    return (original & ~0x277) | 0x88 | (0x10 if mouse_tracking else 0x40)
+
+
+def bridge(parent_pid, name, mouse_tracking=True):
     api = ConsoleApi()
     handles = []
     input_handle = None
@@ -270,7 +275,7 @@ def bridge(parent_pid, name):
 
         control_handler = callback_type(on_console_control)
         api.check(api.kernel.SetConsoleCtrlHandler(control_handler, True))
-        native_mode = (original & ~0x267) | 0x98
+        native_mode = console_input_mode(original, mouse_tracking)
         api.check(api.kernel.SetConsoleMode(input_handle, native_mode))
         api.check(api.kernel.SetEvent(events["running"]))
         decoder = InputDecoder()
@@ -314,6 +319,8 @@ def bridge(parent_pid, name):
                 key = record.key
                 data = decoder.key(key.char, key.virtual_key, key.control, key.repeat, key.down)
             elif record.event_type == 2:
+                if not mouse_tracking:
+                    continue
                 mouse = record.mouse
                 rect = api.viewport()
                 data = decoder.mouse(mouse.position.x, mouse.position.y, mouse.buttons,
@@ -347,12 +354,13 @@ def main():
     parser.add_argument("--parent-pid", type=int)
     parser.add_argument("--name", required=True)
     parser.add_argument("--control", choices=("pause", "resume", "stop"))
+    parser.add_argument("--no-mouse", action="store_true")
     args = parser.parse_args()
     try:
         if args.control:
             control(args.name, args.control)
         elif args.parent_pid and args.parent_pid > 0:
-            bridge(args.parent_pid, args.name)
+            bridge(args.parent_pid, args.name, mouse_tracking=not args.no_mouse)
         else:
             raise ValueError("A parent process is required")
     except (OSError, ValueError, TimeoutError, queue.Full) as error:

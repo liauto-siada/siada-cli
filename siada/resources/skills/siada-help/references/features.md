@@ -5,7 +5,7 @@ are local estimates; USD list prices use a fixed 7.0 CNY per USD conversion.
 
 ## Running siada
 
-- `siada-cli` — start the interactive terminal UI
+- `siada-cli` — start the interactive terminal UI, which connects to the Python agent over ACP
 - `siada-cli "message"` — start the UI and submit `message` as the first turn once startup/login
   finishes; slash commands work too (`siada-cli "/goal Fix the failing tests"`). Quote messages
   containing spaces and use `-- "MESSAGE"` when the message starts with `-`
@@ -17,7 +17,30 @@ are local estimates; USD list prices use a fixed 7.0 CNY per USD conversion.
   same value and the CLI flag wins
 - `siada-cli --resume <session_id> ["message"]` — resume a saved session, optionally with an
   initial message
+- `siada-cli --no-alt-screen` — append output to native terminal scrollback. To enable it by
+  default, set `ui.no_alt_screen: true` in `~/.siada-cli/conf.yaml` and relaunch the CLI
 - A positional message cannot be combined with `-p`/`--prompt`
+
+## Terminal UI
+
+- **Conversation history** opens in the alternate screen by default. Use `Ctrl+G` to browse user
+  messages, `Alt+Up`/`Alt+Down` to jump between turns, and `Ctrl+End` to follow the latest reply.
+  In native scrollback mode, use the terminal's own scrollback and mouse selection. `Ctrl+G` and
+  `Page Up`/`Page Down` open a keyboard-driven reader, and `Ctrl+End` returns to live output.
+- **Queued prompts** can be recalled with `Up` from the first visual line of the input box. Siada
+  puts the queued text before the current draft and removes it from the queue while work continues.
+- **Clipboard** support includes selecting conversation text, draft text and dialog text to copy.
+  Local `Ctrl+V` reads clipboard text and images. Over SSH, use the terminal's Paste action for
+  text. Terminal clipboard writes over SSH require OSC 52 support.
+- **Export** saves the full conversation with the current terminal layout and expansion state.
+  Run `/export [filename]` to write a `.txt` file in the workspace.
+- **Status bar** fields include cost, average output speed, first-output latency (`ttft(p90)`),
+  and session-wide cache hit rate (`hit:`) for the agent you're viewing. Use `/statusbar` to
+  select fields. Cache rates are weighted by input tokens across recorded runs.
+- **Terminal status** updates compatible terminal titles with the session name and current state.
+  Terminals that answer the OSC 7501 capability probe also receive program status for the main
+  agent and its sub-agents. Set `SIADA_PROGRAM_STATUS=0` to disable those reports while keeping
+  title updates, or `SIADA_PROGRAM_STATUS=1` to force reporting.
 
 ## Conversation & Coding
 
@@ -28,7 +51,7 @@ are local estimates; USD list prices use a fixed 7.0 CNY per USD conversion.
 - **Side questions**: use `/btw <question>` to ask a quick question without polluting the main conversation history
 - **Autonomous execution**: tools run directly within the scope of the task you give — there is no
   interactive approval or follow-up-question panel. You can keep typing while the agent works: new
-  messages are queued for the next turn, while `/effort`, `/status` and `/help` act immediately
+  messages are queued for the next turn, while `/effort`, `/status`, `/help` and `/diff` act immediately
 - **Diagrams in answers**: a closed `mermaid` or `mmd` code block renders as a Unicode diagram
   (flowchart, state, sequence, class, entity-relationship); wide diagrams pan with the `◀`/`▶`
   arrows shown below them
@@ -42,7 +65,8 @@ Use `@filename` in conversation to bring file content into context:
 @src/ give me an overview of this directory
 ```
 
-Supports single files, directories, and fuzzy matching (e.g. `@main` matches `main.py`).
+Supports files and directories. Escape spaces in a path, for example `@docs/release\ notes.md`.
+Email addresses and package references in npm deprecation warnings stay as text when pasted.
 
 ## Todo List Tracking
 
@@ -55,8 +79,8 @@ While working on multi-step tasks, siada can maintain a visible todo list showin
 
 `/goal <objective>` sets a standing goal for the session and immediately hands the objective
 to the agent as the first real turn — it's not a silent background flag flip, it actually
-starts work. Once set, an independent verifier checks after every turn whether the goal has
-been met; on failure it automatically forces another turn with feedback.
+starts work. An independent verifier checks after each conversation turn whether the goal has
+been met. If it has not, the agent can continue automatically using the verifier's feedback.
 
 - `/goal <objective>` — set a new goal, overwriting the current one regardless of its status
   (no need to `/goal clear` first)
@@ -64,10 +88,10 @@ been met; on failure it automatically forces another turn with feedback.
   (if the hidden reminder cannot be saved to session history, the goal is still
   removed and a warning is shown)
 - Automatic continuation stops if the verifier has no actionable `nextAction` or
-  the configured maximum number of consecutive failed verifier turns is
-  reached. Configure the limit with `goal.max_turns` in `~/.siada-cli/conf.yaml`
-  (default: `6`); two consecutive verifier system errors remain a separate,
-  faster safety breaker.
+  reaches the limit for consecutive not-yet-achieved verdicts. Set
+  `goal.max_turns` in `~/.siada-cli/conf.yaml` (default: `6`) and relaunch the
+  CLI to apply it. Two consecutive verifier system errors block the goal
+  independently of this limit.
 - There is no `/goal complete`, pause, resume, or status subcommand by design: completion is
   judged only by the verifier, never self-declared. A completed goal keeps its frozen status bar
   until your next conversation archives it, and a blocked goal (auto-tripped after repeated
@@ -78,14 +102,15 @@ been met; on failure it automatically forces another turn with feedback.
 - The status bar shows the objective plus state (`active`/`blocked`/`paused`/`complete`), elapsed
   active time and verification rounds, and switches to `Verifying…` while the verifier runs.
   Time is frozen once the goal is blocked, paused or complete.
+- Expand a verification record or open the Goal panel to read the verifier's reason and next action.
 - Interrupting a turn or quitting the CLI pauses an active goal so the idle time is not counted;
   your next message resumes it with the accumulated time and failure count intact.
 - Verification records stay in the conversation and survive `/resume`, including for archived goals.
 - `/resume <id>` (and `siada-cli --resume <id>`) restore goal state and the current todo list.
   Resuming alone does not restart a blocked goal — your next message does.
-- In non-interactive mode (`-p`), goal start/continuation, each verification round, verdicts,
-  completion, blocking and pauses are printed with elapsed time; a resumed goal that ends blocked
-  exits non-zero.
+- Use `siada-cli -p "/goal Fix the failing tests"` to start a goal non-interactively.
+  The CLI prints progress, verification rounds, verdicts, and elapsed time. A resumed goal
+  that ends blocked exits with code `1`.
 
 ## Built-in Slash Commands
 
@@ -95,14 +120,14 @@ Type `/` in the input box to trigger — no configuration required:
 |---------|-------------|
 | `/model` | Open model selector (UI picker in UI mode, text list in terminal mode) |
 | `/model <name>` | Switch to the specified model and persist to `conf.yaml` |
-| `/effort [level]` | Show or set the reasoning effort level for the current model, persisted to `conf.yaml`. Valid levels depend on the model: `low`/`medium`/`high` for most, Claude also supports `xhigh`/`max`, GPT-5/GPT-6 (`gpt-5.6-*`, `gpt-6-astra`) also support `max`, Kimi K3/GLM/DeepSeek use `low`/`high`/`max` (GLM-5.2 has no `low`). Can also be opened while the agent is running: it bypasses the message queue and applies to the next turn |
+| `/effort [level]` | Show the current model's supported reasoning levels or set one in `conf.yaml`. The selector opens during a running turn and changes apply on the next turn |
 | `/thinking [on\|off]` | Show, enable, or disable thinking/reasoning for the current model, persisted to `conf.yaml` (`llm_config.enable_thinking`). `off` is an absolute switch: it wins over any effort level or thinking-token budget |
 | `/theme [dark\|light]` | Show or switch the UI color theme, persisted to `conf.yaml` (`ui.theme`). Defaults to `dark`; legacy `auto` uses `dark` without detection |
 | `/status` | Show current status (model, agent, session ID, workspace, project hash) in a bottom panel; Esc closes it. Also available while the agent is responding |
 | `/clear` | Clear conversation history and start a new task |
-| `/compact` | Manually compact conversation history to reduce context window usage |
+| `/compact` | Reduce the context footprint of the conversation. Also works immediately after `/resume` |
 | `/btw <question>` | Ask a quick side question without polluting the main conversation |
-| `/export [<filename>]` | Export the conversation to a `.txt` file (UI mode) |
+| `/export [<filename>]` | Export the full conversation with its current terminal layout to a `.txt` file |
 | `/share` | Share the current session as a web link served by the browser-addon proxy (see Browser Add-on & Session Sharing) |
 | `/editor` | Open an external editor to compose a prompt |
 | `/memory [enable\|disable]` | Show or toggle the memory subsystem for the current workspace |
@@ -131,11 +156,14 @@ Type `/` in the input box to trigger — no configuration required:
 | `/lark-refresh` | Manually refresh the Lark MCP access token |
 | `/migrate-detect` | Detect migratable config/skills/context from Claude Code or Codex |
 | `/migrate-import` | Import config/skills/context from Claude Code or Codex into siada |
+| `/agents` | Open the agent hierarchy browser (terminal UI) |
+| `/agent parent` | Return from a sub-agent conversation to its parent (terminal UI) |
 | `/fork [<session_id> / <index> / latest]` | Fork the current conversation (or a saved session in this workspace) into a new session |
 | `/resume` | Resume a previous session |
 | `/undo` | Roll back to a checkpoint |
 | `/restore` | Restore files from a checkpoint |
 | `/compare` | Compare files between the working directory and a checkpoint |
+| `/diff` | Browse working-tree Git changes and commit history independently of checkpoints. Also available while the agent is responding |
 | `/statusbar` | Toggle status bar item visibility (UI mode) |
 | `/configure` | Reconfigure the provider API key or switch login method without restarting |
 | `/logout` | Remove the stored provider API key configuration |
@@ -144,20 +172,39 @@ Type `/` in the input box to trigger — no configuration required:
 
 Note: `/shell` (persistent shell mode via slash command) is currently disabled in this build; use the `!<command>` prefix to run a one-off shell command directly from the prompt instead.
 
-Note: on Lark/Feishu (IM) clients a subset of commands is intentionally unavailable — `/goal`, `/init`, `/task-list`, `/resume`, `/fork`, `/undo`, `/restore`, `/compare`, `/migrate-detect`, `/migrate-import`, `/lark-auth`, `/configure`, `/logout`, `/editor`, and `/exit`. `/language` is also terminal-only (it changes the local UI language).
+Note: on Lark/Feishu (IM) clients a subset of commands is intentionally unavailable — `/goal`, `/init`, `/task-list`, `/resume`, `/fork`, `/undo`, `/restore`, `/compare`, `/diff`, `/migrate-detect`, `/migrate-import`, `/lark-auth`, `/configure`, `/logout`, `/editor`, and `/exit`. Use the terminal UI for `/language`, `/agents`, and `/agent parent`.
+
+## Git Changes and History (/diff)
+
+Run `/diff` in a Git workspace with no arguments. The working-tree view includes unstaged tracked
+changes relative to the index and non-ignored untracked files. It refreshes as the workspace and
+Git index change, and works with checkpoint tracking disabled.
+
+- Use `Enter` or click a file to expand its patch. Press `a` to expand all, `z` to collapse all,
+  and `Left`/`Right` to scroll a wide patch. Press `Esc` to return focus to the conversation
+  or `q` to close the pane.
+- Use `Tab` to move to the history of up to 100 commits. Select a commit and press `Enter` to
+  inspect its changes. Press `w` to return to the live working tree, or `h` to toggle history.
+- On alternate-screen terminals at least 56 columns wide, the pane docks on the right. Click
+  the terminal's right edge to open it, drag the docked pane's left border to resize it, and click
+  the chevron on that border to collapse it. Narrow terminals and native scrollback use a
+  full-height panel.
 
 ## Models & Providers
 
 - `/model` opens the model selector. The catalog comes from the active provider: it is fetched at
   startup and cached on disk for seven days, and a failed refresh falls back to the cached copy or
   the built-in defaults
-- Selecting a model — in the terminal UI or from the chrome-acp side panel — persists
-  `llm_config.model` to `conf.yaml`; new sessions and restarts use it, and a failed save leaves the
-  current model active
-- `/effort` and `/thinking` tune reasoning for the current model; `llm_config.vision_model` adds an
-  image-capable bridge model for text-only main models
-- `fast_llm_config` in `conf.yaml` routes fast helper calls (session titles, memory, context
-  compaction, image transcription) to a separate model — see `references/configuration.md`
+- Selecting a model in the main terminal conversation or Chrome ACP side panel saves
+  `llm_config.model` to `conf.yaml` for new sessions and restarts. A failed save leaves the current
+  model active. `/model` in a sub-agent conversation saves the choice for that sub-agent.
+- `/effort` and `/thinking` tune reasoning. Supported levels depend on the current model and can
+  be set per custom model through `effort_choices` in `~/.siada-cli/models.json`.
+- Server-managed models with pricing data display an estimated busy-hour cost multiplier in
+  `/model`. Pricing loads in the background. Reopen the selector to see it after it loads.
+- `llm_config.vision_model` adds an image-capable bridge model for text-only main models.
+- `fast_llm_config` in `conf.yaml` routes lightweight tasks such as session titles and memory
+  analysis to a separate model. See `references/configuration.md`.
 
 ## Custom Commands (/command)
 
@@ -235,13 +282,28 @@ For tasks that decompose into independent pieces of work, siada can dispatch mul
 
 A sub-agent can also be launched in the **background**: the main agent hands off a self-contained job, keeps working, and the sub-agent's result is injected into the conversation once it finishes. Sub-agent activity (tool calls, files touched, progress) is shown in the sub-agent view rather than the main message flow.
 
-Set `sub_agent.enabled: false` in `conf.yaml` to turn the feature off entirely: `run_subtask` is removed from the agent's tools and every task is worked inline in the main agent's own context (recursive nesting is disabled as well).
+Set `sub_agent.enabled: false` in `conf.yaml` to disable delegation, including `run_subtask`,
+`manage_agent`, and recursive nesting. The main agent works through tasks in its own context.
 
 - Every `run_subtask` mode (normal, forked, background, recursive) is unattended: a sub-agent cannot
   ask you questions and reports unresolved blockers back to the calling agent
 - With GPT-6 and later models (including the `astra` alias), delegation must be requested explicitly
   — in your message, `SIADA.md`/`AGENTS.md`, or skill instructions. A matching agent description
   alone does not trigger a sub-agent
+
+### Sub-agent Conversations
+
+- `/agents` or **Browse** below the input opens the agent tree. Select an agent and press `Enter`
+  or **Switch to** to read its conversation and send it text directly. Each sub-agent has its own
+  history and a stable role label, such as `1 Backend`. `/agent parent` returns to the parent.
+- Text sent to a busy sub-agent is queued for its next model request or a follow-up turn.
+  With an empty input, `Ctrl+C` interrupts the selected sub-agent's current turn while the other
+  agents continue. Use `/model` in that conversation to choose its model for future turns.
+- `/resume` restores the main session and its saved sub-agent conversations. Select a saved
+  sub-agent and send a new message to continue its work. Exiting ends active work for that process.
+- The calling agent can use `manage_agent` to list its descendants, send follow-ups, queue context,
+  wait, interrupt, or close them. The stable agent ID identifies the conversation. A background
+  task ID identifies its completion notification.
 
 ## Custom Agents
 
@@ -267,6 +329,17 @@ siada supports installable plugins that can bundle skills, MCP servers, and life
 - Discover and browse the plugin marketplace
 - Install / disable / remove plugins
 - Validate a plugin's manifest
+
+### Plugin Hooks
+
+Define lifecycle commands in a plugin's `hooks/hooks.json`, install it with `/plugin install`,
+and restart the CLI. Synchronous `PreTurn` hooks run in the session workspace before each turn.
+Return JSON with `additionalContext` to supply context to the next model request and `message` for
+a UI notice. A successful plain-text `PreTurn` response does both.
+
+Hooks support per-command timeouts and `on_error: "stop"` for failure handling. A synchronous
+`PreTurn` hook can stop the upcoming run. Use `PostTurn` for cleanup and `"async": true` for
+background actions such as logging. See `docs/HOOKS.md` for events and a plugin example.
 
 ## Skills
 
@@ -310,9 +383,35 @@ Use `/share` to expose the current session as a web link served by that proxy �
 
 The side panel guides you through Chrome login on first use and can be reconfigured from the panel later. Closing the panel keeps its agent and session for five minutes — reopening it in the same browser window reuses the agent and restores the conversation. **Disconnect** releases the agent immediately, and closing the panel cancels active requests and pending permissions.
 
+### Interactive Pages
+
+- In the Chrome ACP side panel or web chat, ask for an interactive page such as a dashboard with
+  date filters. Controls update the page in place, and explicit assistant actions send the page
+  state to the current conversation. The add-on includes the teardown toolkit for interactive
+  mechanical demonstrations.
+- Click **Share** on the page card to publish its current state as a standalone LAN webpage.
+  Each recipient interacts with their own copy of the snapshot. The link works while the proxy is
+  running. Use `SIADA_UI_SHARE_PORT` to set the listener port before starting the proxy.
+- **Display** in the top bar controls interface scale (80–120%) and the input box height (one to six
+  lines). The defaults are 90% and one line. The side panel and web chat save preferences separately.
+  See `docs/INTERACTIVE_UI.md`.
+
 ## MCP Tool Integration
 
-Connect external tools (e.g. databases, browsers, or the Lark MCP server) via the MCP protocol. Config file: `~/.siada-cli/mcp_config.json`. Use `/mcp-server` to check connection status and `/mcp-list` to see available tools per server.
+Connect external tools (e.g. databases, browsers, or the Lark MCP server) via the MCP protocol.
+Siada merges `~/.siada-cli/mcp_config.json` with `siada_mcp_config.json` in the working directory.
+A project entry takes priority over a user entry with the same server name. Use `/mcp-server` to
+check connection status and `/mcp-list` to see available tools per server.
+
+## Context Compaction (/compact)
+
+Siada automatically summarizes older context into one rolling checkpoint near the model's context
+limit. It keeps the latest explicit request and a token-budgeted tail of recent interactions, plus
+available Todo, Goal, and sub-agent state. The saved conversation remains readable.
+
+Use `/compact` to trigger this yourself, including right after `/resume` and before sending
+a new message. The terminal shows progress and the before and after message counts.
+See `references/configuration.md` for strategy and summarizer settings.
 
 ## Session Forking (/fork)
 

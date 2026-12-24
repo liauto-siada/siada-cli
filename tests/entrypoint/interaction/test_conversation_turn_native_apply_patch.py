@@ -93,8 +93,7 @@ def _turn(io: _RecordingIO) -> ConversationTurn:
         llm_config=SimpleNamespace(model_name="gpt-6-astra"),
     )
     turn.session = SimpleNamespace(
-        spinner=None,
-        state=SimpleNamespace(spinner=None, usage=None),
+        state=SimpleNamespace(usage=None),
     )
     turn._message_counter = 0
     turn._current_message_id = None

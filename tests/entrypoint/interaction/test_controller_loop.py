@@ -199,6 +199,7 @@ def _make_controller(
             monitor = SimpleNamespace(handlers=[], effort_handlers=[])
             monitor.set_btw_handler = monitor.handlers.append
             monitor.set_effort_handler = monitor.effort_handlers.append
+            monitor.set_agent_handler = Mock()
             stack.enter_context(
                 patch(
                     "siada.io.stdin_interrupt_monitor.is_monitor_active",
@@ -648,6 +649,9 @@ def test_interactive_cold_resume_announces_only_the_restored_session():
     commands._send_history_to_ui.side_effect = lambda items: events.append(
         ("history", session.session_id, items)
     )
+    commands._push_resumed_context_usage_to_ui.side_effect = lambda current, data: events.append(
+        ("usage", current.session_id)
+    )
 
     def restore(args, current_session, io):
         assert args.resume == "saved-session"
@@ -673,11 +677,13 @@ def test_interactive_cold_resume_announces_only_the_restored_session():
         ("restore", "startup-session"),
         ("banner", "saved-session"),
         ("history", "saved-session", history.items),
+        ("usage", "saved-session"),
         ("startup_complete", "saved-session", "ui/startupComplete"),
     ]
     controller.show_announcements.assert_called_once_with()
     commands._push_resumed_goal_state_to_ui.assert_called_once_with(session)
     commands._push_resumed_todo_state_to_ui.assert_called_once_with(session)
+    commands._push_resumed_context_usage_to_ui.assert_called_once_with(session, history)
 
 
 def test_startup_error_still_closes_ui_and_ends_session():

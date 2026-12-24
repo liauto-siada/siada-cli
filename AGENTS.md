@@ -150,11 +150,39 @@ and include them only when required by the task or packaging workflow.
   blocking work in async paths and do not silently swallow errors.
 - When changing ACP messages or shared configuration, check both Python and
   TypeScript consumers and add coverage for compatibility and error cases.
+- When changing model session code, model API access, or shared context, history,
+  and compaction logic, assess every supported model protocol: Chat Completions,
+  OpenAI Responses, native Gemini, Anthropic Messages API, and any other active
+  adapters. This requirement applies even when a bug only appears on one model
+  family or protocol. Trace affected serialization, reasoning replay, tool calls,
+  persistence, and token accounting across protocols; add deterministic regression
+  coverage for relevant streamed and non-streamed paths, and explicitly report
+  any protocol that could not be validated.
 - Keep ACP stdout reserved for protocol traffic. Use the existing logging
   facilities for diagnostics instead of adding arbitrary prints to transports.
 - Do not add a formatter, linter, framework, or dependency unless the task needs
   it. Report unavailable or misconfigured checks rather than silently skipping
   them or inventing a new project-wide toolchain.
+
+### Third-party SDK boundaries
+
+- Do not perform invasive development on dependency SDKs, especially the OpenAI
+  Agents SDK (`openai-agents`, imported as `agents`). Treat their implementations
+  as upstream-owned boundaries, not application code to customize.
+- Do not modify installed SDK source (including through install-time patches),
+  vendor copied or rewritten SDK internals, or introduce production runtime
+  monkey patches. Do not override undocumented private methods or rely on private
+  attributes and internal modules as integration contracts.
+- Implement Siada behavior in its own agent, provider, service, or adapter layers
+  using documented public APIs, hooks, and supported extension points. Extending
+  a public SDK abstraction is allowed; replacing its private machinery is not.
+- If public interfaces cannot meet a requirement, report the limitation and
+  propose an upstream issue, upstream fix, or supported SDK upgrade rather than
+  silently introducing an invasive workaround. Dependency upgrades still require
+  consistent manifests/lockfiles and the existing SDK regression gates.
+- Test-only mocks at public or external boundaries remain allowed. Do not replace
+  SDK orchestration or serialization in regression tests that must exercise the
+  real SDK path, including the goal verifier request-prefix gate below.
 
 ### Cached model state and lifecycle
 
@@ -183,6 +211,40 @@ and whether model-instance caching is needed across SDK resolutions.
   sequential/concurrent streamed and non-streamed calls, including failure and
   cancellation paths relevant to the state. Start with
   `${REPO_ROOT}/tests/session/baseline/test_model_request_boundary.py`.
+
+### Goal verifier request-prefix regression gate
+
+The `goal_request_fixture` in
+`${REPO_ROOT}/tests/services/goal/conftest.py` and its tests in
+`${REPO_ROOT}/tests/services/goal/test_request_cache_prefix.py` are a critical
+regression gate for same-model main runs and normal goal verification.
+
+- Run this gate when changing goal forks, prompt-shaping context fields, prompt
+  assembly, tool schemas/order, model settings, history admission/replay,
+  Responses request construction, or the OpenAI/agents SDK dependencies.
+- Compare the final serialized HTTP request bodies, not just system-prompt
+  strings or pre-SDK parameters. Keep real agent execution, both RunConfig
+  builders, the persistence bridge, ResponsesModel, and SDK serialization;
+  mock only external boundaries with synthetic configuration and responses.
+- Preserve all request parameters, including model, instructions, ordered tool
+  definitions, reasoning, output format, output limits, and cache-routing fields.
+  Only the explicitly checked `stream` mode and appended `input` tail may differ:
+  the main input prefix and persisted history must remain identical, followed
+  by exactly the expected verification request. Unexpected parameter keys fail.
+- Preserve streamed/non-streamed coverage, sub-agent on/off and hidden-skill
+  activation cases, local/native/MCP tools, and encrypted reasoning replay.
+  Keep mutation tests that reintroduce omitted `subagent_enabled` and
+  `activated_skill_names` fields and detect parameter/schema/history drift.
+- Do not weaken comparisons, broaden ignored fields, or mock request builders
+  to hide a failure. Diagnose the request difference and fix its owner; any
+  intentional contract change requires corresponding assertions and coverage.
+- Keep this gate offline and isolated from user state and credentials. It
+  proves client-side request compatibility, not actual provider cache hits.
+
+```bash
+poetry -C "$REPO_ROOT" run python -m pytest \
+  "$REPO_ROOT/tests/services/goal/test_request_cache_prefix.py" -q
+```
 
 ### Accepted request-budget estimation limitation
 
@@ -234,6 +296,35 @@ When changing reminder processors or effective-context admission, inspect
   persistence still works. Start with
   `${REPO_ROOT}/tests/session/baseline/test_effective_context_session.py` and
   the processor tests under `${REPO_ROOT}/tests/agent_hub/hooks/`.
+
+## Commit message conventions
+
+Every commit message must follow the Conventional Commits format:
+`<type>(<scope>): <subject>`, one blank line, then the body.
+
+- `type` is one of `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`,
+  `build`, `ci`, `chore`, `revert`. Add `!` after the type or scope only for a
+  breaking change.
+- `scope` is optional: one lowercase word naming the touched area, for example
+  `feat(tools):` or `fix(session):`.
+- `subject` uses imperative mood, starts lowercase (keep real identifiers as-is),
+  has no trailing period, and stays within 72 characters, targeting 50.
+- The body is 1-3 concise sentences stating what changed and why. Do not narrate
+  the process, list modified files, or paste command or test output.
+- Reference issues only in an optional footer after a blank line, written as
+  `Refs: #123`. Do not close issues unless the user asks.
+- Do not add AI or tool attribution, emoji, or `Signed-off-by` lines unless the
+  user explicitly requests them. Write messages in English unless the user asks
+  for another language.
+
+```text
+fix(session): keep reminder queues after a failed write
+
+Persist uncommitted reminders when storage fails so a retry does not drop
+them. Queues are cleared only after the owning admission path commits.
+
+Refs: #512
+```
 
 ## Testing and validation
 

@@ -190,6 +190,7 @@ async def test_command_and_controller_switch_all_session_bindings(baseline, expl
     controller.config.io = commands.io
     controller.config.completer = MagicMock()
     controller.session = source
+    controller._inactive_sessions = {}
     controller.slash_commands = commands
     controller.ui = MagicMock()
     controller.show_announcements = MagicMock()

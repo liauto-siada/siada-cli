@@ -7,6 +7,10 @@ with the identity renamed to Siada and runtime facts left as ``${...}``
 placeholders for Siada to substitute. ZCode's one-line ``cli-prefix.ts`` message
 is omitted: it is a separate wire message in ZCode and would restate the
 identity sentence in Siada's single-string prompt.
+
+Finishing work and Memory, notes and feedback come from
+``context/dynamic-sections.ts`` at ZCode commit a4b4445. The memory preamble
+uses Siada's tool availability and preserves its existing write permissions.
 """
 
 from functools import lru_cache

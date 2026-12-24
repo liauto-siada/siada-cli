@@ -3,7 +3,7 @@
 import copy
 import json
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 from agents import Agent, RunConfig, RunContextWrapper, RunHooks, function_tool
@@ -128,14 +128,14 @@ async def test_default_tool_loop_compaction_keeps_results_and_never_rebuilds_his
     await run_default(baseline, session, model, stream=stream, tools=[echo])
     history = await store.get_history_items()
     summary = [{"role": "user", "content": "[baseline compaction summary]"}]
-    assert [len(request["input"]) for request in model.requests] == [1, 3, 1]
-    assert model.requests[2]["input"] == summary
+    assert [len(baseline.conversation_items(request["input"])) for request in model.requests] == [1, 3, 1]
+    assert baseline.conversation_items(model.requests[2]["input"]) == summary
     assert len(baseline.compactions) == 1
     assert [item.get("output") for item in history if item.get("type") == "function_call_output"] == ["one", "two"]
     assert len(history) == 6 and summary[0] not in history
-    assert await store.get_items() == summary + history[-1:]
+    assert baseline.conversation_items(await store.get_items()) == summary + history[-1:]
     await run_default(baseline, session, model, stream=stream, input="continue", tools=[echo])
-    assert model.requests[3]["input"] == summary + history[-1:] + [{"role": "user", "content": "continue"}]
+    assert baseline.conversation_items(model.requests[3]["input"]) == summary + history[-1:] + [{"role": "user", "content": "continue"}]
     assert len(await store.get_history_items()) == 8
     assert session.task_message_state.get_messages() == session.task_message_state.get_real_messages() == []
     assert not (store.session_folder / "api_messages.json").exists()
@@ -339,7 +339,7 @@ async def test_resume_filtered_tool_output_falls_back_through_normal_request_fil
     assert snapshot["migration_source"] == "legacy_history_fallback"
     assert snapshot["migration_fallback_reason"] == "snapshot_signature_mismatch"
     if compact:
-        assert model.requests[0]["input"] == [{"role": "user", "content": "[baseline compaction summary]"}]
+        assert baseline.conversation_items(model.requests[0]["input"]) == [{"role": "user", "content": "[baseline compaction summary]"}]
         rebuilt = baseline.compactions[-1]
     else:
         rebuilt = model.requests[0]["input"]
@@ -455,8 +455,12 @@ async def test_manual_compact_commits_only_effective_view_with_version_check(bas
     await store.migrate_legacy_context(allow_history_only=True)
     context = baseline.context(session)
     context.task_message_state.reset_message_history([{"role": "user", "content": "stale mirror"}])
+    publish_usage = Mock()
+    monkeypatch.setattr(
+        "siada.support.context_usage.publish_context_usage", publish_usage,
+    )
     monkeypatch.setattr(SiadaRunner, "find_session_context", lambda _: context)
-    monkeypatch.setattr(CompactionStrategy, "calculate_fixed_overhead", lambda _: 0)
+    monkeypatch.setattr(CompactionStrategy, "calculate_fixed_overhead", lambda *args, **kwargs: 0)
     seen = []
     summary = [{"role": "user", "content": "summary"}]
 
@@ -468,15 +472,19 @@ async def test_manual_compact_commits_only_effective_view_with_version_check(bas
 
     monkeypatch.setattr(
         "siada.agent_hub.context_filter.compaction_strategy.get_compaction_strategy",
-        lambda _: SimpleNamespace(compact=compact),
+        lambda _: SimpleNamespace(compact=compact, validate_compacted_request=lambda *args, **kwargs: None),
     )
     io = MagicMock()
     SlashCommands(io=io).cmd_compact(session, "")
     assert seen == [history]
-    assert await store.get_items() == (history + [{"role": "user", "content": "concurrent"}] if interfere else summary)
+    assert baseline.conversation_items(await store.get_items()) == (history + [{"role": "user", "content": "concurrent"}] if interfere else summary)
     assert (await store.get_history_items())[:1] == history
     assert not (store.session_folder / "api_messages.json").exists()
     assert io.print_error.called is interfere
+    assert publish_usage.call_count == int(not interfere)
+    if not interfere:
+        assert publish_usage.call_args.args[0] is context
+        assert publish_usage.call_args.args[1] == await store.get_context_items()
 
 
 @pytest.mark.asyncio

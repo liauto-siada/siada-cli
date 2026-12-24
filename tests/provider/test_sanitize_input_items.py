@@ -1,12 +1,13 @@
 """Tests for ``siada.provider.responses.sanitize.sanitize_input_reasoning_items``.
 
-Policy under test: output-origin items are replayed **verbatim**.  An item's
+Policy under test: native Responses output items are replayed **verbatim**. An item's
 ``id`` is the server-side store pointer, and on ``reasoning`` items
 ``encrypted_content`` is the only carrier of the model's reasoning state, so
 dropping either silently breaks reasoning continuity instead of surfacing the
-gateway problem.  Only four normalisations remain:
+gateway problem. The exceptions are:
 
-* ``provider_data`` (LiteLLM-only) is removed from every item;
+* native Gemini history is converted to portable text and tool exchanges;
+* ``provider_data`` is removed from every item;
 * the SDK's Chat Completions placeholder id (``__fake_id__``) is removed from
   every item — it is not a store pointer, and the Responses API rejects it
   (``Expected an ID that begins with 'rs'``) as soon as a session that started
@@ -20,6 +21,8 @@ gateway problem.  Only four normalisations remain:
 The legacy "self-contained payload" behaviour is still reachable through the
 ``SIADA_RESPONSES_STRIP_ITEM_IDS=1`` escape hatch.
 """
+
+from copy import deepcopy
 
 import pytest
 
@@ -193,6 +196,48 @@ def test_user_messages_and_item_reference_are_untouched():
 def test_non_dict_items_and_string_input_pass_through():
     assert sanitize_input_reasoning_items("just a prompt") == "just a prompt"
     assert sanitize_input_reasoning_items(["raw", 42]) == ["raw", 42]
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_gemini_history_is_projected_without_rewriting_native_responses_items(monkeypatch, version):
+    monkeypatch.delenv("SIADA_RESPONSES_STRIP_ITEM_IDS", raising=False)
+    gemini = {"provider_data": {"gemini": {"version": version}}, "status": "completed"}
+    call = {"type": "function_call", "call_id": "call_gemini", "name": "lookup", "arguments": "{}"}
+    result = {
+        "type": "function_call_output",
+        "call_id": "call_gemini",
+        "output": [
+            {"type": "input_text", "text": "image result"},
+            {"type": "input_image", "image_url": "https://images.example/test.png"},
+        ],
+    }
+    native_reasoning = _reasoning("rs_openai", extra={"encrypted_content": "synthetic", "status": "completed"})
+    native_message = {
+        "id": "msg_openai", "type": "message", "role": "assistant", "status": "completed",
+        "content": [{"type": "output_text", "text": "OpenAI answer", "annotations": []}],
+    }
+    history = [
+        {"role": "user", "content": "Look up the result"},
+        _reasoning("rs_gemini", extra=gemini),
+        {"id": "fc_gemini", **call, **gemini},
+        {"id": "fco_gemini", **result, **gemini},
+        {"id": "msg_gemini", "type": "message", "role": "assistant", **gemini,
+         "content": [{"type": "output_text", "text": text, "annotations": []} for text in ("First", "Second")]},
+        {"id": "msg_signature_only", "type": "message", "role": "assistant", "content": [], **gemini},
+        native_reasoning,
+        native_message,
+    ]
+    original = deepcopy(history)
+
+    assert sanitize_input_reasoning_items(history) == [
+        history[0],
+        call,
+        result,
+        {"type": "message", "role": "assistant", "content": "First\nSecond"},
+        native_reasoning,
+        native_message,
+    ]
+    assert history == original
 
 
 def test_provider_specific_fields_are_stripped_everywhere():

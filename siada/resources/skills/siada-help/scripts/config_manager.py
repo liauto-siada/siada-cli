@@ -214,8 +214,14 @@ def cmd_set(args) -> None:
     print(f"Set {key} = {value!r}")
     print(f"Backup saved to: {BACKUP_PATH}")
     print()
-    print("NOTE: Restart the siada daemon for changes to take effect:")
-    print("  siada-cli --restart-daemon")
+    if key == "ui.no_alt_screen":
+        print("NOTE: Relaunch siada-cli to apply this terminal UI setting.")
+    elif key == "goal.max_turns":
+        print("NOTE: Relaunch siada-cli to apply the new Goal verification limit.")
+    else:
+        print("NOTE: Restart the siada daemon for changes to take effect:")
+        print("  siada-cli --stop-daemon")
+        print("  siada-cli")
 
 
 def cmd_validate(_args) -> None:

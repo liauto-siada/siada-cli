@@ -1,5 +1,6 @@
 """Bounded reasoning snapshots for the sub-agent detail view."""
 
+import asyncio
 import uuid
 from dataclasses import dataclass
 from typing import Callable
@@ -26,11 +27,41 @@ class SubAgentReasoningStream:
         self._on_complete = on_complete
         self._parts: dict[tuple[str, str, int], _Part] = {}
         self._seen_items: set[str] = set()
+        self._pending: dict[str, _Part] = {}
+        self._flush_handle: asyncio.TimerHandle | None = None
+
+    def _emit(self, part: _Part) -> None:
+        self._push(part.text, entry_id=part.entry_id, is_complete=part.complete)
+
+    def _flush(self) -> None:
+        self._flush_handle = None
+        pending, self._pending = self._pending, {}
+        for part in pending.values():
+            self._emit(part)
+
+    def flush(self) -> None:
+        """Publish pending text before a following tool or lifecycle event."""
+        if self._flush_handle is not None:
+            self._flush_handle.cancel()
+        self._flush()
+
+    def _schedule(self, part: _Part) -> None:
+        self._pending[part.entry_id] = part
+        if self._flush_handle is not None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # Offline/synchronous consumers have no loop to service a timer.
+            self._flush()
+        else:
+            self._flush_handle = loop.call_later(0.1, self._flush)
 
     def _update(
         self, key: tuple[str, str, int], text: str, *, complete: bool, delta: bool,
     ) -> None:
         part = self._parts.get(key)
+        first = part is None
         if part is None:
             if not text:
                 return
@@ -40,9 +71,16 @@ class SubAgentReasoningStream:
         part.text = ((part.text + text) if delta else text)[-MAX_ENTRY_TEXT_LENGTH:]
         part.complete = complete
         self._seen_items.add(key[0])
-        self._push(part.text, entry_id=part.entry_id, is_complete=complete)
+        if first or complete:
+            self._pending.pop(part.entry_id, None)
+            self._emit(part)
+        else:
+            self._schedule(part)
         if complete:
             self._on_complete(part.text)
+        if not self._pending and self._flush_handle is not None:
+            self._flush_handle.cancel()
+            self._flush_handle = None
 
     def handle_raw(self, data: object) -> None:
         event_type = getattr(data, "type", "")
@@ -94,3 +132,7 @@ class SubAgentReasoningStream:
         for key, part in self._parts.items():
             if not part.complete:
                 self._update(key, part.text, complete=True, delta=False)
+        if self._flush_handle is not None:
+            self._flush_handle.cancel()
+            self._flush_handle = None
+        self._pending.clear()

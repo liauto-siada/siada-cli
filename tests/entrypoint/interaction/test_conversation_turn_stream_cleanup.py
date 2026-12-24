@@ -57,7 +57,6 @@ def make_turn(result):
     turn._message_counter = 0
     turn._current_message_id = None
     turn._stream_start_id = None
-    turn._stop_waiting_spinner = Mock()
     turn._send_lifecycle_event = Mock()
     turn._live_incremental_response = Mock()
     turn._print_context_usage = Mock()

@@ -36,6 +36,72 @@ async def native_provider(request, endpoint, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("instructions", [None, "Base instructions"])
+async def test_history_instructions_append_as_user_without_changing_request_prefix(
+    native_provider, endpoint, stream, instructions,
+):
+    _, provider = native_provider
+    model = ModelWrapper(provider.get_model("gemini-3.5-flash"))
+    attributed = '  <system-reminder source="siada.runtime.repeated-tool">Retry.</system-reminder>\n'
+    existing = "<system-reminder>Existing notice</system-reminder>"
+    legacy = "<system_reminder>Old notice</system_reminder>"
+    history = [
+        {"role": "user", "content": "Check the task"},
+        {"type": "function_call", "call_id": "call-1", "name": "lookup", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "call-1", "output": "running"},
+    ]
+    extended = [
+        *history,
+        {"role": "system", "content": "Task completed"},
+        {"type": "message", "role": "developer", "content": [
+            {"type": "input_text", "text": "Status: "}, {"type": "input_text", "text": "ready"},
+        ]},
+        {"role": "user", "content": "Continue"},
+        {"role": "system", "content": "Another task completed"},
+        {"role": "system", "content": attributed},
+        {"role": "developer", "content": existing},
+        {"role": "system", "content": legacy},
+        {"role": "assistant", "content": "Task completed"},
+    ]
+    original = copy.deepcopy(extended)
+    response = native_response([{"text": "ok"}])
+    endpoint.responses = [(200, sse(response) if stream else response)] * 2
+    for items in (history, extended):
+        args = {**request_args(items), "system_instructions": instructions}
+        if stream:
+            async for _ in model.stream_response(**args):
+                pass
+        else:
+            await model.get_response(**args)
+
+    before, after = [body for _, body, _ in endpoint.requests]
+    if instructions is None:
+        assert "systemInstruction" not in before
+    else:
+        assert before["systemInstruction"] == {"parts": [{"text": instructions}]}
+    assert before["contents"][-1]["parts"][0]["functionResponse"]["response"] == {"output": "running"}
+    system_open = '<system-reminder source="siada.runtime.system">\n'
+    close = "\n</system-reminder>"
+    expected_contents = [
+        *before["contents"],
+        {"role": "user", "parts": [{"text": f"{system_open}Task completed{close}"}]},
+        {"role": "user", "parts": [
+            {"text": '<system-reminder source="siada.runtime.developer">\nStatus: '},
+            {"text": f"ready{close}"},
+        ]},
+        {"role": "user", "parts": [{"text": "Continue"}]},
+        {"role": "user", "parts": [{"text": f"{system_open}Another task completed{close}"}]},
+        {"role": "user", "parts": [{"text": attributed}]},
+        {"role": "user", "parts": [{"text": existing}]},
+        {"role": "user", "parts": [{"text": legacy}]},
+        {"role": "model", "parts": [{"text": "Task completed"}]},
+    ]
+    assert after == {**before, "contents": expected_contents}
+    assert extended == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
 async def test_runner_fragments_survive_reload_and_checkpoint(
     native_provider, endpoint, tmp_path, stream,
 ):

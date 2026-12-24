@@ -227,11 +227,13 @@ def _build_default_tools(
         tools.append(pwsh)
     if include_run_subtask:
         from siada.tools.agent.run_subtask import create_run_subtask_tool, run_subtask
+        from siada.tools.agent.manage_agent import manage_agent
         tools.append(
             create_run_subtask_tool(model_name)
             if resolve_prompt_profile(model_name).family is PromptFamily.DEEPSEEK
             else run_subtask
         )
+        tools.append(manage_agent)
     return tools
 
 

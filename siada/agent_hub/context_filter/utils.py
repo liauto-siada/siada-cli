@@ -11,6 +11,8 @@ from siada.provider.default.coverter import covert_to_litellm_model_name
 from siada.provider.reasoning_replay import should_replay_reasoning_content
 from siada.support.chat_compat_items import to_chat_compatible_item
 
+from .image_budget import project_images_for_counting
+
 if TYPE_CHECKING:
     from siada.provider.token_counting import TokenCountingInfo
 
@@ -455,11 +457,12 @@ def estimate_tokens(messages: List, *, safety_margin: float = _ESTIMATION_SAFETY
     Returns:
         Estimated token count
     """
+    messages, image_tokens, _ = project_images_for_counting(messages)
     total_chars = sum(
         len(json.dumps(m, sort_keys=True, ensure_ascii=False, default=str))
         for m in messages
     )
-    return int(total_chars / 4 * safety_margin)
+    return int((total_chars / 4 + image_tokens) * safety_margin)
 
 
 def _tokenizer_source(model_name: str) -> str:
@@ -480,6 +483,62 @@ def _tokenizer_source(model_name: str) -> str:
     except Exception:
         # Diagnostic failure must not alter the count or trigger a recount.
         return f"{source}:encoding_unavailable"
+
+
+def _project_responses_opaque_items(items: list) -> tuple[list, int]:
+    """Separate opaque replay payloads from the text/tokenizer projection."""
+    projected = []
+    opaque_tokens = 0
+    for item in items:
+        get = item.get if isinstance(item, dict) else lambda key: getattr(item, key, None)
+        kind = get("type")
+        if kind not in ("reasoning", "compaction"):
+            projected.append(item)
+            continue
+        encrypted = get("encrypted_content")
+        if isinstance(encrypted, str) and encrypted:
+            # Approximate decoded bytes at four bytes per token. Do not assume
+            # a provider-specific compression format or discount known overhead.
+            opaque_tokens += (len(encrypted) * 3 + 15) // 16
+        if kind == "reasoning":
+            # The Chat tokenizer projection drops Responses summaries. Count
+            # their visible text separately from the encrypted reasoning itself.
+            summaries = get("summary")
+            text_parts = []
+            if isinstance(summaries, list):
+                for part in summaries:
+                    text = part.get("text") if isinstance(part, dict) else getattr(part, "text", None)
+                    if isinstance(text, str) and text:
+                        text_parts.append(text)
+            if text_parts:
+                projected.append({"role": "assistant", "content": "\n".join(text_parts)})
+        elif not encrypted:
+            projected.append(item)
+    return projected, opaque_tokens
+
+
+def _estimate_fallback_tool_tokens(model_name: str | None, tools: list[Tool]) -> tuple[int, int, str]:
+    """Count tool definitions independently of the messages that failed conversion."""
+    if model_name is not None:
+        probe = [{"role": "user", "content": "x"}]
+        try:
+            with_tools = _calculate_tokens(model_name, probe, tools=tools)
+            without_tools = _calculate_tokens(model_name, probe)
+        except Exception as error:
+            logger.debug("Tool token counter fell back to schema length: %s", type(error).__name__)
+        else:
+            margin = 1 + TOKEN_ESTIMATION_SAFETY_MARGIN
+            return (
+                max(0, with_tools - without_tools),
+                max(0, int(with_tools * margin) - int(without_tools * margin)),
+                "litellm:tools",
+            )
+
+    schema_chars = sum(
+        len(json.dumps(schema, sort_keys=True, ensure_ascii=False, default=str))
+        for schema in _convert_tools_to_openai_params(tools)
+    )
+    return schema_chars // 4, int(schema_chars / 4 * _ESTIMATION_SAFETY_MARGIN), "char_fallback:tools/4"
 
 
 def calculate_tokens(
@@ -514,20 +573,39 @@ def calculate_tokens(
     Returns:
         Token count (inflated by safety margin)
     """
+    opaque_tokens = 0
+    image_tokens = 0
+    image_estimators: set[str] = set()
+    if counting_info is not None and counting_info.protocol == "responses" and isinstance(messages_or_text, list):
+        if counting_info.input_projection == "siada_responses":
+            from siada.provider.responses.sanitize import project_gemini_replay_items
+
+            messages_or_text = list(project_gemini_replay_items(messages_or_text))
+        messages_or_text, opaque_tokens = _project_responses_opaque_items(messages_or_text)
+
     def counted(raw: int, budget: int, source: str) -> int:
+        raw += opaque_tokens + image_tokens
+        budget += int(opaque_tokens * (1 + TOKEN_ESTIMATION_SAFETY_MARGIN))
+        budget += int(image_tokens * (1 + TOKEN_ESTIMATION_SAFETY_MARGIN))
         if diagnostics is not None:
             diagnostics.update(raw_tokens=raw, safety_tokens=budget - raw,
                                budget_tokens=budget, tokenizer_source=source)
+            if opaque_tokens:
+                diagnostics["opaque_tokens"] = opaque_tokens
+            if image_tokens:
+                diagnostics.update(image_tokens=image_tokens, image_estimator="local:" + "+".join(sorted(image_estimators)))
         return budget
 
     from siada.provider.token_counting import estimate_provider_input_tokens
 
     if counting_info is not None:
         model_name = counting_info.model_name or model_name
-    estimate = estimate_provider_input_tokens(counting_info, messages_or_text, tools)
+    estimate = estimate_provider_input_tokens(counting_info, messages_or_text, tools, diagnostics=diagnostics)
     if estimate is not None:
         raw, source = estimate
         return counted(raw, int(raw * (1 + TOKEN_ESTIMATION_SAFETY_MARGIN)), source)
+    if isinstance(messages_or_text, list):
+        messages_or_text, image_tokens, image_estimators = project_images_for_counting(messages_or_text)
     if model_name is not None:
         try:
             raw = _calculate_tokens(model_name, messages_or_text, tools=tools)
@@ -553,5 +631,12 @@ def calculate_tokens(
         len(json.dumps(m, sort_keys=True, ensure_ascii=False, default=str))
         for m in messages_or_text
     )
-    return counted(total_chars // 4, int(total_chars / 4 * _ESTIMATION_SAFETY_MARGIN),
-                   "char_fallback:json/4")
+    raw = total_chars // 4
+    budget = int(total_chars / 4 * _ESTIMATION_SAFETY_MARGIN)
+    source = "char_fallback:json/4"
+    if tools:
+        tool_raw, tool_budget, tool_source = _estimate_fallback_tool_tokens(model_name, tools)
+        raw += tool_raw
+        budget += tool_budget
+        source += f"+{tool_source}"
+    return counted(raw, budget, source)

@@ -351,36 +351,45 @@ The snapshot is context data, not additional authorization; it is never sent as
 a mid-conversation system message or shown in chat history. Set
 `SIADA_GIT_SNAPSHOT=0` (or `false` / `off`) to disable it.
 
+## DeepSeek Repeated-Tool Reminder
+
+DeepSeek models use the same repeated-tool reminder as GLM-5.2 and later in the
+main coding agent, including provider-prefixed and slash-qualified names such as
+`kivy-deepseek-v4-flash-0731`, `deepseek-flash`, and `openai/deepseek-v4-pro`.
+At exactly 3, 5, and 8 consecutive, completed single-tool calls with equivalent
+arguments in the same user turn, Siada adds a hidden `<system-reminder>` user
+message with progressively stronger guidance: review the results, identify what
+new evidence another call would provide, then change approach or explain what
+blocks progress. New evidence or changed conditions can still justify the same
+call. Different arguments or tools, parallel calls, and new user input break the
+streak; other counts, including counts beyond 8, do not trigger another reminder.
+The reminder does not repeat tool arguments or results. Counting depends on the
+retained conversation context and is not guaranteed to continue across context
+compaction. Retained requests do not prove that their earlier tool history is
+complete: an ambiguous truncated or compacted streak does not trigger a reminder.
+A new user request or an observed tool/argument change establishes a fresh streak
+boundary; compaction alone does not rearm reminders for unchanged calls.
+Older compacted sessions may conservatively suppress unchanged-call reminders
+until a tool/argument change establishes a complete streak boundary.
+
+This replaces the periodic DeepSeek reminder in the main coding agent. It is
+enabled automatically, stays hidden in chat history, and does not change tool
+permissions or enable this reminder for sub-agents.
+
 ## GLM-5.2 and Later
 
-Siada recognizes GLM-5.2 and later generations, such as `glm-5.2`,
-`glm-5.2-flash`, `glm-5.3`, and `glm-6`, including names with a vendor prefix.
-GLM-5.1 and older keep their previous prompt and repeated-tool behavior. These
-prompt adaptations do not change a model's reasoning capabilities or provider
-settings. GLM-5.3 and later use Chat Completions.
+Siada recognizes GLM-5.2 and every later generation (for example `glm-5.2`, `glm-5.2-flash`, `glm-5.3`, `glm-6`, with or without a provider prefix such as `lpai-`, `baidu-`, `bailian-` or `kivy-`). GLM-5.1 and older keep the previous prompt and repeated-tool behavior; the empty todo-list reminder below applies to all GLM generations. This agent-level change does not alter model-specific reasoning capabilities or provider settings. Only the chat-completions protocol is used for GLM-5.3-and-later models.
 
-Custom model names do not automatically imply reasoning support or effort
-defaults. Built-in GLM-5.3 entries retain their explicit settings. For a custom
-`models.json` entry, configure `supports_extra_params: ["reasoning_effort"]` to
-use `/effort`, and `default_reasoning_effort` to select a default level. Without
-an explicit default, the gateway determines the default reasoning behavior.
-API-key provider models without a matching built-in entry also leave these
-settings unset.
+**Own-key model settings.** Siada does not infer reasoning capabilities or effort defaults from a custom model's name. Built-in GLM-5.3 entries retain their explicit settings. For a custom `models.json` entry, configure `supports_extra_params: ["reasoning_effort"]` if you want to use `/effort`, and set `default_reasoning_effort` if you want Siada to use a configured default level; otherwise, the gateway determines the default reasoning behavior. API-key provider entries with no matching built-in model also leave these fields unset.
 
-On GLM-5.2 and later, the main coding agent builds the system prompt from the
-ZCode CLI system prompt template (identity renamed to Siada), while preserving
-Siada's `edit_file` tools, Git safety, non-interactive approval rules, skill and
-agent catalogs, and combined memory. After three consecutive tool calls with
-identical arguments, a hidden user-role reminder asks the model to use the
-results or change approach.
-The GLM prompt and repeated-call reminder have no separate opt-out switches.
+**Agent adaptations.** For the main coding agent on these models, Siada:
 
-GLM models of any generation can receive an empty-list reminder after at least
-ten assistant turns without `todo_write`, with at least ten turns between
-reminders. Set `SIADA_TODO_EMPTY_LIST_REMINDER=0` (or `false` / `off`) to disable
-this behavior. Other models receive reminders only when a todo list already
-exists; this switch does not disable existing-list reminders. Reminders are
-hidden runtime context, not system-role messages or additional authorization.
+- builds the system prompt from the ZCode CLI system prompt template (identity renamed to Siada), while preserving Siada's `edit_file` tools, Git safety, non-interactive approval rules, skill and agent catalogs, and combined memory;
+- adds progressively stronger hidden user reminders at exactly 3, 5, and 8 consecutive, completed single-tool calls with equivalent arguments, using the same rules as the DeepSeek reminder above.
+
+The GLM reminder is also a hidden `role=user` message; it is never sent as a mid-conversation system message or shown in chat history. The GLM prompt profile and repeated-tool reminder are enabled whenever the model is GLM-5.2 or later; they have no separate opt-out switches.
+
+`SIADA_TODO_EMPTY_LIST_REMINDER=0` (or `false` / `off`) turns off the proactive empty-list reminder for GLM models of any generation. When enabled, after at least 10 assistant turns without `todo_write` (and 10 turns since the previous reminder), Siada also reminds a GLM model when its todo list is still empty. Other models only receive reminders for existing todo lists. Turning off this switch does not disable reminders for existing lists.
 
 ## Kimi K3 and Later
 

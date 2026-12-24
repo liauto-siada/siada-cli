@@ -33,7 +33,10 @@ from agents import (
 )
 
 from siada.foundation.code_agent_context import CodeAgentContext
+from siada.foundation.context import get_context_var
+from siada.foundation.log_context import AGENT_RUN_ID
 from siada.models.model_pricing import calculate_token_cost_breakdown
+from siada.services.cache_usage import cache_hit_rate
 
 logger = logging.getLogger(__name__)
 
@@ -130,6 +133,8 @@ class CacheStatusProcessor(AgentHooks):
             # SessionState is a dataclass without __slots__, so dynamic
             # attributes are fine and they live for the session's lifetime.
             state = getattr(session.state, "cache_status_state", None) or {}
+            if not self._owns_run(state):
+                return
 
             request_start = state.get("pending_request_start_at", now)
 
@@ -138,17 +143,15 @@ class CacheStatusProcessor(AgentHooks):
             )
 
             prompt_total = data["input"] + data["cache_read"]
-            hit_rate = (data["cache_read"] / prompt_total * 100) if prompt_total else 0.0
+            hit_rate = cache_hit_rate(data["cache_read"], prompt_total) or 0.0
             idle_seconds = round(request_start - state["last_request_at"], 1) if state.get("last_request_at") else 0.0
 
-            # Accumulate cache_read/prompt_total across the turn (agent_start ->
-            # agent_end) so the displayed hit-rate reflects the average of all
-            # LLM calls in this turn, not just the last one.
+            # Weight completed calls by input tokens within this SDK run.
             state["turn_accumulated_cache_read"] = state.get("turn_accumulated_cache_read", 0) + data["cache_read"]
             state["turn_accumulated_prompt_total"] = state.get("turn_accumulated_prompt_total", 0) + prompt_total
-            accumulated_hit_rate = (
-                state["turn_accumulated_cache_read"] / state["turn_accumulated_prompt_total"] * 100
-            ) if state["turn_accumulated_prompt_total"] else 0.0
+            accumulated_hit_rate = cache_hit_rate(
+                state["turn_accumulated_cache_read"], state["turn_accumulated_prompt_total"],
+            ) or 0.0
 
             # Accumulate raw token counts across the turn as well, so the
             # displayed token counts stay consistent with the accumulated
@@ -213,6 +216,7 @@ class CacheStatusProcessor(AgentHooks):
             cost_time_seconds = round(now - turn_start, 1)
 
             payload = {
+                "session_id": getattr(session, "session_id", None),
                 "model": model_name,
                 "input": data["input"],
                 "output": data["output"],
@@ -283,7 +287,11 @@ class CacheStatusProcessor(AgentHooks):
         except Exception as e:
             logger.debug(f"[CacheStatus] processor failed: {e}")
 
-    # No-op implementations for the rest of the AgentHooks contract.
+    @staticmethod
+    def _owns_run(state: dict) -> bool:
+        owner = state.get("agent_run_id")
+        return owner is None or owner == get_context_var(AGENT_RUN_ID)
+
     async def on_llm_start(
         self,
         context: RunContextWrapper[CodeAgentContext],
@@ -297,6 +305,8 @@ class CacheStatusProcessor(AgentHooks):
                 return
 
             state = getattr(session.state, "cache_status_state", None) or {}
+            if not self._owns_run(state):
+                return
             state["pending_request_start_at"] = time.time()
             session.state.cache_status_state = state
         except Exception as e:
@@ -317,30 +327,25 @@ class CacheStatusProcessor(AgentHooks):
 
             state = getattr(session.state, "cache_status_state", None) or {}
 
-            # An inactive turn marks the beginning of the next turn.
-            if not state.get("turn_active"):
-                now = time.time()
-                state["turn_active"] = True
-                state["turn_start_time"] = now
-                state["turn_id"] = state.get("turn_id", 0) + 1
-
-                # Reset accumulated values.
-                state["turn_accumulated_input_cost"] = 0.0
-                state["turn_accumulated_output_cost"] = 0.0
-                state["turn_accumulated_cache_write_cost"] = 0.0
-                state["turn_accumulated_cache_read_cost"] = 0.0
-                state["turn_accumulated_total_cost"] = 0.0
-                state["turn_accumulated_cache_read"] = 0
-                state["turn_accumulated_prompt_total"] = 0
-                state["turn_accumulated_input"] = 0
-                state["turn_accumulated_output"] = 0
-                state["turn_accumulated_cache_write"] = 0
-
-                session.state.cache_status_state = state
-                logger.debug(
-                    "[CacheStatus] new turn #%d started, reset accumulators",
-                    state["turn_id"],
-                )
+            # Failed or cancelled SDK runs do not necessarily get an end hook.
+            # Preserve cross-run continuity for context-window resolution only.
+            state.pop("pending_request_start_at", None)
+            state.update(
+                agent_run_id=get_context_var(AGENT_RUN_ID),
+                turn_start_time=time.time(),
+                turn_id=state.get("turn_id", 0) + 1,
+                turn_accumulated_input_cost=0.0,
+                turn_accumulated_output_cost=0.0,
+                turn_accumulated_cache_write_cost=0.0,
+                turn_accumulated_cache_read_cost=0.0,
+                turn_accumulated_total_cost=0.0,
+                turn_accumulated_cache_read=0,
+                turn_accumulated_prompt_total=0,
+                turn_accumulated_input=0,
+                turn_accumulated_output=0,
+                turn_accumulated_cache_write=0,
+            )
+            session.state.cache_status_state = state
         except Exception as e:
             logger.debug(f"[CacheStatus] on_agent_start failed: {e}")
 
@@ -350,20 +355,7 @@ class CacheStatusProcessor(AgentHooks):
         agent: Agent[TContext],
         output: Any,
     ) -> None:
-        try:
-            session = getattr(context.context, "session", None)
-            if not session:
-                return
-            cfg = getattr(session, "siada_config", None)
-            if not cfg:
-                return
-
-            state = getattr(session.state, "cache_status_state", None) or {}
-            # Close this turn so the next agent start opens a new one.
-            state["turn_active"] = False
-            session.state.cache_status_state = state
-        except Exception as e:
-            logger.debug(f"[CacheStatus] on_agent_end failed: {e}")
+        pass
 
     async def on_tool_start(
         self,

@@ -24,7 +24,6 @@ async def test_retry_closes_thinking_before_starting_new_display():
     turn._message_counter = 0
     turn._current_message_id = None
     turn._stream_start_id = None
-    turn._stop_waiting_spinner = Mock()
     turn._feed_repetition_guard = Mock()
     turn._send_lifecycle_event = Mock()
     display = Mock()

@@ -1,5 +1,7 @@
 from unittest.mock import MagicMock
 
+import pytest
+
 from siada.services.goal.prompts import (
     append_goal_reminder_to_messages,
     build_goal_cleared_reminder_text,
@@ -272,3 +274,71 @@ def test_append_falls_back_to_standalone_message_when_no_user_item():
         {"type": "input_text", "text": result[-1]["content"][0]["text"]}
     ]
     assert "<system-reminder>" in result[-1]["content"][0]["text"]
+
+
+@pytest.mark.parametrize("with_turn_reminder", [False, True])
+def test_repeated_compaction_keeps_one_current_reminder(with_turn_reminder):
+    goal = _make_goal()
+    history = [{"role": "user", "content": "please continue"}]
+    if with_turn_reminder:
+        history = merge_goal_reminder_into_input(history, goal)
+    expected = [
+        {"type": "input_text", "text": "please continue"},
+        {"type": "input_text", "text": build_goal_reminder_text(goal, post_compaction=True)},
+    ]
+
+    first = append_goal_reminder_to_messages(history, goal)
+    second = append_goal_reminder_to_messages(first, goal)
+
+    assert first == second == [{"role": "user", "content": expected}]
+
+
+def test_compaction_cleans_older_reminders_without_rewriting_other_parts():
+    old_goal = _make_goal("Old objective")
+    goal = _make_goal("Current objective")
+    image = {"type": "input_image", "image_url": "data:image/png;base64,AAAA", "detail": "auto"}
+    old_text = {"type": "input_text", "text": "look"}
+    older = append_goal_reminder_to_messages(
+        [{"role": "user", "content": [old_text, image]}], old_goal,
+    )
+    original = [{"role": "user", "content": older[0]["content"][:]}, {"role": "user", "content": "new request"}]
+
+    result = append_goal_reminder_to_messages(original, goal)
+
+    assert result[0] == {"role": "user", "content": [old_text, image]}
+    assert result[1]["content"] == [
+        {"type": "input_text", "text": "new request"},
+        {"type": "input_text", "text": build_goal_reminder_text(goal, post_compaction=True)},
+    ]
+    assert original == [*older, {"role": "user", "content": "new request"}]
+
+
+def test_repeated_compaction_replaces_standalone_reminder():
+    goal = _make_goal()
+    history = [{"type": "message", "role": "assistant", "content": "final reply"}]
+    first = append_goal_reminder_to_messages(history, goal)
+    second = append_goal_reminder_to_messages(first, goal)
+
+    assert first == second == [*history, {
+        "role": "user",
+        "content": [{"type": "input_text", "text": build_goal_reminder_text(goal, post_compaction=True)}],
+    }]
+
+
+def test_compaction_preserves_other_reminders_and_verifier_feedback():
+    goal = _make_goal()
+    other_parts = [
+        {"type": "input_text", "text": "<system-reminder>Keep the TODO list current.</system-reminder>"},
+        {"type": "input_text", "text": "<system-reminder>\nContinue working toward the active session goal.\nQuoted text."},
+        {"type": "input_text", "text": build_goal_reminder_text(goal, verifier_reason="Missing tests")},
+        {"type": "input_text", "text": build_goal_reminder_text(
+            goal, verifier_reason="Missing tests", verifier_next_action="Add regression coverage",
+        )},
+    ]
+    original = merge_goal_reminder_into_input([{"role": "user", "content": other_parts}], goal)
+
+    result = append_goal_reminder_to_messages(original, goal)
+
+    assert result[0]["content"] == [*other_parts, {
+        "type": "input_text", "text": build_goal_reminder_text(goal, post_compaction=True),
+    }]

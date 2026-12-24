@@ -1,18 +1,21 @@
 import type { Message } from '../types/index.js';
 import stringWidth from './terminalWidth.js';
 import { advanceMarkdownFence, type MarkdownCodeFence } from './markdownUtilities.js';
+import { getCompactionNoticeStep } from './compactionNotices.js';
 
 export interface NativeHistoryChunk {
   id: string;
   message: Message;
   continuation: boolean;
   complete: boolean;
+  messages?: Message[];
 }
 
 interface Cursor {
   prefix: string;
   fence?: MarkdownCodeFence;
   complete: boolean;
+  revision?: string;
 }
 
 function framedContent(content: string, before?: MarkdownCodeFence, after?: MarkdownCodeFence): string {
@@ -35,7 +38,7 @@ function stablePrefix(content: string, width: number, tailRows: number, before?:
     offset += line.length;
     consumed += rows[index];
     fence = advanceMarkdownFence(line.replace(/\r?\n$/, ''), fence);
-    if (fence?.language !== 'mermaid') {
+    if (!/^(mermaid|mmd)$/i.test(fence?.language ?? '')) {
       safeOffset = offset;
       safeFence = fence;
     }
@@ -51,20 +54,30 @@ export class NativeHistoryBuffer {
   update(messages: Message[], session: string, loading: boolean, width: number, tailRows: number) {
     const appended: NativeHistoryChunk[] = [];
     const pending: Message[] = [];
+    let trailingTools = messages.length;
+    if (loading) {
+      // Compaction notices close a tool run rather than waiting for an answer.
+      while (trailingTools > 0 && messages[trailingTools - 1].metadata?.subtype === 'tool_use' &&
+          !getCompactionNoticeStep(messages[trailingTools - 1])) trailingTools--;
+    }
     let blocked = false;
     for (let index = 0; index < messages.length; index++) {
       const message = messages[index];
       const key = `${session}\0${message.id}`;
+      const metadata = message.metadata;
+      const revision = JSON.stringify([metadata?.shellExecution, metadata?.goalResult,
+        metadata?.sendFailed, metadata?.hookStatus]);
       let cursor = this.cursors.get(key);
-      if (cursor && !message.content.startsWith(cursor.prefix)) {
+      if (cursor && (!message.content.startsWith(cursor.prefix) ||
+          cursor.complete && cursor.revision !== revision)) {
         // A correction is new output; never erase previously printed history.
         cursor = undefined;
       }
       cursor ??= { prefix: '', complete: false };
       if (cursor.complete && message.content === cursor.prefix) continue;
       if (cursor.complete) cursor = { ...cursor, complete: false };
-      const metadata = message.metadata;
-      const complete = !metadata?.sendPending && (
+      const complete = !metadata?.sendPending && !metadata?.shellExecution?.executing &&
+        index < trailingTools && (
         !loading || metadata?.streamEnd === true || metadata?.isStreaming === false ||
         message.type === 'user' || index < messages.length - 1 &&
           metadata?.isStreaming !== true && metadata?.streamEnd !== false
@@ -93,6 +106,7 @@ export class NativeHistoryBuffer {
           prefix: cursor.prefix + content.slice(0, offset),
           fence: split.fence,
           complete,
+          revision,
         };
         this.cursors.set(key, cursor);
       }
@@ -105,6 +119,14 @@ export class NativeHistoryBuffer {
         blocked = true;
       }
     }
-    return { appended, pending };
+    const grouped: NativeHistoryChunk[] = [];
+    for (const chunk of appended) {
+      const previous = grouped[grouped.length - 1];
+      if (chunk.complete && previous?.complete && chunk.message.metadata?.subtype === 'tool_use' &&
+          previous.message.metadata?.subtype === 'tool_use') {
+        previous.messages = [...(previous.messages ?? [previous.message]), chunk.message];
+      } else grouped.push(chunk);
+    }
+    return { appended: grouped, pending };
   }
 }

@@ -1,4 +1,5 @@
 from __future__ import annotations
+import math
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -25,6 +26,17 @@ class HookEntry:
     command: str
     matcher: str | None = None
     async_: bool = False
+    timeout: float = 5
+    on_error: str = "continue"
+
+    def __post_init__(self) -> None:
+        if (isinstance(self.timeout, bool) or not isinstance(self.timeout, (int, float))
+                or not math.isfinite(self.timeout) or self.timeout <= 0):
+            raise ValueError("Hook timeout must be a positive finite number of seconds")
+        if not isinstance(self.on_error, str) or self.on_error not in ("continue", "stop"):
+            raise ValueError("Hook on_error must be 'continue' or 'stop'")
+        if self.async_ and self.on_error == "stop":
+            raise ValueError("Async hooks cannot stop a turn on failure")
 
     @classmethod
     def from_dict(cls, data: dict) -> HookEntry:
@@ -33,6 +45,8 @@ class HookEntry:
             command=data["command"],
             matcher=data.get("matcher"),
             async_=bool(data.get("async", False)),
+            timeout=data.get("timeout", 5),
+            on_error=data.get("on_error", "continue"),
         )
 
 
@@ -47,9 +61,26 @@ class HookResponse:
     updated_input: str | None = None  # JSON string to replace tool arguments
     updated_output: str | None = None  # string to replace tool output
     additional_context: str | None = None  # text injected into next LLM call
+    message: str | None = None  # UI-only text; an empty string suppresses display
+
+    @property
+    def display_message(self) -> str | None:
+        """Preserve legacy context notices unless the hook chooses its UI text."""
+        return self.message if self.message is not None else self.additional_context
 
     @classmethod
     def from_dict(cls, data: dict) -> HookResponse:
+        for key in ("message", "additionalContext", "systemMessage"):
+            if data.get(key) is not None and not isinstance(data[key], str):
+                raise ValueError(f"Hook {key} must be a string")
+        specific = data.get("hookSpecificOutput", {})
+        if specific is None:
+            specific = {}
+        if not isinstance(specific, dict):
+            raise ValueError("Hook hookSpecificOutput must be an object")
+        additional_context = data.get("additionalContext") or specific.get("additionalContext")
+        if additional_context is not None and not isinstance(additional_context, str):
+            raise ValueError("Hook additionalContext must be a string")
         return cls(
             continue_=data.get("continue", True),
             stop_reason=data.get("stopReason", ""),
@@ -60,7 +91,8 @@ class HookResponse:
             # "additionalContext" is siada's native field; "systemMessage" is
             # the Claude Code / hookify convention — treat it as additional context
             # so warn-action messages are injected into the next LLM call.
-            additional_context=data.get("additionalContext") or data.get("systemMessage") or None,
+            additional_context=additional_context or data.get("systemMessage") or None,
+            message=data.get("message"),
         )
 
     @classmethod

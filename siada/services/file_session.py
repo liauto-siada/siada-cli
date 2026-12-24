@@ -13,6 +13,7 @@ from datetime import datetime
 
 from agents.memory.session import SessionABC
 from siada.foundation.logging import logger
+from siada.foundation import eval_observer
 from siada.services.session_signature import compute_last_item_signature
 from siada.services.session_storage import (
     ContextVersionConflict,
@@ -84,8 +85,10 @@ class FileSession(SessionABC):
         
         # Initialize session file and metadata if not exists
         with self._mutation():
+            existing_history = self.session_file.exists()
             self._init_session_file()
             self._init_metadata()
+        eval_observer.session_opened(session_id, existing=existing_history, model_name=model_name)
         
         # Save project metadata if project_root is provided
         if project_root:
@@ -282,6 +285,7 @@ class FileSession(SessionABC):
         instance._inject_info_file = session_file.parent / "inject_info.json"
         with instance._storage_guard():
             pass
+        eval_observer.session_opened(session_id, existing=True)
         
         return instance
 
@@ -439,6 +443,7 @@ class FileSession(SessionABC):
                         restore_state(self.session_folder, self.session_id, structured_state)
                     project_started = True
                     before_commit()
+                eval_observer.session_rewritten(self.session_id)
                 return current["context_version"]
             except BaseException:
                 if project_started and rollback_project is not None:
@@ -522,6 +527,7 @@ class FileSession(SessionABC):
                 raise ContextVersionConflict("Effective context changed; retry from a fresh snapshot")
             receipts = current.setdefault("message_receipts", {})
             added = []
+            added_ids = []
             for identity, item in zip(message_ids, items, strict=True):
                 digest = hashlib.sha256(json.dumps(
                     item, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
@@ -532,6 +538,7 @@ class FileSession(SessionABC):
                 else:
                     receipts[identity] = digest
                     added.append(item)
+                    added_ids.append(identity)
             if not added:
                 return []
             try:
@@ -552,7 +559,11 @@ class FileSession(SessionABC):
             self._write_session_data(history["items"])
             self._update_metadata(history["items"])
             self._sync_inject_info_with_last_unlocked(history["items"])
-            return added
+        eval_observer.notify(
+            "messages", items=added, message_ids=added_ids,
+            message_seq_start=len(history["items"]) - len(added),
+        )
+        return added
 
     async def append_context_items(
         self, items: list[dict], *, message_ids: list[str], expected_version: int | None = None,
@@ -1172,6 +1183,7 @@ class FileSession(SessionABC):
             _t_start = time.perf_counter()
             current_items = self._read_session_data()
             _t_read = time.perf_counter()
+            added_at = len(current_items)
             current_items.extend(items)
             current_items = FileSession._filter_invalid_tool_calls(
                 current_items, model_name=self.model_name
@@ -1196,6 +1208,7 @@ class FileSession(SessionABC):
                 (_t_sync_inject - _t_metadata) * 1000,
                 (_t_sync_inject - _t_start) * 1000,
             )
+        eval_observer.notify("messages", items=items, message_seq_start=added_at)
 
     def add_items_sync(self, items: list[TResponseInputItem]) -> None:
         """Persist items immediately for synchronous command handlers.
@@ -1245,7 +1258,10 @@ class FileSession(SessionABC):
                 self._sync_inject_info_with_last_unlocked(items)
                 return popped_item
 
-        return await asyncio.to_thread(_pop_item_sync)
+        popped = await asyncio.to_thread(_pop_item_sync)
+        if popped is not None:
+            eval_observer.session_rewritten(self.session_id)
+        return popped
 
     async def clear_session(self) -> None:
         """Clear all items for this session."""
@@ -1269,6 +1285,7 @@ class FileSession(SessionABC):
                 self._clear_inject_info_unlocked()
 
         await asyncio.to_thread(_clear_session_sync)
+        eval_observer.session_rewritten(self.session_id)
 
     async def safe_reset_items(self, items: list[TResponseInputItem]) -> None:
         """Reset the conversation history to a specific set of items.
@@ -1317,6 +1334,7 @@ class FileSession(SessionABC):
                 self._sync_inject_info_with_last_unlocked(merged)
 
         await asyncio.to_thread(_reset_items_sync)
+        eval_observer.session_rewritten(self.session_id)
         
         # Call the hook after items are reset
         if self.on_items_added:

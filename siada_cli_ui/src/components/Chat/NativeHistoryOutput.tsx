@@ -3,6 +3,7 @@ import { Box, Static } from '@jrichman/ink';
 import { Banner, type BannerProps } from '../Banner/Banner.js';
 import { ConversationBlock, conversationBlocks } from './ConversationViewport.js';
 import type { NativeHistoryChunk } from '../../utils/nativeHistory.js';
+import { NativeHistoryOutputContext } from '../../contexts/NativeHistoryOutputContext.js';
 
 const ignoreMeasurement = () => {};
 
@@ -25,7 +26,8 @@ export function NativeHistoryOutput({
           <Banner {...initialBanner.current!} interactive={false} />
         </Box>
       : <Box key={chunk.id} width={width} flexDirection="column">
-          {conversationBlocks([chunk.message], presentation).map(block =>
+          <NativeHistoryOutputContext.Provider value={true}>
+          {conversationBlocks(chunk.messages ?? [chunk.message], presentation).map(block =>
             <ConversationBlock key={block.id} block={{
               ...block,
               continuation: block.continuation || chunk.continuation,
@@ -34,6 +36,7 @@ export function NativeHistoryOutput({
               hovered={false} onMeasure={ignoreMeasurement}
               onHeadingRef={ignoreMeasurement} onBlockRef={ignoreMeasurement} />,
           )}
+          </NativeHistoryOutputContext.Provider>
         </Box>}
   </Static>;
 }

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from functools import partial
+from time import perf_counter
 from typing import Awaitable, Callable
 
 from agents import Model, TResponseInputItem, ModelSettings, AgentOutputSchemaBase, Handoff, ModelTracing, \
@@ -23,6 +24,8 @@ from siada.foundation.logging import logger
 from siada.provider.retry import retry_model_call, retry_model_stream
 from siada.provider.token_counting import TokenCountingInfo, provider_token_counting_info, with_input_processor
 from siada.support.chat_compat_items import to_chat_compatible_items
+from siada.foundation import eval_observer
+from siada.services.response_timing import StreamResponseTiming
 
 
 class ModelWrapper(Model):
@@ -51,6 +54,7 @@ class ModelWrapper(Model):
         *,
         before_request: Callable[[list[TResponseInputItem]], Awaitable[None]] | None = None,
         verify_model: Callable[[Model], None] | None = None,
+        response_timing: Callable[[str | None, int | None, float | None, float | None], None] | None = None,
     ):
         """
         Initialize the context trimming model wrapper.
@@ -63,11 +67,13 @@ class ModelWrapper(Model):
             before_request: Optional async admission boundary before provider normalization.
                             Unlike input_processor, its failures abort the request.
             verify_model: Verify actual counting semantics before admission and normalization.
+            response_timing: Observe completed output counts, request duration and time to first output.
         """
         self.wrapped_model = wrapped_model
         self.input_processor = input_processor
         self.before_request = before_request
         self.verify_model = verify_model
+        self.response_timing = response_timing
         self.supports_native_responses_items = getattr(wrapped_model, "supports_native_responses_items", False)
         self.request_protocol = getattr(wrapped_model, "request_protocol", None)
         
@@ -185,14 +191,24 @@ class ModelWrapper(Model):
         if self.before_request is not None:
             await self.before_request(input)
         processed_input = self._process_input(input)
+        if not isinstance(self.wrapped_model, ModelWrapper) and isinstance(tracing, ModelTracing) and tracing.include_data():
+            eval_observer.notify(
+                "model_input", system_instructions=system_instructions,
+                input=processed_input, model_settings=model_settings,
+                tools=tools, model=self.wrapped_model,
+            )
         
         # Call the wrapped model with processed input
         call = self.wrapped_model.get_response
         # Admission can wrap an already filtered model. Only the innermost
         # wrapper owns transport retries, keeping hooks and the budget single.
         if not isinstance(self.wrapped_model, ModelWrapper):
-            call = partial(retry_model_call, call)
-        return await call(
+            call = partial(
+                retry_model_call, call,
+                model_name=getattr(self.wrapped_model, "raw_model_name", None)
+                or getattr(self.wrapped_model, "model", None),
+            )
+        request_args = dict(
             system_instructions=system_instructions,
             input=processed_input,
             model_settings=model_settings,
@@ -204,6 +220,33 @@ class ModelWrapper(Model):
             conversation_id=conversation_id,
             prompt=prompt,
         )
+        try:
+            if isinstance(self.wrapped_model, ModelWrapper):
+                return await call(**request_args)
+            from siada.services.garbled_output import (
+                GarbledModelOutputError, is_garbled_output,
+                log_corrupt_response, needs_garbled_output_check, recovery_instructions,
+                wait_before_corruption_retry,
+            )
+            if not needs_garbled_output_check(self.wrapped_model):
+                return await call(**request_args)
+            for attempt in range(3):
+                response = await call(**request_args)
+                if not await is_garbled_output(response.output):
+                    return response
+                log_corrupt_response(response.output, response.response_id, attempt + 1)
+                if attempt == 2:
+                    raise GarbledModelOutputError(
+                        "lpai-glm-5.3 returned corrupt text after 2 retries "
+                        f"(response_id={response.response_id}). Please retry or switch models."
+                    )
+                request_args["system_instructions"] = recovery_instructions(system_instructions)
+                await wait_before_corruption_retry(attempt + 1)
+            raise AssertionError("Unreachable text integrity retry state")
+        except BaseException as error:
+            if not isinstance(self.wrapped_model, ModelWrapper) and isinstance(tracing, ModelTracing) and tracing.include_data():
+                eval_observer.notify("model_error", error=error)
+            raise
     
     def stream_response(
         self,
@@ -231,10 +274,16 @@ class ModelWrapper(Model):
             if self.before_request is not None:
                 await self.before_request(input)
             processed_input = self._process_input(input)
+            if not isinstance(self.wrapped_model, ModelWrapper) and isinstance(tracing, ModelTracing) and tracing.include_data():
+                eval_observer.notify(
+                    "model_input", system_instructions=system_instructions,
+                    input=processed_input, model_settings=model_settings,
+                    tools=tools, model=self.wrapped_model,
+                )
 
-            def create_stream():
+            def create_stream(instructions=system_instructions):
                 return self.wrapped_model.stream_response(
-                    system_instructions=system_instructions,
+                    system_instructions=instructions,
                     input=processed_input,
                     model_settings=model_settings,
                     tools=tools,
@@ -246,15 +295,35 @@ class ModelWrapper(Model):
                     prompt=prompt,
                 )
 
-            stream = (
-                create_stream() if isinstance(self.wrapped_model, ModelWrapper)
-                else retry_model_stream(
-                    create_stream, model_name=getattr(self.wrapped_model, "model", None),
+            def transport_stream(instructions=system_instructions):
+                return retry_model_stream(
+                    lambda: create_stream(instructions),
+                    model_name=getattr(self.wrapped_model, "raw_model_name", None)
+                    or getattr(self.wrapped_model, "model", None),
                 )
+
+            from siada.services.garbled_output import checked_stream, needs_garbled_output_check
+            # Exclude admission, compaction and input processing from model latency.
+            # The observer belongs to this request, not the reusable model wrapper.
+            timing = (
+                StreamResponseTiming(self.response_timing, clock=perf_counter)
+                if self.response_timing is not None else None
             )
+            if isinstance(self.wrapped_model, ModelWrapper):
+                stream = create_stream()
+            elif needs_garbled_output_check(self.wrapped_model):
+                stream = checked_stream(transport_stream, system_instructions)
+            else:
+                stream = transport_stream()
             try:
                 async for event in stream:
+                    if timing is not None:
+                        timing.observe(event)
                     yield event
+            except BaseException as error:
+                if not isinstance(self.wrapped_model, ModelWrapper) and isinstance(tracing, ModelTracing) and tracing.include_data():
+                    eval_observer.notify("model_error", error=error)
+                raise
             finally:
                 await stream.aclose()
 
@@ -296,6 +365,7 @@ class ModelProviderWrapper(ModelProvider):
             before_request: Callable[[list[TResponseInputItem]], Awaitable[None]] | None = None,
             on_model_resolved: Callable[[Model], None] | None = None,
             verify_model: Callable[[Model], None] | None = None,
+            response_timing: Callable[[str | None, int | None, float | None, float | None], None] | None = None,
     ):
         """
         Initialize the context trimming model provider.
@@ -308,12 +378,14 @@ class ModelProviderWrapper(ModelProvider):
             on_model_resolved: Observe the base model before wrapping or returning it.
                                Callback failures propagate rather than returning an untracked model.
             verify_model: Verify each request's actual model before admission and normalization.
+            response_timing: Observe completed responses without caching request state on models.
         """
         self.base_provider = base_provider
         self.input_processor = input_processor
         self.before_request = before_request
         self.on_model_resolved = on_model_resolved
         self.verify_model = verify_model
+        self.response_timing = response_timing
 
     def get_token_counting_info(self, model_name: str | None) -> TokenCountingInfo:
         """Forward counting metadata without resolving or caching a model."""
@@ -335,12 +407,13 @@ class ModelProviderWrapper(ModelProvider):
         if self.on_model_resolved is not None:
             self.on_model_resolved(base_model)
         # If no processor is configured, return the base model unchanged
-        if self.input_processor is None and self.before_request is None and self.verify_model is None:
+        if self.input_processor is None and self.before_request is None and self.verify_model is None and self.response_timing is None:
             return base_model
 
         # Wrap with context trimming
         return ModelWrapper(
             base_model, self.input_processor, before_request=self.before_request, verify_model=self.verify_model,
+            response_timing=self.response_timing,
         )
 
     def __str__(self) -> str:

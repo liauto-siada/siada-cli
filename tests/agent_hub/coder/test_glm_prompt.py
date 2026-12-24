@@ -156,6 +156,7 @@ def test_glm_main_path_uses_the_template_instead_of_legacy_rules(render_prompt, 
     assert "You are Siada, an interactive coding agent" not in prompt
     headings = [
         "# Harness", "# Communicating with the user", "# Environment", "# Context management",
+        "# Finishing work", "# Memory, notes and feedback",
         "# CAPABILITIES", "# Runtime instructions", "# PREFERRED LANGUAGE", "# Skills",
         "# AGENT TYPES", "# Combined Memory",
     ]
@@ -196,6 +197,17 @@ def test_glm_prompt_copies_the_zcode_system_prompt_text(render_prompt):
     assert "- Platform: Darwin" in prompt
     assert "- Home directory: /home/synthetic" in prompt
     assert "The current user is synthetic-user." in prompt
+
+
+def test_glm_finishing_work_and_memory_notes_preserve_permission_boundaries(render_prompt):
+    prompt = render_prompt()
+    assert "Diagnose them first, and when they are not real blockers, work through them" in prompt
+    assert "This does not override the need for confirmation on risky or destructive actions." in prompt
+    assert "only when this session has a memory-writing tool available" in prompt
+    assert "do not change when you are allowed to write or update memories" in prompt
+    assert "Save only what is applicable and durable:" in prompt
+    assert "Not transient task plans or status." in prompt
+    assert "Don't create planning, decision, or analysis documents unless the user asks" in prompt
 
 
 def test_glm_prompt_preserves_siada_tool_permission_and_safety_rules(render_prompt):
@@ -242,6 +254,7 @@ def test_glm_optional_catalogs_memory_and_language_are_absent_when_not_supplied(
     prompt = render_prompt(user_memory=blank, preferred_language=None)
     for heading in ("# Skills", "# AGENT TYPES", "# Combined Memory", "# PREFERRED LANGUAGE"):
         assert heading not in prompt.splitlines()
+    assert "# Memory, notes and feedback" in prompt.splitlines()
     assert "The current user is" not in prompt
     assert "${" not in prompt
 

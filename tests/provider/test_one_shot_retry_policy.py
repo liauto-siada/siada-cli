@@ -79,7 +79,7 @@ async def test_native_http_clients_have_no_nested_retries(monkeypatch, model_nam
 
     monkeypatch.setenv("BASE_URL", "https://retry.example/v1")
     monkeypatch.setenv("API_KEY", "synthetic-key")
-    monkeypatch.setattr(chat_completions, "AsyncOpenAI", create_client)
+    monkeypatch.setattr(chat_completions, "ChatCompletionsClient", create_client)
     monkeypatch.setattr(responses_transport, "AsyncOpenAI", create_client)
     monkeypatch.setattr(retry, "_backoff", AsyncMock())
     async with provider_runtime():

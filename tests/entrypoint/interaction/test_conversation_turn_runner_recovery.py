@@ -137,7 +137,6 @@ async def test_real_runner_preserves_completed_tools_and_drops_unfinished_calls(
     turn._current_message_id = None
     turn._stream_start_id = None
     turn.mdstream = None
-    turn._stop_waiting_spinner = Mock()
     turn._send_lifecycle_event = Mock()
     turn._live_incremental_response = Mock()
     turn._print_context_usage = Mock()

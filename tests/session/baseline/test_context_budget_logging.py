@@ -131,7 +131,7 @@ async def test_budget_compaction_and_resume_trace_preserves_counting(baseline, m
     implementation.assert_awaited_once()
     assert counter.call_count == 4
     assert signature.call_count == 6  # Estimate and final admission, not filter commit.
-    assert model.requests[1]["input"] == summary
+    assert baseline.conversation_items(model.requests[1]["input"]) == summary
     assert "tokens=1010 context_window=61000 threshold=1000 remaining=59990 action=compact" in caplog.text
     assert "baseline_source=server_usage" in caplog.text
     assert "anchor=restored" in caplog.text
@@ -204,7 +204,7 @@ async def test_info_logs_pair_tool_loop_and_resumed_budgets(baseline, monkeypatc
         assert f"session={session.session_id} request={request}" in anchor.getMessage()
         assert "anchored=True baseline_source=server_usage restore_generation=0" in anchor.getMessage()
     assert "token_mode=recount_all reason=no_baseline" in effective[0].getMessage()
-    assert f"total={315 if native else 210}" in effective[0].getMessage()
+    assert "total=210" in effective[0].getMessage()
     assert "prefix_items=2 input_tokens=900 response_tokens=100 baseline_tokens=1000" in committed[0].getMessage()
     assert "token_mode=delta_only baseline_source=server_usage" in effective[1].getMessage()
     assert "baseline_count=2 input_tokens=900 response_tokens=100 baseline_tokens=1000 delta_count=1 delta_tokens=25 total=1025" in effective[1].getMessage()
@@ -331,7 +331,10 @@ async def test_info_compaction_decision_and_result_are_correlated(baseline, monk
             await call
     else:
         result = await call
-        assert result is (compacted if outcome == "prepared" else original)
+        if outcome == "prepared":
+            assert baseline.conversation_items(result) == compacted
+        else:
+            assert result is original
 
     decision = next(record for record in caplog.records if "[CTX-COMPACT][decision]" in record.getMessage())
     assert decision.levelno == logging.INFO

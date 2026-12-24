@@ -154,6 +154,18 @@ MODEL_SETTING: List[ModelBaseConfig] = [
         default_reasoning_effort="max",
         supports_vision_bridge=True,
     ),
+    # Mirrors gpt-6.1-sol's request shape; its prompt profile uses the Astra
+    # defaults plus the Default-mode execution preference (see
+    # siada/agent_hub/coder/prompt/models/gpt6/templates/README.md).
+    ModelBaseConfig(
+        model_name="gpt-6.1-terra",
+        max_tokens=32768 * 2,
+        context_window=1_000_000,
+        supports_images=True,
+        parallel_tool_calls=True,
+        supports_extra_params=["reasoning_effort"],
+        default_reasoning_effort="max",
+    ),
     ModelBaseConfig(
         model_name="glm-5.3-flash",
         max_tokens=65536,
@@ -302,6 +314,23 @@ def is_gpt_5_or_newer(model_name: str) -> bool:
         return False
     version = _gpt_major_version(model_name)
     return version >= 5 if version is not None else _is_astra_alias(model_name)
+
+
+_GPT_FAMILY_PATTERN = re.compile(
+    r"(?:^|[^a-z0-9])(?:gpt|chatgpt|codex)(?:[-_.]|$)", re.IGNORECASE
+)
+
+
+def is_gpt_model(model_name: Optional[str]) -> bool:
+    """Whether a model name identifies GPT, ChatGPT, or Codex, including vendor prefixes."""
+    if not model_name:
+        return False
+    name = str(model_name)
+    return bool(
+        _GPT_MAJOR_VERSION_PATTERN.search(name)
+        or _GPT_FAMILY_PATTERN.search(name)
+        or _is_astra_alias(name)
+    )
 
 
 def get_valid_reasoning_efforts(

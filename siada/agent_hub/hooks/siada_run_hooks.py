@@ -4,6 +4,7 @@ from siada.foundation.code_agent_context import CodeAgentContext
 from siada.foundation.logging import logger
 from siada.agent_hub.hooks.agent_processors.context_track_processor import ContextTrackProcessor
 from siada.agent_hub.hooks.processors.checkpointing_processor import CheckpointingProcessor
+from siada.foundation import eval_observer
 
 
 class SiadaRunHooks(RunHooks):
@@ -60,6 +61,7 @@ class SiadaRunHooks(RunHooks):
         response: ModelResponse,
     ) -> None:
         """Called immediately after the LLM call returns for this agent."""
+        eval_observer.notify("model_result", response=response)
         
         # Delegate to all processors
         for processor in self.processors:
@@ -95,6 +97,10 @@ class SiadaRunHooks(RunHooks):
         tool: Tool,
     ) -> None:
         """Called before a tool is executed."""
+        eval_observer.notify(
+            "tool_call", call_id=getattr(context, "tool_call_id", None),
+            arguments=getattr(context, "tool_arguments", None), context=context.context,
+        )
         
         # Delegate to all processors
         for processor in self.processors:

@@ -227,6 +227,7 @@ export type ProxyMessage =
   | { type: "set_session_model"; payload: { modelId: string } }
   // New-style ACP model selection via session/set_config_option
   | { type: "set_config_option"; payload: { configId: string; value: string } }
+  | { type: "refresh_model_options"; payload: { sessionId: string } }
   // Session history operations - Reference: Zed's AgentSessionList trait
   | { type: "list_sessions"; payload?: ListSessionsRequest }
   | { type: "load_session"; payload: LoadSessionRequest }
@@ -345,7 +346,14 @@ export interface ProxyModelChangedMessage {
   type: "model_changed";
   payload: {
     modelId: string;
+    sessionId?: string;
+    configOptions?: SessionConfigOption[];
   };
+}
+
+export interface ProxyModelOptionsMessage {
+  type: "model_options";
+  payload: { sessionId: string; configOptions: SessionConfigOption[] };
 }
 
 /**
@@ -488,6 +496,7 @@ export type ProxyResponse =
   | ProxyPermissionRequestMessage
   | ProxyBrowserToolCallMessage
   | ProxyModelChangedMessage
+  | ProxyModelOptionsMessage
   | ProxyFrameMessage
   | ProxyScreencastStateMessage
   | ProxyPongMessage

@@ -2,13 +2,18 @@ import copy
 import json
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from agents.decorators import function_tool
+from google import genai
 from google.genai import types
+from openai import AsyncOpenAI
 
+from siada.provider.default.responses_transport import DefaultResponsesTransport
 from siada.provider.gemini import GeminiModel
 from siada.provider.gemini.transport import GeminiTransport
 from siada.provider.gemini.stream_handler import GeminiResponseAssembly
+from siada.provider.responses.responses_model import ResponsesModel
 from siada.agent_hub.context_filter.header_summary_compaction_strategy import SummarizeWithHeaderCompaction
 from siada.agent_hub.context_filter.turn_prune_compaction_strategy import TurnPruneSummaryCompaction
 from siada.support.provider_metadata import without_provider_metadata
@@ -98,7 +103,7 @@ async def test_effective_context_compacts_standard_items_and_replays_retained_si
         ])
     await store.add_items(history)
     await store.migrate_legacy_context(allow_history_only=True)
-    strategy = strategy_type()
+    strategy = strategy_type(recent_tokens=1)
     monkeypatch.setattr(strategy, "call_llm_to_compact", AsyncMock(return_value="<context>Continue the task.</context>"))
     compactions = []
 
@@ -133,7 +138,7 @@ async def test_effective_context_compacts_standard_items_and_replays_retained_si
     result = await run_bridge(baseline, session, model, stream=stream)
     assert result.final_output == "done"
     assert len(compactions) == 1
-    assert store.get_context_snapshot_sync()["items"][:-1] == compactions[0]
+    assert baseline.conversation_items(store.get_context_snapshot_sync()["items"][:-1]) == compactions[0]
     assert (await store.get_history_items())[:len(history)] == history
     retained_ids = {item.get("id") for item in compactions[0]}
     retained_calls = [item for item in history if item.get("type") == "function_call" and item["id"] in retained_ids]
@@ -217,3 +222,107 @@ async def test_effective_context_model_switch_imports_history_and_preserves_chec
     assert request[5].parts[0].thought_signature == b"new"
     assert request[7].parts[0].thought_signature == b"final"
     assert not any(part.text == "abandoned" for content in request for part in content.parts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["run", "streamed"])
+@pytest.mark.parametrize("with_tool", [False, True], ids=["text", "tool"])
+async def test_persisted_gemini_history_is_portable_on_responses_and_remains_native_on_return(
+    baseline, monkeypatch, stream, with_tool,
+):
+    monkeypatch.delenv("SIADA_RESPONSES_STRIP_ITEM_IDS", raising=False)
+    session = baseline.session()
+    store = session.openai_session
+    await store.migrate_legacy_context(allow_history_only=True)
+    gemini_name = "gemini-4-argon"
+    sol_name = "gpt-6.2-sol"
+    gemini_requests = []
+    responses_requests = []
+
+    @function_tool
+    def lookup(value: int) -> str:
+        return str(value)
+
+    thought = {"text": "Gemini thought", "thought": True}
+    answer = {"text": "Gemini answer", "thoughtSignature": "dGV4dA=="}
+    call = {"functionCall": {"name": "lookup", "args": {"value": 7}}, "thoughtSignature": "dG9vbA=="}
+    gemini_replies = [[thought, call], [answer]] if with_tool else [[thought, answer]]
+    gemini_replies.append([{"text": "Gemini again"}])
+
+    def respond_gemini(request: httpx.Request) -> httpx.Response:
+        gemini_requests.append(json.loads(request.content))
+        method = "streamGenerateContent" if stream else "generateContent"
+        assert request.url.path == f"/v1beta/models/{gemini_name}:{method}"
+        response = {"candidates": [{"content": {"role": "model", "parts": gemini_replies.pop(0)}, "finishReason": "STOP"}]}
+        if stream:
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=f"data: {json.dumps(response)}\n\n")
+        return httpx.Response(200, json=response)
+
+    def respond_sol(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/responses"
+        responses_requests.append(json.loads(request.content))
+        response = {
+            "id": "resp_sol", "object": "response", "created_at": 1, "model": sol_name,
+            "status": "completed", "parallel_tool_calls": False, "tool_choice": "auto", "tools": [],
+            "output": [{"id": "msg_sol", "type": "message", "role": "assistant", "status": "completed",
+                        "content": [{"type": "output_text", "text": "Sol answer", "annotations": []}]}],
+        }
+        if stream:
+            event = {"type": "response.completed", "sequence_number": 0, "response": response}
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=f"data: {json.dumps(event)}\n\n")
+        return httpx.Response(200, json=response)
+
+    google_client = genai.Client(vertexai=False, api_key="synthetic-key", http_options=types.HttpOptions(
+        base_url="https://gemini.example", httpx_async_client=httpx.AsyncClient(
+            transport=httpx.MockTransport(respond_gemini), trust_env=False,
+        ),
+    ))
+    try:
+        gemini = GeminiModel(gemini_name, client=google_client)
+        session.siada_config.llm_config.model_name = gemini_name
+        result = await run_bridge(baseline, session, gemini, input="Gemini prompt", stream=stream, tools=[lookup])
+        assert result.final_output == "Gemini answer"
+        saved = store.get_checkpoint_snapshot_sync()
+        history = saved["context_snapshot"]["items"]
+        assert history[1]["type"] == "reasoning" and "gemini" in history[1]["provider_data"]
+
+        async with AsyncOpenAI(
+            api_key="synthetic-key", base_url="https://responses.example/v1", max_retries=0,
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond_sol), trust_env=False),
+        ) as openai_client:
+            transport = DefaultResponsesTransport()
+            monkeypatch.setattr(transport, "_get_client", lambda: openai_client)
+            sol = ResponsesModel(sol_name, transport)
+            session.siada_config.llm_config.model_name = sol_name
+            result = await run_bridge(baseline, session, sol, input="Sol prompt", stream=stream)
+        assert result.final_output == "Sol answer"
+
+        (wire,) = responses_requests
+        assert wire["model"] == sol_name and wire.get("stream", False) is stream
+        expected = [history[0]]
+        if with_tool:
+            saved_call, saved_result = history[2:4]
+            expected.extend([
+                {"type": "function_call", "call_id": saved_call["call_id"], "name": "lookup", "arguments": '{"value": 7}'},
+                {"type": "function_call_output", "call_id": saved_call["call_id"], "output": "7"},
+            ])
+            assert saved_result == expected[-1]
+        expected.extend([
+            {"type": "message", "role": "assistant", "content": "Gemini answer"},
+            {"role": "user", "content": "Sol prompt"},
+        ])
+        assert wire["input"] == expected
+        assert store.get_context_snapshot_sync()["items"][:len(history)] == history
+        assert (await store.get_history_items())[:len(saved["history_items"])] == saved["history_items"]
+
+        session.siada_config.llm_config.model_name = gemini_name
+        result = await run_bridge(baseline, session, gemini, input="Gemini again prompt", stream=stream)
+        assert result.final_output == "Gemini again"
+        replayed = [part for content in gemini_requests[-1]["contents"] for part in content["parts"]]
+        assert answer in replayed
+        if with_tool:
+            assert call in replayed
+        assert not gemini_replies
+    finally:
+        await google_client.aio.aclose()
+        google_client.close()

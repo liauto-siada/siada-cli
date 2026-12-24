@@ -77,6 +77,13 @@ const pointerEnable = /\x1b\[\?(?:1000|1002|1003|1006|1007|1049)h/;
 try {
   await wait(() => has('Type a message'), 'editable startup');
   assert(!pointerEnable.test(raw));
+  send('\x1b[200~DRAFT_FIRST\nDRAFT_SECOND\nDRAFT_THIRD\x1b[201~');
+  await wait(() => has('DRAFT_FIRST') && has('DRAFT_SECOND') && has('DRAFT_THIRD'), 'three visible composer lines');
+  send('\x1b[1;5A'); await pause(250);
+  send('\x1b[200~X\x1b[201~'); await pause(250);
+  await wait(() => has('DRAFT_THIRDX'), 'Ctrl+Up preserves the draft cursor');
+  send('\x1b[1;5F'); await pause(250);
+  send('\x04'); await pause(200);
   send('\x1b[200~SSH 粘贴探针\x1b[201~');
   await wait(() => has('SSH 粘贴探针'), 'terminal paste enters the composer');
   send('\x1b[<64;3;3M\x1b[<65;3;3M\x1b[<2;3;3M');
@@ -96,6 +103,22 @@ try {
     assert.equal(screen.transcript().split(marker).length - 1, 1, `${marker} is preserved exactly once`);
   }
   assert(screen.transcript().includes('productionViewport'), 'code block is retained');
+  assert(raw.slice(start).includes('├─') && raw.slice(start).includes('└─'), 'tool calls retain their tree');
+  send('\x07');
+  await wait(() => has('User messages') && has('Native scrollback PTY check'), 'full history directory');
+  send('\r'); await pause(400);
+  send('\x1b[1;5H');
+  await wait(() => has('Siada CLI vwire-test'), 'Ctrl+Home reaches the Banner');
+  send('\x1b[6~'); await pause(250);
+  assert(!has('Siada CLI vwire-test'), 'PageDown reads older output');
+  send('\x1b[1;5F'); await pause(400);
+  send('\x0f');
+  await wait(() => has('Conversation'), 'Ctrl+O opens the history reader');
+  send('\x1b[1;5H'); await pause(400);
+  assert(has('Siada CLI vwire-test'), 'reader can still return to its Banner');
+  send('\x1b[6~'); await pause(300);
+  await wait(() => raw.includes('中文流式推理内容'), 'Ctrl+O expands archived reasoning');
+  send('\x1b[1;5F'); await pause(400);
   const history = screen.history();
   await command('/model');
   await wait(() => has('synthetic-fast'), 'keyboard model picker');
@@ -113,6 +136,7 @@ try {
   console.log('PASS: packaged no-alt-screen CLI, native scrollback while streaming, all 45 lines preserved once, SSH paste, ignored mouse, picker, resize, and clean exit');
 } catch (error) {
   console.error(screen.display());
+  console.error(JSON.stringify(raw.slice(-6000)));
   throw error;
 } finally {
   if (!driver.killed) {

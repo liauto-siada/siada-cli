@@ -2,11 +2,13 @@ from __future__ import annotations
 import pytest
 import json
 
+from agents import function_tool
 from agents.models.chatcmpl_converter import Converter
 
 from siada.agent_hub.context_filter.utils import (
     _calculate_tokens,
     _normalize_to_responses_items,
+    calculate_tokens,
     compute_message_signature,
 )
 from siada.provider.default.coverter import covert_to_litellm_model_name
@@ -66,6 +68,28 @@ def test_reasoning_increases_local_and_summary_budget_counts(model):
     assert count > calculate_tokens(model, without_reasoning) + 200
     assert CompactionStrategy._count_tokens(None, items, SimpleNamespace(model_name=model)) == count
 
+
+@pytest.mark.parametrize("model_name", [None, "gpt-4o"])
+def test_character_fallback_counts_tool_definitions_without_a_tokenizer(monkeypatch, model_name):
+    import litellm
+
+    @function_tool(description_override="Synthetic tool schema " * 300)
+    def lookup(value: str) -> str:
+        return value
+
+    def unavailable(**kwargs):
+        raise RuntimeError("Synthetic tokenizer failure")
+
+    monkeypatch.setattr(litellm, "token_counter", unavailable)
+    items = [{"role": "user", "content": "Continue"}]
+    diagnostics = {}
+    original = calculate_tokens(model_name, items)
+    with_tool = calculate_tokens(model_name, items, tools=[lookup], diagnostics=diagnostics)
+
+    schema = json.dumps(Converter.tool_to_openai(lookup), ensure_ascii=False)
+    assert with_tool - original == int(len(schema) / 4 * 1.2)
+    assert diagnostics["tokenizer_source"].startswith("char_fallback:")
+    assert diagnostics["raw_tokens"] + diagnostics["safety_tokens"] == with_tool
 
 
 class TestComputeMessageSignature:

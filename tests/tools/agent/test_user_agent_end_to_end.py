@@ -550,8 +550,8 @@ class TestUserAgentModelOverrideEndToEnd(_UserAgentE2ETestCase):
         captured: dict = {}
         real_build = build_sub_agent_run_config
 
-        def _build(context, effort=None, model=None):
-            run_config = real_build(context, effort=effort, model=model)
+        def _build(context, effort=None, model=None, **options):
+            run_config = real_build(context, effort=effort, model=model, **options)
             captured["model"] = run_config.model
             captured["settings"] = run_config.model_settings
             run_config.model = scripted

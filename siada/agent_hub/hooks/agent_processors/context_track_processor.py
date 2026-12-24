@@ -47,6 +47,7 @@ class ContextTrackProcessor(AgentHooks):
         if getattr(siada_context, "runtime_session", None) is None:
             siada_context.session.state.task_message_state.add_messages(messages=input_items)
         import asyncio
+        from siada.services.cache_usage import publish_main_cache_usage
         from siada.services.session_runtime_state import record_response, save_context
 
         await asyncio.to_thread(record_response, siada_context, response)
@@ -55,3 +56,4 @@ class ContextTrackProcessor(AgentHooks):
         runtime = getattr(siada_context, "runtime_session", None)
         if runtime is not None:
             await runtime.response_received(response)
+        publish_main_cache_usage(siada_context.session)

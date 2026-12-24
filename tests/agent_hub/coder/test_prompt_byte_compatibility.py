@@ -54,8 +54,8 @@ EXPECTED_SHA256 = {
         "7e1868fc5c6fb295ba85bb8ae4640490f459bff12e9b96a51bff68ec7c31f01d",
     ),
     "glm": (
-        "7ace41a877dc1f88b697c9dcb617e01fb9a556ea567a5cd32e3221a31b3f9550",
-        "a9ece776aa27221e742f6ee28030887e6781aff22427a68359ff6d8504b38374",
+        "8143aad6a9c3538da782001c546be42f20b58e151978e355187ccefbda575f88",
+        "d5e95fda848980fe7c47920bf24d41a0684f3b58d36e1a5509d295fa03ef508f",
     ),
     "future_gpt": (
         "0e9c020a5afe59d5ebbb7dc69d34627810645dfffbf3b3f2a22e53038a1d618b",
@@ -186,7 +186,7 @@ def test_snapshot_failure_identifies_changed_lines(render_prompt, monkeypatch):
         ("gpt-5.4", {"extra_capabilities": ["- Extra one.", "- Extra two."]},
          "8d0fccdc6950187d76279093d4ed5db526ce2e2c9a038cbb872413b7fe85e524"),
         ("lpai-glm-5.3", {"subagent_enabled": False},
-         "c1154ec504471786dedd30878e70cda92ad4578409fadcc37acdda2d884ca5ba"),
+         "9fe5d12f6da94d8b4934fdb78314646a73515e79f6af367292f3b50762c1d844"),
         ("claude-sonnet-5", {"preferred_language": None},
          "f86f308585157725e1f0b4536b785748d6fec3c94ac01efa873baa60cf302ce9"),
         ("gpt-6-astra", {"user_memory": None},

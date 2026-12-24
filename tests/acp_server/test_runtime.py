@@ -85,6 +85,181 @@ def _collect_slash_updates(runner, session_id, text):
 
     return asyncio.run(_run())
 
+def test_diff_command_returns_text_without_checkpoint_or_model_execution(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from siada.acp_server.runtime import AcpRuntimeSession
+    from siada.services import workspace_diff
+    from siada.support.slash_commands import SlashCommands
+
+    class WorkspaceSession:
+        siada_config = SimpleNamespace(workspace=str(tmp_path), io=Mock())
+
+        @property
+        def checkpoint_tracker(self):
+            raise AssertionError("Diff must not access checkpoints")
+
+        @property
+        def checkpoint_service(self):
+            raise AssertionError("Diff must not access checkpoints")
+
+    runner = SiadaTurnRunner(agent_name="test-agent")
+    current = WorkspaceSession()
+    runner._sessions["diff-session"] = AcpRuntimeSession(str(tmp_path), current)
+    slash = SlashCommands.__new__(SlashCommands)
+    slash.io = current.siada_config.io
+    runner._slash_commands["diff-session"] = slash
+    reader = AsyncMock(return_value="diff --git a/a.txt b/a.txt\n+new")
+    summary = AsyncMock(return_value=[])
+    model = AsyncMock()
+    monkeypatch.setattr(workspace_diff, "get_workspace_diff_summary", summary)
+    monkeypatch.setattr(workspace_diff, "get_workspace_diff", reader)
+    monkeypatch.setattr("siada.services.siada_runner.SiadaRunner.run_agent", model)
+
+    updates = _collect_slash_updates(runner, "diff-session", "/diff")
+
+    assert "/diff" in slash.get_commands()
+    assert len(updates) == 1
+    assert updates[0].content.text == "diff --git a/a.txt b/a.txt\n+new"
+    summary.assert_awaited_once_with(str(tmp_path))
+    reader.assert_awaited_once_with(str(tmp_path))
+    model.assert_not_called()
+    current.siada_config.io.print_info.assert_not_called()
+    current.siada_config.io.print_error.assert_not_called()
+
+
+@pytest.mark.parametrize("prompt", ["/diff --staged", "/diff src/"])
+def test_diff_command_rejects_arguments_without_starting_git(monkeypatch, tmp_path, prompt):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from siada.acp_server.runtime import AcpRuntimeSession
+    from siada.services import workspace_diff
+    from siada.support.slash_commands import SlashCommands
+
+    current = SimpleNamespace(siada_config=SimpleNamespace(workspace=str(tmp_path), io=Mock()))
+    runner = SiadaTurnRunner(agent_name="test-agent")
+    runner._sessions["diff-session"] = AcpRuntimeSession(str(tmp_path), current)
+    slash = SlashCommands.__new__(SlashCommands)
+    runner._slash_commands["diff-session"] = slash
+    reader = AsyncMock()
+    monkeypatch.setattr(workspace_diff, "get_workspace_diff", reader)
+
+    updates = _collect_slash_updates(runner, "diff-session", prompt)
+
+    assert len(updates) == 1 and updates[0].content.text == "Error: Usage: /diff"
+    reader.assert_not_awaited()
+
+
+class _RecordingConnection:
+    def __init__(self, *, fail: bool = False):
+        self.notifications: list[tuple[str, dict]] = []
+        self.fail = fail
+
+    async def ext_notification(self, method, params):
+        if self.fail:
+            raise ConnectionError("synthetic disconnect")
+        self.notifications.append((method, params))
+
+
+def _collect_diff_updates(runner, request_id):
+    async def _run():
+        return [update async for update in runner.run_slash_command(
+            "diff-session", "/diff", request_id,
+        )]
+
+    return asyncio.run(_run())
+
+
+def _diff_runner(monkeypatch, tmp_path, *, read_failure: bool = False):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from siada.acp_server.runtime import AcpRuntimeSession
+    from siada.services import workspace_diff
+    from siada.services.workspace_diff import (
+        WorkspaceCommit,
+        WorkspaceDiffError,
+        WorkspaceDiffFile,
+    )
+    from siada.support.slash_commands import SlashCommands
+
+    current = SimpleNamespace(siada_config=SimpleNamespace(workspace=str(tmp_path), io=Mock()))
+    runner = SiadaTurnRunner(agent_name="test-agent")
+    runner._sessions["diff-session"] = AcpRuntimeSession(str(tmp_path), current)
+    slash = SlashCommands.__new__(SlashCommands)
+    runner._slash_commands["diff-session"] = slash
+
+    async def summary(*_args):
+        if read_failure:
+            raise WorkspaceDiffError("synthetic read failure")
+        return [WorkspaceDiffFile("a.txt", "M", 1, 0, False)]
+
+    async def read(*_args):
+        if read_failure:
+            raise WorkspaceDiffError("synthetic read failure")
+        return "diff --git a/a.txt b/a.txt\n+new"
+
+    async def history(*_args, **_kwargs):
+        return [WorkspaceCommit(
+            "a" * 40, "a" * 7, (), "Ada", 1_700_000_000, "Add parser", "HEAD -> main",
+        )]
+
+    monkeypatch.setattr(workspace_diff, "get_workspace_diff_summary", summary)
+    monkeypatch.setattr(workspace_diff, "get_workspace_diff", read)
+    monkeypatch.setattr(workspace_diff, "get_commit_history", history)
+    return runner
+
+
+def test_diff_result_uses_the_correlated_command_result_notification(monkeypatch, tmp_path):
+    runner = _diff_runner(monkeypatch, tmp_path)
+    conn = _RecordingConnection()
+    runner.set_connection(conn)
+
+    updates = _collect_diff_updates(runner, "request-1")
+
+    assert updates == []
+    assert len(conn.notifications) == 1
+    method, params = conn.notifications[0]
+    assert method == "ui/commandResult"
+    assert params["requestId"] == "request-1"
+    assert params["command"] == "diff"
+    assert params["content"] == "diff --git a/a.txt b/a.txt\n+new"
+    assert params["files"] == [{
+        "path": "a.txt", "status": "M", "additions": 1, "deletions": 0, "binary": False,
+    }]
+    assert params["commits"] == [{
+        "hash": "a" * 40, "shortHash": "a" * 7, "parents": [], "author": "Ada",
+        "authorTime": 1_700_000_000, "subject": "Add parser", "refs": "HEAD -> main",
+    }]
+    assert params["error"] is False
+    assert params["queueId"] is None
+    assert isinstance(params["commandId"], str) and params["commandId"]
+
+
+def test_diff_read_failure_is_reported_inside_the_diff_view(monkeypatch, tmp_path):
+    runner = _diff_runner(monkeypatch, tmp_path, read_failure=True)
+    conn = _RecordingConnection()
+    runner.set_connection(conn)
+
+    assert _collect_diff_updates(runner, "request-1") == []
+    method, params = conn.notifications[0]
+    assert method == "ui/commandResult"
+    assert params["content"] == "synthetic read failure"
+    assert params["error"] is True
+
+
+def test_diff_falls_back_to_an_agent_message_when_delivery_fails(monkeypatch, tmp_path):
+    runner = _diff_runner(monkeypatch, tmp_path)
+    runner.set_connection(_RecordingConnection(fail=True))
+
+    updates = _collect_diff_updates(runner, "request-1")
+
+    assert [update.content.text for update in updates] == [
+        "diff --git a/a.txt b/a.txt\n+new",
+    ]
+
 
 def test_goal_command_handoff_replays_full_goal_text_wrapped(monkeypatch, tmp_path):
     """ACP /goal kickoff must persist the full "/goal <objective>" text wrapped

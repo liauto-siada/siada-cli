@@ -25,6 +25,7 @@ import { printTerminalWarning, getTerminalInfoString } from './utils/terminalDet
 import { KeypressProvider } from './contexts/KeypressContext.js';
 import { createWorkingStdio } from './utils/stdio.js';
 import { setTerminalTitle } from './utils/terminalTitle.js';
+import { clearProgramStatus } from './utils/programStatus.js';
 import { EditorTerminalContext } from './hooks/useEditorTerminal.js';
 import { initializeWindowsRendering } from './utils/terminalWidth.js';
 import { getTerminalInput, initializeWindowsInput } from './services/windowsConsole.js';
@@ -110,7 +111,8 @@ async function renderApp(config: any, options: any): Promise<void> {
   await initializeWindowsInput(
     config.pythonPath || process.env.SIADA_PYTHON_PATH,
     join(__dirname, '../../siada/entrypoint/windows_console_input.py'),
-    Boolean(consoleState) && !noAltScreen,
+    Boolean(consoleState),
+    !noAltScreen,
   );
   const { stdout: inkStdout, stderr: inkStderr } = createWorkingStdio();
   let sessionIdOnExit: string | null = null;
@@ -158,6 +160,7 @@ async function renderApp(config: any, options: any): Promise<void> {
   });
 
   waitUntilExit().then(() => {
+    clearProgramStatus();
     logger.info('Application exited normally');
     if (sessionIdOnExit) {
       process.stdout.write(`\nTo continue this session, run: siada-cli --resume ${sessionIdOnExit}\n`);
@@ -168,6 +171,7 @@ async function renderApp(config: any, options: any): Promise<void> {
     // PluginManager is still in the component tree when process.exit fires.
     setImmediate(() => process.exit(0));
   }).catch((error) => {
+    clearProgramStatus();
     logger.error('Application exited with error', error);
     setImmediate(() => process.exit(1));
   });

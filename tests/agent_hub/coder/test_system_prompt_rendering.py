@@ -1,4 +1,4 @@
-"""Frozen pre-refactor output matrices for every system-prompt rendering path."""
+"""Reviewed output matrices for every system-prompt rendering path."""
 
 import hashlib
 import json
@@ -12,6 +12,7 @@ from siada.agent_hub.coder.prompt import code_gen_prompt
 
 
 MODEL_NAMES = (
+    "gpt-6.2-astra", "gpt-6.2-sol",
     None, "claude-sonnet-5", "gpt-5.4", "gpt-6-astra", "astra", "gpt-6-sol",
     "gpt-6-luna", "vendor/gpt-6.1-sol", "glm-5.3", "kimi-k3.5",
     "deepseek-v4-flash", "vendor/deepseek-${cwd}", "gpt-7-nova",

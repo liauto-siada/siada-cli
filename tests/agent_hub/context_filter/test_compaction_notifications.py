@@ -25,9 +25,9 @@ def compaction_setup(monkeypatch):
     ]
     context = SimpleNamespace(
         session=SimpleNamespace(siada_config=SimpleNamespace(
-            io=Mock(print_info=Mock(side_effect=notices.append)),
+            io=Mock(print_compaction_notice=Mock(side_effect=notices.append)),
         )),
-        model_run_config=object(),
+        model_run_config=SimpleNamespace(context_window=128_000),
         auto_compact=True,
         session_id="test-session",
         task_message_state=Mock(),
@@ -45,7 +45,8 @@ def compaction_setup(monkeypatch):
         "siada.agent_hub.context_filter.api_message_transfer_filter.CompactionStrategy.calculate_fixed_overhead",
         lambda *args, **kwargs: 0,
     )
-    return context, strategy, messages, notices
+    yield context, strategy, messages, notices
+    context.session.siada_config.io.print_info.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -55,6 +56,10 @@ async def test_notifications_surround_compaction_and_precede_model_input(
 ):
     context, strategy, messages, notices = compaction_setup
     compacted = [{"role": "user", "content": "summary"}] if changed else messages
+    publish_usage = Mock()
+    monkeypatch.setattr(
+        "siada.support.context_usage.publish_context_usage", publish_usage,
+    )
 
     async def compact(**kwargs):
         assert notices == ["Compacting context..."]
@@ -79,12 +84,22 @@ async def test_notifications_surround_compaction_and_precede_model_input(
 
     await filter_.filter(model_data, SimpleNamespace(tools=None), context)
 
-    assert model_data.input is compacted
+    if changed:
+        assert model_data.input[:-1] == compacted
+        assert model_data.input[-1]["provider_data"]["siada_compaction"]["kind"] == "runtime_snapshot"
+    else:
+        assert model_data.input is compacted
     assert notices == [
         "Compacting context...",
-        "Compacted: 3 → 1 messages (2 removed)" if changed
+        "Compacted: 3 → 2 messages (1 removed)" if changed
         else "Nothing to compact (conversation too short or already compact).",
     ]
+    if changed:
+        publish_usage.assert_called_once_with(
+            context, model_data.input, instructions="test instructions", tools=None,
+        )
+    else:
+        publish_usage.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -142,12 +157,13 @@ async def test_completion_counts_include_restored_reminders(compaction_setup, mo
     filter_ = ApiMessageTransferFilter()
     monkeypatch.setattr(filter_, "_maybe_reinject_goal_reminder", lambda *args: restored)
 
-    result = await filter_._try_compact_real_api_messages(
-        context, messages, 100, context.model_run_config,
+    result, _ = await filter_.compact_for_request(
+        context, SimpleNamespace(), messages, 100, None,
     )
 
-    assert result is restored
-    assert notices == ["Compacting context...", "Compacted: 3 → 2 messages (1 removed)"]
+    assert result[:-1] == restored
+    assert result[-1]["provider_data"]["siada_compaction"]["kind"] == "runtime_snapshot"
+    assert notices == ["Compacting context...", "Compacted: 3 → 3 messages (0 removed)"]
 
 
 @pytest.mark.asyncio
@@ -176,7 +192,7 @@ async def test_failed_or_cancelled_compaction_ends_its_notice(
 @pytest.mark.asyncio
 async def test_unavailable_notice_output_does_not_fail_compaction(compaction_setup):
     context, strategy, messages, _ = compaction_setup
-    context.session.siada_config.io.print_info.side_effect = RuntimeError("output unavailable")
+    context.session.siada_config.io.print_compaction_notice.side_effect = RuntimeError("output unavailable")
     compacted = [{"role": "user", "content": "summary"}]
     strategy.compact = AsyncMock(
         return_value=CompactionResult(messages=compacted, compacted=True),
@@ -186,4 +202,5 @@ async def test_unavailable_notice_output_does_not_fail_compaction(compaction_set
         context, messages, 100, context.model_run_config,
     )
 
-    assert result is compacted
+    assert result[:-1] == compacted
+    assert result[-1]["provider_data"]["siada_compaction"]["kind"] == "runtime_snapshot"

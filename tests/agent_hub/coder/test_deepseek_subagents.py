@@ -245,6 +245,7 @@ async def test_deepseek_named_agent_background_setting_overrides_async_argument(
     registration = MagicMock(return_value="synthetic-task")
     monkeypatch.setattr(subtask, "run_subtask_impl", implementation)
     monkeypatch.setattr(subtask, "register_background_subtask", registration)
+    monkeypatch.setattr(subtask, "wait_for_background_launch", AsyncMock())
     result = await subtask.run_subtask.__wrapped__(
         RunContextWrapper(context=CodeAgentContext(root_dir=str(tmp_path))),
         instruction="Review this module.", agent="reviewer", async_mode=async_mode,

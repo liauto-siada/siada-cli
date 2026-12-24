@@ -51,15 +51,24 @@ def replay_counting_domain(info: TokenCountingInfo) -> dict[str, Any]:
     if info.protocol == "gemini":
         from siada.provider.gemini.replay import REPLAY_VERSION
 
-        return {"replay_domain": info.replay_domain, "signature_envelope_version": REPLAY_VERSION}
+        return {
+            "replay_domain": info.replay_domain,
+            "signature_envelope_version": REPLAY_VERSION,
+            "history_reminder_version": 1,
+        }
+    if info.input_projection == "siada_responses":
+        # Recount anchors created before Gemini history was projected on this route.
+        return {"gemini_import_version": 1}
     return {}
 
 
-def estimate_provider_input_tokens(info: TokenCountingInfo | None, items: Any, tools=None) -> tuple[int, str] | None:
+def estimate_provider_input_tokens(
+    info: TokenCountingInfo | None, items: Any, tools=None, *, diagnostics: dict[str, Any] | None = None,
+) -> tuple[int, str] | None:
     if info is not None and info.protocol == "gemini":
         from siada.provider.gemini.counting import estimate_input_tokens
 
-        return estimate_input_tokens(items, tools), "google-genai:litellm-token-counter"
+        return estimate_input_tokens(items, tools, diagnostics=diagnostics), "google-genai:litellm-token-counter"
     return None
 
 

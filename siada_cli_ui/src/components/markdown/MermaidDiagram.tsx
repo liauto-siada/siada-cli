@@ -1,13 +1,15 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text, useStdout, type DOMElement } from '@jrichman/ink';
 import { render, type MermaidArt, type Span } from 'grok-mermaid';
 import stringWidth from '../../utils/terminalWidth.js';
 import { theme } from './theme.js';
 import { useThemeVersion } from '../../themes/index.js';
 import { MAX_MARKDOWN_LENGTH, MAX_VISIBLE_LINES } from '../../constants/limits.js';
-import { useKeypress } from '../../contexts/KeypressContext.js';
+import { useKeypress } from '../../hooks/useKeypress.js';
 import { useMouseTracking } from '../../hooks/useMouseTracking.js';
-import { isVisibleMermaidTarget, registerMermaidControls } from '../../utils/mermaidControls.js';
+import { isFirstVisibleMermaidControl, isVisibleMermaidTarget, registerMermaidControls } from '../../utils/mermaidControls.js';
+import { NativeHistoryOutputContext } from '../../contexts/NativeHistoryOutputContext.js';
+import { t } from '../../i18n/index.js';
 
 // Keep layout results independent of themes and viewport size.
 const cache = new Map<string, MermaidArt | null>();
@@ -76,9 +78,13 @@ const MermaidControls: React.FC<{
   const buttonWidth = Math.max(1, Math.min(3, Math.floor(width / 2)));
   useMouseTracking();
   useLayoutEffect(() => {
-    if (controlsRef.current) return registerMermaidControls(stdout, controlsRef.current);
-  }, [stdout]);
+    if (controlsRef.current) return registerMermaidControls(stdout, controlsRef.current, onMove);
+  }, [stdout, onMove]);
   useKeypress(key => {
+    if (key.ctrl && key.alt && !key.cmd && !key.shift && ['left', 'right'].includes(key.name)) {
+      if (isFirstVisibleMermaidControl(stdout, controlsRef.current)) onMove(key.name === 'left' ? -1 : 1);
+      return;
+    }
     const match = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/.exec(key.sequence);
     if (!match || key.shift || key.alt || key.ctrl) {
       pressed.current = null;
@@ -107,7 +113,7 @@ const MermaidControls: React.FC<{
         <Text color={theme.text.secondary} dimColor={offset + width >= totalWidth}>{buttonWidth === 3 ? ' ▶ ' : '▶'}</Text>
       </Box>
       {width > 7 && <Text color={theme.text.secondary} wrap="truncate">
-        {` ${offset + 1}–${Math.min(offset + width, totalWidth)} / ${totalWidth}`}
+        {` ${offset + 1}–${Math.min(offset + width, totalWidth)} / ${totalWidth} · Ctrl+Alt+←→`}
       </Text>}
     </Box>
   );
@@ -117,6 +123,7 @@ export const MermaidDiagram: React.FC<{ art: MermaidArt; dimColor?: boolean; ava
   art, dimColor = false, availableWidth,
 }) => {
   useThemeVersion();
+  const nativeOutput = useContext(NativeHistoryOutputContext);
   const { stdout } = useStdout();
   const width = Math.max(1, Math.floor(availableWidth ?? stdout.columns ?? 80));
   const totalWidth = useMemo(() => Math.max(art.width, ...art.plain.map(line => stringWidth(line))), [art]);
@@ -126,6 +133,24 @@ export const MermaidDiagram: React.FC<{ art: MermaidArt; dimColor?: boolean; ava
   useEffect(() => { setPosition(0); }, [art]);
   useEffect(() => { setPosition(current => Math.min(current, maxOffset)); }, [maxOffset]);
   const rows = useMemo(() => art.styled.map(row => sliceMermaidRow(row, offset, width)), [art, offset, width]);
+  if (nativeOutput && maxOffset > 0) {
+    // A small overlap preserves wide glyphs crossing a page boundary.
+    const offsets: number[] = [];
+    for (let column = 0; column < maxOffset; column += Math.max(1, width - 2)) offsets.push(column);
+    offsets.push(maxOffset);
+    return <Box width={width} flexDirection="column" flexShrink={0}>
+      {offsets.map((column, page) => <Box key={column} flexDirection="column" flexShrink={0}>
+        <Text color={theme.text.secondary}>{t(`图表 ${page + 1}/${offsets.length}`, `Diagram ${page + 1}/${offsets.length}`)}</Text>
+        {art.styled.map((row, index) => <Text key={index} dimColor={dimColor} wrap="truncate">
+          {sliceMermaidRow(row, column, width).map((span, spanIndex) => <Text key={spanIndex}
+            color={span.cls === 'border' ? theme.border.default :
+              span.cls === 'edge' || span.cls === 'title' ? theme.text.accent :
+              span.cls === 'edgeLabel' ? theme.text.secondary : theme.text.response}
+            bold={span.cls === 'title'}>{span.text}</Text>)}
+        </Text>)}
+      </Box>)}
+    </Box>;
+  }
   return (
     <Box width={width} height={rows.length + (maxOffset > 0 ? 1 : 0)} flexDirection="column" flexShrink={0}>
       {rows.map((row, index) => (

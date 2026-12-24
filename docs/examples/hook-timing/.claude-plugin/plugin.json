@@ -1,0 +1,5 @@
+{
+  "name": "hook-timing",
+  "description": "Show the current time and record session duration.",
+  "version": "1.0.0"
+}

@@ -137,6 +137,8 @@ def build_combined_memory(
     workspace_path: Optional[str],
     memory_store: Optional[object],
     holographic_provider: Optional[object],
+    *,
+    strict: bool = False,
 ) -> Optional[str]:
     """Assemble the ``combined_memory`` snapshot.
 
@@ -156,6 +158,8 @@ def build_combined_memory(
         holographic_provider: An initialized ``HolographicProvider``.
             ``None`` or not-ready skips the holographic guidance block.
             When provided, ``fact_count()`` is read once for the snapshot.
+        strict: Reject a partial rebuild after compaction rather than silently
+            dropping previously applicable rules or configured memory sources.
 
     Returns:
         The joined ``combined_memory`` string, or ``None`` when no source
@@ -172,6 +176,8 @@ def build_combined_memory(
                 parts.append(rule_content)
         except Exception as exc:
             logger.warning("Failed to load rule_memory: %s", exc)
+            if strict:
+                raise
 
         # 2. Workspace memory (SIADA.md / AGENTS.md / CLAUDE.md). Wrapped
         #    in a titled ``====`` section so the raw file contents don't
@@ -186,6 +192,8 @@ def build_combined_memory(
                 parts.append(f"====\n## {_WORKSPACE_MEMORY_TITLE}\n\n{user_mem}\n====")
         except Exception as exc:
             logger.debug("Failed to load user memory: %s", exc)
+            if strict:
+                raise
 
     # 2.5. Common rules apply to every stored-memory layer below. Skip the
     # block entirely when none of them are configured — there's nothing
@@ -203,6 +211,8 @@ def build_combined_memory(
                 parts.append(inline_section)
         except Exception as exc:
             logger.warning("Failed to format MemoryStore blocks: %s", exc)
+            if strict:
+                raise
 
         # 3b. session-search guidance — points the LLM at ``search_memory``
         #     for cross-session recall. Lives alongside the inline-memory
@@ -213,6 +223,8 @@ def build_combined_memory(
             parts.append(SESSION_SEARCH_GUIDANCE)
         except Exception as exc:
             logger.debug("Failed to load SESSION_SEARCH_GUIDANCE: %s", exc)
+            if strict:
+                raise
 
     # 4. Holographic guidance + fact_count snapshot. Single DB read here —
     #    must never be issued from per-turn ``get_system_prompt``.
@@ -230,6 +242,8 @@ def build_combined_memory(
                 )
         except Exception as exc:
             logger.debug("Failed to read holographic fact_count: %s", exc)
+            if strict:
+                raise
             # Still surface the tool to the LLM so a transient DB hiccup
             # doesn't hide ``fact_store`` from the system prompt.
             try:

@@ -13,6 +13,8 @@ from siada.agent_hub.coder.prompt.models.gpt6 import templates
 # Reviewed template bytes after removing unsupported question-tool guidance.
 # Do not regenerate these hashes as part of a structural refactor.
 EXPECTED_TEMPLATE_SHA256 = {
+    "gpt-6.2-astra": "ca3d9a4f10a08e6937e6eb8550bc22c44f404c879e9e21d504003fd39b8ea138",
+    "gpt-6.2-sol": "ca3d9a4f10a08e6937e6eb8550bc22c44f404c879e9e21d504003fd39b8ea138",
     "gpt-6-astra": "b0196c4f0184707e66bcd7bf7e4eb2230ea397c59a1c66db1fdf2aaf5cc73ac5",
     "gpt-6-luna": "838c23accb9eae215017c41d347b0ff6e1c42093462ad90318eb356293349a31",
     "gpt-6-sol": "74a14e6eb7736485b77c5beed1b002b270df927874cea667af69bdf6992744ae",
@@ -163,6 +165,46 @@ alias = "root"
 [models.gpt-6-astra]
 ''')
     with pytest.raises(ValueError, match="root -> alias -> root"):
+        templates.load_gpt6_template("gpt-6-astra")
+
+
+def test_section_order_uses_model_then_group_then_composition(template_files):
+    template_files("Default", {"group": "Group", "model": "Model"}, specification='''
+[composition]
+sections = ["root"]
+suffix = ""
+[defaults.fragments]
+[groups.latest]
+sections = ["group", "root"]
+[models.gpt-6-astra]
+[models.gpt-6-sol]
+group = "latest"
+[models.gpt-6-luna]
+group = "latest"
+sections = ["model", "group"]
+''')
+    assert templates.load_gpt6_template("gpt-6-astra") == "Default"
+    assert templates.load_gpt6_template("gpt-6-sol") == "Group\n\nDefault"
+    assert templates.load_gpt6_template("gpt-6-luna") == "Model\n\nGroup"
+
+
+@pytest.mark.parametrize("owner", ["groups.latest", "models.gpt-6-astra"])
+@pytest.mark.parametrize("section_order", ['"root"', "3"])
+def test_section_order_rejects_non_list_overrides(template_files, owner, section_order):
+    group_order = f"sections = {section_order}" if owner == "groups.latest" else ""
+    model_order = f"sections = {section_order}" if owner == "models.gpt-6-astra" else ""
+    template_files("Literal", specification=f'''
+[composition]
+sections = ["root"]
+suffix = ""
+[defaults.fragments]
+[groups.latest]
+{group_order}
+[models.gpt-6-astra]
+group = "latest"
+{model_order}
+''')
+    with pytest.raises(ValueError, match="GPT-6 prompt sections must be a list: gpt-6-astra"):
         templates.load_gpt6_template("gpt-6-astra")
 
 

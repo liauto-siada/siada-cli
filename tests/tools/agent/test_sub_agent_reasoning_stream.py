@@ -1,5 +1,6 @@
 """Offline coverage for reasoning snapshots, completion, and display limits."""
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -108,3 +109,35 @@ def test_model_turns_can_reuse_provider_item_ids_within_one_attempt():
     assert push.call_args_list[0].args == ("turn one",)
     assert push.call_args_list[2].args == ("turn two",)
     assert push.call_args_list[0].kwargs["entry_id"] != push.call_args_list[2].kwargs["entry_id"]
+
+
+@pytest.mark.asyncio
+async def test_reasoning_burst_is_coalesced_and_timer_flushes_without_new_tokens():
+    push, persist = Mock(), Mock()
+    stream = SubAgentReasoningStream(push, persist)
+    stream.handle_raw(event("reasoning_text.delta", item_id="r1", delta="first"))
+    for _ in range(100):
+        stream.handle_raw(event("reasoning_text.delta", item_id="r1", delta="."))
+    assert push.call_count == 1
+    await asyncio.sleep(0.15)
+    assert push.call_count == 2
+    assert push.call_args.args == ("first" + "." * 100,)
+    stream.finish()
+    assert push.call_count == 3
+    persist.assert_called_once_with("first" + "." * 100)
+    await asyncio.sleep(0.15)
+    assert push.call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_completion_flushes_pending_text_and_cancels_timer():
+    push, persist = Mock(), Mock()
+    stream = SubAgentReasoningStream(push, persist)
+    stream.handle_raw(event("reasoning_text.delta", item_id="r1", delta="first"))
+    stream.handle_raw(event("reasoning_text.delta", item_id="r1", delta=" second"))
+    stream.finish()
+    assert push.call_count == 2
+    assert push.call_args.kwargs["is_complete"] is True
+    persist.assert_called_once_with("first second")
+    await asyncio.sleep(0.15)
+    assert push.call_count == 2

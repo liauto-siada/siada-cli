@@ -19,6 +19,7 @@ from siada.agent_hub.context_filter.api_message_transfer_filter import (
     ApiMessageTransferFilter,
 )
 from siada.agent_hub.context_filter.compaction_strategy import CompactionResult
+from siada.services.goal.prompts import build_goal_reminder_text
 
 
 def _make_goal(status="active", objective="Ship the feature"):
@@ -111,6 +112,7 @@ async def test_filter_repairs_orphan_output_before_assigning_model_input():
     context = MagicMock()
     context.auto_compact = True
     context.session_id = "session-test"
+    context.model_run_config.context_window = 128_000
     context.task_message_state.set_real_messages = MagicMock()
     filter_ = ApiMessageTransferFilter()
 
@@ -211,7 +213,11 @@ async def test_try_compact_reinjects_reminder_when_compaction_occurs():
         )
 
     assert result is not compacted  # reminder-appending returns a new list
-    assert "<system-reminder>" in result[-1]["content"][-1]["text"]
+    assert any(
+        isinstance(item.get("content"), list)
+        and "<system-reminder>" in item["content"][-1]["text"]
+        for item in result
+    )
 
 
 @pytest.mark.asyncio
@@ -238,3 +244,52 @@ async def test_try_compact_skips_reinjection_when_should_compact_is_false():
 
     # No compaction happened, so nothing should be reinjected either.
     assert result is real_api_messages
+
+
+@pytest.mark.asyncio
+async def test_two_consecutive_compactions_keep_one_goal_reminder_and_one_snapshot(monkeypatch):
+    from siada.agent_hub.context_filter import api_message_transfer_filter as transfer
+    from siada.agent_hub.context_filter.compaction_strategy import CompactionStrategy
+    from siada.agent_hub.context_filter.header_summary_compaction_strategy import (
+        SummarizeWithHeaderCompaction,
+    )
+    from siada.services.compaction_recovery import is_runtime_snapshot
+
+    history = []
+    for index in range(20):
+        history.append({"role": "user", "content": f"task {index}: " + "y" * 200})
+        history.append({"role": "assistant", "content": f"done {index}"})
+    history.append({"role": "user", "content": "keep going"})
+
+    goal = _make_goal()
+    context = _make_context(goal=goal)
+    context.todos = []
+    context.session = None
+    context.runtime_session = None
+    context.is_subagent = False
+    context.model_run_config = MagicMock(context_window=100_000, model_name="gpt-4o")
+
+    summaries = []
+
+    async def summarize(self, model_run_config, history_to_compact, **kwargs):
+        summaries.append(len(history_to_compact))
+        return f"<context>checkpoint {len(summaries)}</context>"
+
+    monkeypatch.setattr(CompactionStrategy, "call_llm_to_compact", summarize)
+    monkeypatch.setattr(
+        transfer, "get_compaction_strategy", lambda _: SummarizeWithHeaderCompaction(recent_tokens=400),
+    )
+
+    expected = [
+        {"type": "input_text", "text": "keep going"},
+        {"type": "input_text", "text": build_goal_reminder_text(goal, post_compaction=True)},
+    ]
+    filter_ = ApiMessageTransferFilter()
+    for step in (1, 2):
+        history = await filter_._try_compact_real_api_messages(
+            context=context, real_api_messages=history, tokens_count=10**9,
+            model_config=context.model_run_config, instructions="# Rules",
+        )
+        assert len(summaries) == step
+        assert {"role": "user", "content": expected} in history
+        assert sum(is_runtime_snapshot(item) for item in history) == 1

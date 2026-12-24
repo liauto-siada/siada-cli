@@ -1053,8 +1053,6 @@ class InputOutput:
                         auto_refresh=False  # Disable auto-refresh to control updates manually
                     )
                     stages['live'].start()
-                    # Signal that panel is active - pause spinner if it exists
-                    self._panel_is_active = True
                 
                 # Create Markdown object for content to support URL highlighting, etc.
                 markdown_content = NoInsetMarkdown(
@@ -1090,7 +1088,6 @@ class InputOutput:
                     stages['live'].update(panel, refresh=True)
                     stages['live'].stop()
                     self._tool_call_stages = None
-                    self._panel_is_active = False  # Panel is no longer active
             else:
                 # Non-TTY mode or non-pretty mode: just print plain text
                 self.console.print(message, sep="", end="")
@@ -1141,6 +1138,20 @@ class InputOutput:
         
         # Traditional mode
         self.printer.output(*messages, bold=bold)
+
+    def print_compaction_notice(self, message: str) -> None:
+        """Display compaction feedback independently of tool-output streams."""
+        if not self.acp_enabled or not self.acp_adapter:
+            # Preserve non-ACP adapters' existing info-output routing.
+            self.print_info(message)
+            return
+        self._send_lifecycle_event({
+            "type": "info",
+            "content": message,
+            "bold": False,
+            "timestamp": time.time(),
+        })
+        self.printer.output(message, bold=False)
 
     def get_assistant_mdstream(self):
         from siada.io.components.mdstream import MarkdownRender
@@ -1269,8 +1280,11 @@ class InputOutput:
             
             # Send message
             if self.acp_adapter.transport and self.acp_adapter.transport.is_connected:
-                # Use send_sync() directly, no event loop needed
-                self.acp_adapter.transport.send_sync(message)
+                from siada.io.acp.transport.stdio import StdioTransport
+                if isinstance(self.acp_adapter.transport, StdioTransport):
+                    self.acp_adapter.transport.enqueue(message)
+                else:
+                    self.acp_adapter.transport.send_sync(message)
                 logger.debug(f"Sent lifecycle event: {event_data.get('type', 'unknown')}")
                 
         except Exception as e:

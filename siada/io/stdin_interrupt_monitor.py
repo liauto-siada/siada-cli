@@ -241,6 +241,8 @@ class StdinInterruptMonitor:
         self._on_eof = None
         self._command_handler = None
         self._command_cancel_handler = None
+        # Per-file /diff patch requests must work while a model turn streams.
+        self._diff_request_handler = None
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -379,6 +381,17 @@ class StdinInterruptMonitor:
         """Register a fast router; handlers schedule work on the session loop."""
         self._command_handler = handler
         self._command_cancel_handler = on_cancel
+    def set_agent_handler(self, handler) -> None:
+        """Register a nonblocking host control dispatcher, never a model prompt."""
+        self._agent_handler = handler
+
+    def set_diff_request_handler(self, handler) -> None:
+        """Register the diff/commit reader used during active turns.
+
+        Called from the stdin reader thread as ``handler(method, params)``; the
+        handler must defer any async work to the session loop.
+        """
+        self._diff_request_handler = handler
 
     def _handle_cancel_pending(self) -> None:
         """Drain _pending_injections without processing them.
@@ -444,6 +457,17 @@ class StdinInterruptMonitor:
         dispatch to the handler in a new thread (without enqueuing).
         Otherwise put all lines into _queue for get_input() to consume.
         """
+        if len(msg_lines) >= 3:
+            try:
+                control = json.loads(self._extract_message_body(msg_lines))
+            except (ValueError, TypeError):
+                control = None
+            if isinstance(control, dict) and control.get("method") == "agent/control":
+                handler = getattr(self, "_agent_handler", None)
+                if handler is not None:
+                    handler(control.get("params", {}))
+                return
+
         # /configure runs inside an active turn and waits on the login queue.
         # Login replies are protocol input, so diverting them to the model's
         # pending injections would deadlock the wizard and expose credentials.
@@ -516,10 +540,24 @@ class StdinInterruptMonitor:
             body = self._extract_message_body(msg_lines)
             control = self._parse_control_notification(body)
             if control is not None:
+                method = control.get("method")
+                if method in ("ui/requestDiffFile", "_ui/requestDiffFile",
+                              "ui/requestCommitFiles", "_ui/requestCommitFiles",
+                              "ui/requestDiffRefresh", "_ui/requestDiffRefresh"):
+                    handler = self._diff_request_handler
+                    params = control.get("params")
+                    if handler is not None and isinstance(params, dict):
+                        try:
+                            handler(method, params)
+                        except Exception:
+                            logger.exception(
+                                "[StdinInterruptMonitor] Diff request handler failed"
+                            )
+                    return
                 logger.info(
                     "[StdinInterruptMonitor] Dropping control notification "
                     "(method=%r) — not a prompt, never enqueued/injected",
-                    control.get("method"),
+                    method,
                 )
                 return
 

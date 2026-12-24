@@ -3,13 +3,14 @@ from typing import Dict, Any, List, Optional, TYPE_CHECKING
 from siada.foundation.id_generator import generate_session_id
 
 from siada.entrypoint.interaction.running_config import RunningConfig
+from siada.services.cache_usage import CacheUsage
+from siada.services.response_throughput import ResponseTimingSample
 from siada.session.task_message_state import TaskMessageState
 
 if TYPE_CHECKING:
     from siada.support.checkpoint_tracker import CheckPointTracker
     from siada.services.file_session import FileSession
     from agents.usage import Usage
-    from siada.support.spinner import WaitingSpinner
 # Note: FileSession, Usage, CheckPointTracker are Optional[Any] in dataclass fields
 # to avoid pulling in agents SDK (~557ms) at module load time.
 
@@ -66,6 +67,8 @@ class SessionState:
     pending_goal: Optional[Any] = field(default=None)
     pending_goal_loaded: bool = False
     pending_runtime_state: Optional[dict] = None
+    # Unique notice for this restore operation; consumed only after durable staging.
+    pending_session_resume_note: Optional[str] = None
 
     # Skill names staged by a slash command and consumed by the next agent run.
     pending_skill_names: List[str] = field(default_factory=list)
@@ -82,14 +85,18 @@ class SessionState:
     pending_subagent_resume_note: Optional[str] = field(default=None)
 
     usage: Optional[Any] = None  # runtime type: agents.usage.Usage; Any avoids heavy import at module level
+    cache_usage: Optional[CacheUsage] = None
+
+    latest_response_timing: Optional[ResponseTimingSample] = field(default=None, repr=False, compare=False)
+    """Timing of the latest measured response in this live session, never persisted."""
+    throughput_run: Optional[Any] = field(default=None, repr=False)
+    timed_response_ids: set[str] = field(default_factory=set, repr=False, compare=False)
+    ttft_samples: List[float] = field(default_factory=list, repr=False, compare=False)
+    """Committed TTFT seconds for this live session only; never persisted or restored."""
 
     context_token_baseline: Optional[Any] = field(default=None, repr=False)
     """Post-response usage anchor restored only with validated durable metadata."""
     
-    # UI components (injected dependencies)  
-    spinner: Any = None
-    """Waiting spinner for showing progress during agent execution"""
-
     pending_memory_task: Optional[Any] = field(default=None, repr=False, compare=False)
     """Session-owned background memory save; never serialized."""
 
@@ -123,8 +130,3 @@ class RunningSession:
     @property
     def openai_session(self) -> Optional[Any]:  # runtime type: FileSession
         return self.state.openai_session
-    
-    @property
-    def spinner(self) -> Any:
-        """Get the spinner from session state"""
-        return self.state.spinner

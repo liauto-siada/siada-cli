@@ -107,3 +107,35 @@ class TestStateAndPush(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_managed_reasoning_emits_only_current_entry(monkeypatch):
+    import asyncio
+    from siada.services.agent_control import AgentControl, current_agent_control
+    from siada.services.managed_agent_session import ManagedAgentSession
+
+    async def verify():
+        control = AgentControl("root")
+        session = ManagedAgentSession("sa_a")
+        session.note("message", "earlier history" * 1000)
+        control.register("sa_a", "root", lambda _: None, session=session)
+        sent = []
+        control.sender = lambda method, params: sent.append((method, params))
+        monkeypatch.setattr(notifier, "_send_notification", lambda *_: None)
+        token = current_agent_control.set(control)
+        try:
+            for text, complete in (("first", False), ("first second", False), ("first second", True)):
+                notifier.push_sub_agent_message(
+                    "sa_a", "thinking", text, entry_id="r1", is_complete=complete,
+                )
+            assert [method for method, _ in sent] == ["context/agentEntry"] * 3
+            assert all("entries" not in params for _, params in sent)
+            assert sent[-1][1]["entry"]["isComplete"] is True
+            assert sent[-1][1]["entry"]["text"] == "first second"
+            assert sent[-1][1]["rootId"] == "root"
+            assert len(session.entries) == 2
+            assert [params["sequence"] for _, params in sent] == [2, 3, 4]
+        finally:
+            current_agent_control.reset(token)
+
+    asyncio.run(verify())

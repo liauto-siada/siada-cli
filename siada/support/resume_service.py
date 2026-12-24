@@ -106,6 +106,7 @@ class ResumeService:
 
             runtime_state = (load_state(session_data.session_path, session_data.session_id)
                              if session_data.session_path else session_data.runtime_state)
+            had_runtime_state = runtime_state is not None
             prepared_context = None
             restored_store = None
             if session_data.session_path and (
@@ -139,6 +140,13 @@ class ResumeService:
                     project_root=session_data.project_root or self.project_root,
                     model_name=running_session.siada_config.llm_config.model_name,
                 )
+            from siada.services.background_task_state import stage_resume
+            from siada.services.session_runtime_state import empty_state
+
+            runtime_state, resume_note = stage_resume(
+                new_file_session or restored_store,
+                runtime_state or empty_state(session_data.session_id),
+            )
             # Step 1: adopt the restored session's ID
             running_session.session_id = session_data.session_id
             if session_data.project_root:
@@ -146,6 +154,7 @@ class ResumeService:
             running_session.state.agent_context = None
             running_session.state.session_title = session_data.metadata.get("title")
             running_session.state.pending_runtime_state = runtime_state
+            running_session.state.pending_session_resume_note = resume_note
 
             # Step 2: redirect FileSession to the original session directory
             if new_file_session is not None:
@@ -180,7 +189,7 @@ class ResumeService:
             # to context.todos once the context is available.
             try:
                 from siada.tools.todo.recovery import extract_todos_from_messages
-                if runtime_state is not None:
+                if had_runtime_state:
                     from siada.tools.todo.models import TodoItem
 
                     recovered = [TodoItem.model_validate(item) for item in runtime_state["todos"]]
@@ -323,7 +332,7 @@ class ResumeService:
                 )
                 # Restore the saved token count so _try_incremental_update only
                 # accounts for the delta on the next turn.
-                if session_data.api_messages_tokens and runtime_state is None:
+                if session_data.api_messages_tokens and not had_runtime_state:
                     from agents.usage import Usage
                     running_session.state.usage = Usage(
                         input_tokens=session_data.api_messages_tokens,
@@ -354,10 +363,11 @@ class ResumeService:
         completion notices.
         """
         lines = [
-            "[Sub-agent resume notice] The previous process ended before the "
-            f"following {len(unfinished)} sub-agent task(s) finished. Review "
-            "their progress below and decide whether to resume, redo, or "
-            "abandon each one:",
+            "[Sub-agent resume notice] Saved records report the following "
+            f"{len(unfinished)} sub-agent task(s) as unfinished. Resume did not "
+            "restart them or verify current execution. Review their progress "
+            "before deciding what further work is needed; do not automatically "
+            "restart or repeat operations:",
         ]
         for entry in unfinished:
             lines.append(

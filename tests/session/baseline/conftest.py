@@ -5,7 +5,6 @@ from __future__ import annotations
 import copy
 import importlib
 import json
-import socket
 from collections import deque
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -40,6 +39,7 @@ from siada.models.model_run_config import ModelRunConfig
 from siada.services.file_session import FileSession
 from siada.session.session_models import RunningSession
 from siada.utils import DirectoryUtils
+from tests.session.baseline.network_guard import install_network_guard
 
 capture = importlib.import_module("siada.agent_hub.context_filter.context_capture_filter")
 
@@ -184,6 +184,14 @@ class BaselineHarness:
     call = staticmethod(tool_call)
     usage = staticmethod(detailed_usage)
 
+    @staticmethod
+    def conversation_items(items):
+        """Compare conversation retention separately from the recovery snapshot."""
+        from siada.services.compaction_recovery import is_runtime_snapshot
+
+        assert sum(is_runtime_snapshot(item) for item in items) <= 1
+        return [item for item in items if not is_runtime_snapshot(item)]
+
     async def compact(self, context, real_api_messages, tokens_count, **kwargs):
         if self.compact_at is None or len(real_api_messages) < self.compact_at:
             return real_api_messages
@@ -222,14 +230,12 @@ class BaselineHarness:
 def baseline(tmp_path, monkeypatch):
     """Isolate all session paths and reject accidental outgoing connections."""
     network_attempts = []
-
-    def deny_network(*args, **kwargs):
-        network_attempts.append(True)
-        raise RuntimeError("Session baseline must not access the network")
-
-    monkeypatch.setattr(socket.socket, "connect", deny_network)
-    monkeypatch.setattr(socket.socket, "connect_ex", deny_network)
-    monkeypatch.setattr(socket, "create_connection", deny_network)
+    install_network_guard(monkeypatch, network_attempts)
+    # Collection tests explicitly inject a synthetic runtime. Ordinary baseline
+    # runs must not bootstrap from the developer's stored account.
+    from siada.foundation import eval_observer
+    monkeypatch.setattr(eval_observer, "_get_factory", lambda: None)
+    monkeypatch.setattr(eval_observer, "initialize", lambda: None)
     monkeypatch.setattr(
         "siada.models.model_run_config.get_model_config",
         lambda _: ModelBaseConfig(model_name="baseline-model", context_window=1_000_000),
@@ -244,11 +250,11 @@ def baseline(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(capture, "_CONTEXT_FILTERS", None)
     monkeypatch.setattr(transfer, "calculate_tokens", lambda _, value, **kwargs: len(value) * 10)
-    monkeypatch.setattr(transfer.ApiMessageTransferFilter, "_resolve_effective_context_window", lambda _: None)
+    monkeypatch.setattr(transfer.ApiMessageTransferFilter, "_resolve_effective_context_window", staticmethod(lambda _: None))
     from siada.services.memory import combined_memory, memory_update
 
     monkeypatch.setattr(memory_update, "get_memory_scheduler", lambda _: None)
-    monkeypatch.setattr(combined_memory, "build_combined_memory", lambda *args: "baseline memory")
+    monkeypatch.setattr(combined_memory, "build_combined_memory", lambda *args, **kwargs: "baseline memory")
     harness = BaselineHarness(tmp_path)
 
     async def compact(_filter, **kwargs):

@@ -7,6 +7,7 @@ from agents.tool_guardrails import (
 )
 
 from siada.services.plugins.hook_runner import get_active
+from siada.services.plugins.hook_output import display_hook_response
 from siada.io.io import InputOutput
 
 
@@ -29,14 +30,12 @@ async def _plugin_hook_output_fn(
             return ToolGuardrailFunctionOutput.raise_exception(
                 output_info=resp.stop_reason or "Hook stopped this turn."
             )
+        display_hook_response(InputOutput.get_instance(), resp, "PostToolUse")
         if resp.updated_output is not None:
             return ToolGuardrailFunctionOutput.reject_content(
                 message=resp.updated_output,
             )
         if resp.additional_context is not None:
-            io = InputOutput.get_instance()
-            if io:
-                io.print_hook(resp.additional_context, "PostToolUse")
             import asyncio
             from siada.services.session_runtime_state import stage_notification
 

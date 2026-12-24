@@ -7,6 +7,128 @@ from siada.io.color_settings import ColorSettings, RunningConfigColorSettings
 from siada.io.io import InputOutput
 import json
 from unittest.mock import Mock
+import pytest
+
+
+@pytest.fixture
+def lifecycle_io():
+    from siada.io.acp.message_builder import ACPMessageBuilder
+
+    io = object.__new__(InputOutput)
+    io.acp_enabled = True
+    io.acp_adapter = Mock(builder=ACPMessageBuilder())
+    io.acp_adapter.transport.is_connected = True
+    io._printer = Mock()
+    return io
+
+
+@pytest.mark.parametrize("messages", [
+    ("Ordinary tool feedback",),
+    ("Processed", 42, "items"),
+    ("Compacted: 100 → 22 messages (78 removed)",),
+])
+@pytest.mark.parametrize("bold", [False, True])
+def test_print_info_preserves_legacy_tool_lifecycle_events(lifecycle_io, messages, bold):
+    io = lifecycle_io
+
+    io.print_info(*messages, bold=bold)
+
+    io.acp_adapter.transport.send_sync.assert_called_once()
+    message = json.loads(io.acp_adapter.transport.send_sync.call_args.args[0].to_json())
+    assert message["method"] == "session/update"
+    params = message["params"]
+    timestamp = params.pop("timestamp")
+    assert isinstance(timestamp, float)
+    assert params == {
+        "reason": "lifecycle_event",
+        "type": "tool_use",
+        "delta": " ".join(str(part) for part in messages),
+        "chunk_index": 0,
+        "is_final": True,
+        "stream_end": True,
+    }
+    io.printer.output.assert_called_once_with(*messages, bold=bold)
+    io.acp_adapter.tool_output.assert_not_called()
+
+
+@pytest.mark.parametrize("content", [
+    "Compacting context...",
+    "Compacted: 100 → 22 messages (78 removed)",
+    "No conversation history to compact.",
+    "Nothing to compact (conversation too short or already compact).",
+    "Compaction failed: synthetic failure",
+    "Compaction interrupted.",
+])
+def test_compaction_notices_use_standalone_lifecycle_events(lifecycle_io, content):
+    io = lifecycle_io
+
+    io.print_compaction_notice(content)
+
+    io.acp_adapter.transport.send_sync.assert_called_once()
+    message = json.loads(io.acp_adapter.transport.send_sync.call_args.args[0].to_json())
+    assert message["method"] == "session/update"
+    params = message["params"]
+    timestamp = params.pop("timestamp")
+    assert isinstance(timestamp, float)
+    assert params == {
+        "reason": "lifecycle_event",
+        "type": "info",
+        "content": content,
+        "bold": False,
+    }
+    io.printer.output.assert_called_once_with(content, bold=False)
+    io.acp_adapter.tool_output.assert_not_called()
+    io.acp_adapter.error.assert_not_called()
+
+
+def test_compaction_notice_does_not_change_adjacent_info_events(lifecycle_io):
+    io = lifecycle_io
+
+    io.print_info("Tool output before compaction")
+    io.print_compaction_notice("Compacted: 100 → 22 messages (78 removed)")
+    io.print_info("Tool output after compaction")
+
+    params = [json.loads(call.args[0].to_json())["params"]
+              for call in io.acp_adapter.transport.send_sync.call_args_list]
+    assert [event["type"] for event in params] == ["tool_use", "info", "tool_use"]
+    assert params[0]["delta"] == "Tool output before compaction"
+    assert params[2]["delta"] == "Tool output after compaction"
+    for event in (params[0], params[2]):
+        assert event["chunk_index"] == 0
+        assert event["is_final"] is True and event["stream_end"] is True
+    assert "chunk_index" not in params[1]
+
+
+@pytest.mark.parametrize("method", ["print_info", "print_compaction_notice"])
+def test_info_and_compaction_notices_preserve_traditional_output(lifecycle_io, method):
+    io = lifecycle_io
+    io.acp_enabled = False
+
+    getattr(io, method)("Synthetic console feedback")
+
+    io.printer.output.assert_called_once_with("Synthetic console feedback", bold=False)
+    io.acp_adapter.transport.send_sync.assert_not_called()
+
+
+@pytest.mark.parametrize("adapter_present", [False, True])
+def test_compaction_notices_preserve_lark_local_logging(monkeypatch, adapter_present):
+    from siada.io.feishu_io import LarkIO
+
+    io = object.__new__(LarkIO)
+    io.acp_enabled = False
+    io.acp_adapter = Mock() if adapter_present else None
+    io._printer = Mock()
+    io._transport = Mock()
+    logger = Mock()
+    monkeypatch.setattr("siada.io.feishu_io.logger", logger)
+
+    io.print_compaction_notice("Compacting context...")
+
+    logger.info.assert_called_once_with("[LarkIO] Compacting context...")
+    io.printer.output.assert_not_called()
+    io._transport.send.assert_not_called()
+    if adapter_present:
+        io.acp_adapter.transport.send_sync.assert_not_called()
 
 
 def test_hook_notification_uses_one_lifecycle_event_without_failure():

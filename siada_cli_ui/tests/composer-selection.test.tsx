@@ -11,6 +11,9 @@ import { TerminalScreen } from './helpers/terminalScreen.js';
 import type { Key } from '../src/hooks/useKeypress.js';
 import { setActiveTheme } from '../src/themes/index.js';
 import { githubTheme } from '../src/components/Input/theme.js';
+import { Box, Text } from '@jrichman/ink';
+import { Scrollable } from '../src/components/common/Scrollable.js';
+import { DemoPickerCard } from '../src/components/layouts/DemoPickerCard.js';
 
 const dimensions = { columns: 80, rows: 43 };
 const handlers = new Set<(key: Key) => void>();
@@ -26,6 +29,10 @@ vi.mock('../src/utils/clipboard.js', () => ({
   discardClipboardContent: vi.fn(),
 }));
 vi.mock('../src/hooks/useTerminalSize.js', () => ({ useTerminalSize: () => dimensions }));
+vi.mock('../src/utils/editor.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/utils/editor.js')>(),
+  checkHasEditorType: vi.fn().mockReturnValue(false),
+}));
 vi.mock('../src/hooks/useKeypress.js', async () => {
   const React = await import('react');
   return { useKeypress: (handler: (key: Key) => void, options: { isActive?: boolean } = {}) => {
@@ -92,6 +99,115 @@ function harness(rows = 43, columns = 80, props: Partial<MainLayoutProps> = {}) 
 }
 
 describe('composer and bottom text selection', () => {
+  it.each([false, true])('copies /editor title without closing the panel, presentation=%s', async demoPresentation => {
+    clipboard.copy.mockClear();
+    const test = harness(43, 80, { demoPresentation });
+    try {
+      await pause();
+      test.key('paste', { sequence: '/editor', insertable: true }); await pause();
+      test.key('return'); await pause();
+      await test.drag('选择编辑器', 10, true);
+      expect(clipboard.copy.mock.calls.at(-1)?.[0]).toBe('选择编辑器');
+      test.key('escape'); await pause();
+      expect(test.app.getSelection().isCollapsed).toBe(true);
+      expect(test.frame).toContain('选择编辑器');
+      await test.drag('选择编辑器', 10);
+      test.key('c', { ctrl: true }); await pause();
+      expect(clipboard.copy.mock.calls.at(-1)?.[0]).toBe('选择编辑器');
+      expect(test.interrupted).not.toHaveBeenCalled();
+      expect(test.frame).toContain('选择编辑器');
+      test.key('escape'); await pause();
+      expect(test.frame).not.toContain('选择编辑器');
+      await test.drag('History text', 12);
+      expect(clipboard.copy.mock.calls.at(-1)?.[0]).toBe('History text');
+    } finally { test.close(); }
+  });
+
+  it.each([false, true])('copies /status panel text and clears selection before closing, presentation=%s', async demoPresentation => {
+    clipboard.copy.mockClear();
+    const test = harness(43, 80, { demoPresentation });
+    try {
+      await pause();
+      test.key('paste', { sequence: '/status', insertable: true }); await pause();
+      test.key('return'); await pause();
+      expect(test.frame).toContain('当前会话状态');
+      await test.drag('当前会话状态', 12, true);
+      expect(clipboard.copy.mock.calls.at(-1)?.[0]).toBe('当前会话状态');
+      test.key('escape'); await pause();
+      expect(test.app.getSelection().isCollapsed).toBe(true);
+      expect(test.frame).toContain('当前会话状态');
+      await test.drag('synthetic-model', 15);
+      test.key('c', { ctrl: true }); await pause();
+      expect(test.interrupted).not.toHaveBeenCalled();
+      expect(test.frame).toContain('当前会话状态');
+      test.key('escape'); await pause();
+      expect(test.frame).not.toContain('当前会话状态');
+      await test.drag('History text', 12);
+      expect(clipboard.copy.mock.calls.at(-1)?.[0]).toBe('History text');
+    } finally { test.close(); }
+  });
+
+  it('selects scrolled overlay text without activating a picker row', async () => {
+    clipboard.copy.mockClear();
+    const selected = vi.fn();
+    const test = harness(43, 80, { demoPresentation: true, demoOverlayHeight: 8,
+      demoOverlay: <Scrollable height={8} width={80} hasFocus mouseOnly scrollToBottom={false}>
+        <DemoPickerCard title="Selectable picker" items={['Selectable row']} onSelect={selected} onClose={vi.fn()} />
+        <Box flexDirection="column">{Array.from({ length: 20 }, (_, i) => <Text key={i}>{`PANEL_LINE_${i}`}</Text>)}</Box>
+      </Scrollable>,
+    });
+    try {
+      await pause();
+      await test.drag('Selectable row', 14);
+      expect(clipboard.copy.mock.calls.at(-1)?.[0]).toBe('Selectable row');
+      expect(selected).not.toHaveBeenCalled();
+      test.key('escape'); await pause();
+      const row = test.locate('Selectable row');
+      test.mouse('mouseclick', row.x, row.y);
+      test.mouse('mouserelease', row.x, row.y); await pause();
+      expect(selected).toHaveBeenCalledOnce();
+      test.key('wheeldown', { sequence: `\x1b[<65;${row.x};${row.y}M` }); await pause();
+      await test.drag('PANEL_LINE_3', 12);
+      expect(clipboard.copy.mock.calls.at(-1)?.[0]).toBe('PANEL_LINE_3');
+    } finally { test.close(); }
+  });
+
+  it.each(['ctrl', 'cmd'] as const)('returns from Todo on %s+V and retains asynchronous clipboard text', async modifier => {
+    let resolvePaste!: (content: { kind: 'text'; text: string }) => void;
+    clipboard.read.mockImplementationOnce(() => new Promise(resolve => { resolvePaste = resolve; }));
+    const test = harness(24, 80, { demoPresentation: true });
+    try {
+      await pause();
+      test.key('tab', { sequence: '\t' }); await pause();
+      expect(test.frame).toContain('▶ ◐ Task below input');
+      test.key('v', { [modifier]: true });
+      await pause();
+      expect(test.frame).not.toContain('▶ ');
+      resolvePaste({ kind: 'text', text: 'Clipboard 中文' });
+      await pause();
+      expect(test.frame).toContain('Clipboard 中文');
+      test.key('return'); await pause();
+      expect(test.submitted).toHaveBeenCalledWith('Clipboard 中文', undefined);
+    } finally { test.close(); }
+  });
+
+  it('accepts slash completion immediately after typing from Todo', async () => {
+    const test = harness(24, 80, { demoPresentation: true });
+    try {
+      await pause();
+      test.key('tab', { sequence: '\t' }); await pause();
+      expect(test.frame).toContain('▶ ◐ Task below input');
+      test.key('/', { sequence: '/', insertable: true });
+      await pause();
+      expect(test.frame).not.toContain('▶ ');
+      test.key('paste', { sequence: 'mo' });
+      await vi.waitFor(() => expect(test.frame).toContain('命令建议'));
+      test.key('return'); await pause();
+      expect(test.frame).toContain('/model');
+      expect(test.submitted).not.toHaveBeenCalled();
+    } finally { test.close(); }
+  });
+
   it.each(['up', 'down'])('keeps completion selection unchanged on Ctrl+%s', async direction => {
     const test = harness();
     try {

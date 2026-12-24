@@ -11,6 +11,12 @@ backend), so one registration covers both. Sub-agents run with
 ``SiadaBasicAgentHooks`` and are intentionally not wired: their start/end
 happens inside the parent's turn, and reporting from them would flip the pane
 back to ``idle`` while the parent agent is still working.
+
+The interactive UI reports the same lifecycle to the terminal as OSC 7501
+(see ``siada_cli_ui/src/utils/programStatus.ts``). Keep the two mappings
+aligned when a state changes: Herdr has no ``done`` state, so the end of a turn
+is ``idle`` there and ``done`` on the terminal, while everything else
+(``working`` / ``blocked``) is identical.
 """
 
 from typing import Any, Optional

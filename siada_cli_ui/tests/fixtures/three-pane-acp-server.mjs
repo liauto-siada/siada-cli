@@ -136,10 +136,12 @@ function handle(frame) {
       metadata: { chunkType: 'process', isStreaming: false, streamEnd: true } });
     ready();
   } else if (prompt === '/model') {
-    notify('ui/showModelSelector', { models: ['synthetic', 'synthetic-fast'], currentModel: 'synthetic' });
+    notify('ui/showModelSelector', { models: ['synthetic', 'synthetic-fast'], currentModel: activeModel });
     ready();
   } else if (prompt.startsWith('/model ')) {
-    activeModel = prompt.slice(7); banner(); ready();
+    activeModel = prompt.slice(7);
+    notify('ui/modelChanged', { model: activeModel, contextMax: activeModel === 'synthetic-fast' ? 600_000 : 1_000_000 });
+    ready();
   } else if (prompt === '/effort') {
     notify('ui/showEffortSelector', { model: activeModel, efforts: ['low', 'medium', 'high'], current: activeEffort });
     ready();
@@ -189,6 +191,10 @@ function handle(frame) {
     ready();
   } else if (prompt.startsWith('/btw ')) {
     notify('ui/showSideQuestion', { question: prompt.slice(5), answer: 'Wire side question reply.' });
+  } else if (prompt === '/fixture context-usage') {
+    lifecycle({ type: 'token_usage', context_size: 36_653, context_max: 1_000_000,
+      message: '36,653 / 1,000,000 tokens' });
+    ready();
   } else if (prompt === '/fixture input') {
     pendingInput = 'confirmation';
     update({ reason: 'interactive_input_request', content: 'Wire confirmation: enter yes',

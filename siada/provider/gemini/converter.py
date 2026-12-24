@@ -13,6 +13,10 @@ from agents.tool import FunctionTool, Tool
 from google.genai import types
 from siada.provider.gemini.replay import MISSING_SIGNATURE_BYPASS, decode_replay, imported_tool_item, legacy_item_parts, replay_data
 from siada.provider.gemini.routing import wire_model_name
+from siada.support.message_classifier import is_hidden_runtime_text
+
+
+_TEXT_FIELDS = {"input_text": "text", "output_text": "text", "text": "text", "refusal": "refusal"}
 
 
 def _item_dict(item: Any) -> dict[str, Any]:
@@ -21,14 +25,52 @@ def _item_dict(item: Any) -> dict[str, Any]:
     return item.model_dump(mode="json", exclude_unset=True)
 
 
+def project_history_instruction(item: dict[str, Any]) -> dict[str, Any]:
+    """Tag in-band instructions for Gemini without changing stored history or existing reminders."""
+    role = item.get("role")
+    if role not in {"system", "developer"} or item.get("type") not in {None, "message"}:
+        return item
+
+    content = item.get("content")
+    opening = f'<system-reminder source="siada.runtime.{role}">\n'
+    closing = "\n</system-reminder>"
+    if isinstance(content, str):
+        if content.strip() and not is_hidden_runtime_text(content):
+            content = opening + content + closing
+    elif isinstance(content, list):
+        content = list(content)
+        run: list[tuple[int, str]] = []
+
+        def wrap_text_run() -> None:
+            # One envelope can span several text parts; media and existing reminders separate runs.
+            if not run:
+                return
+            text = "".join(content[index][key] for index, key in run)
+            if text.strip() and not is_hidden_runtime_text(text):
+                first, first_key = run[0]
+                last, last_key = run[-1]
+                content[first] = {**content[first], first_key: opening + content[first][first_key]}
+                content[last] = {**content[last], last_key: content[last][last_key] + closing}
+            run.clear()
+
+        for index, part in enumerate(content):
+            key = _TEXT_FIELDS.get(part.get("type")) if isinstance(part, dict) else None
+            if key and isinstance(part.get(key), str) and not is_hidden_runtime_text(part[key]):
+                run.append((index, key))
+            else:
+                wrap_text_run()
+        wrap_text_run()
+    return {**item, "role": "user", "content": content}
+
+
 def _parts(content: Any) -> list[types.Part]:
     if isinstance(content, str):
         return [types.Part(text=content)]
     result = []
     for part in content or []:
         kind = part.get("type")
-        if kind in {"input_text", "output_text", "text"}:
-            result.append(types.Part(text=part["text"]))
+        if kind in _TEXT_FIELDS:
+            result.append(types.Part(text=part[_TEXT_FIELDS[kind]]))
         elif kind in {"input_image", "image_url"}:
             url = part.get("image_url")
             url = url.get("url") if isinstance(url, dict) else url
@@ -44,8 +86,6 @@ def _parts(content: Any) -> list[types.Part]:
                 if not mime_type or not mime_type.startswith("image/"):
                     raise UserError("Gemini image URI needs a recognizable image extension; otherwise use a typed data URL.")
                 result.append(types.Part.from_uri(file_uri=url, mime_type=mime_type))
-        elif kind == "refusal":
-            result.append(types.Part(text=part["refusal"]))
         else:
             raise UserError("This input content type is not supported by the native Gemini model.")
     return result
@@ -181,15 +221,14 @@ def _native_replay_groups(
     return native_groups
 
 
-def items_to_contents(items: str | list[Any], origin: dict[str, str]) -> tuple[list[types.Content], list[types.Part]]:
+def items_to_contents(items: str | list[Any], origin: dict[str, str]) -> list[types.Content]:
     if isinstance(items, str):
-        return [types.Content(role="user", parts=[types.Part(text=items)])], []
+        return [types.Content(role="user", parts=[types.Part(text=items)])]
     inputs = [imported_tool_item(_item_dict(item)) for item in items]
     payloads = [decode_replay(item) for item in inputs]
     native_groups = _native_replay_groups(inputs, payloads, origin)
 
     contents: list[types.Content] = []
-    instructions: list[types.Part] = []
     pending: dict[str, types.FunctionCall] = {}
     results: dict[str, types.Part] = {}
     imported_parts: list[types.Part] = []
@@ -244,19 +283,18 @@ def items_to_contents(items: str | list[Any], origin: dict[str, str]) -> tuple[l
                 flush_results()
             continue
         elif kind in {None, "message"} and item.get("role") in {"system", "developer", "user", "assistant"}:
+            item = project_history_instruction(item)
+            role = item["role"]
             parts = _parts(item.get("content"))
-            if imported_parts and len(results) < len(pending) and item["role"] == "assistant":
+            if imported_parts and len(results) < len(pending) and role == "assistant":
                 imported_parts.extend(parts)
                 continue
             flush_results()
-            if item["role"] in {"system", "developer"}:
-                instructions.extend(parts)
-            else:
-                contents.append(types.Content(role="model" if item["role"] == "assistant" else "user", parts=parts))
+            contents.append(types.Content(role="model" if role == "assistant" else role, parts=parts))
         else:
             raise UserError("This history item is not supported by the native Gemini model.")
     flush_results()
-    return contents, instructions
+    return contents
 
 
 def function_declarations(tools: list[Tool], handoffs: list[Handoff]) -> list[types.FunctionDeclaration]:
@@ -271,7 +309,7 @@ def function_declarations(tools: list[Tool], handoffs: list[Handoff]) -> list[ty
 
 
 def build_config(settings: ModelSettings, tools: list[Tool], handoffs: list[Handoff], output_schema: AgentOutputSchemaBase | None,
-                 instructions: str | None, extra_instructions: list[types.Part], model: str) -> types.GenerateContentConfig:
+                 instructions: str | None, model: str) -> types.GenerateContentConfig:
     extra = copy.deepcopy(settings.extra_body or {})
     extra.update(copy.deepcopy(settings.extra_args or {}))
     timeout = extra.pop("timeout", settings.timeout)
@@ -288,9 +326,8 @@ def build_config(settings: ModelSettings, tools: list[Tool], handoffs: list[Hand
     config.candidate_count = 1
     config.http_options = types.HttpOptions(headers=dict(settings.extra_headers or {}), timeout=int(timeout * 1000) if timeout else None,
                                            retry_options=types.HttpRetryOptions(attempts=1))
-    system_parts = ([types.Part(text=instructions)] if instructions else []) + extra_instructions
-    if system_parts:
-        config.system_instruction = types.Content(parts=system_parts)
+    if instructions:
+        config.system_instruction = types.Content(parts=[types.Part(text=instructions)])
     for source, target in (("temperature", "temperature"), ("top_p", "top_p"), ("max_tokens", "max_output_tokens"),
                            ("frequency_penalty", "frequency_penalty"), ("presence_penalty", "presence_penalty")):
         value = getattr(settings, source)

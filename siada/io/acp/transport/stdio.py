@@ -8,13 +8,13 @@ Used for process-to-process communication (e.g., with siada-cli-ui).
 import sys
 import asyncio
 import json
-import traceback
-import threading
+from concurrent.futures import Future
 from typing import Optional
 from siada.io.acp.message_builder import ACPMessage
 from .base import ACPTransport, ConnectionError, SendError, ReceiveError
 from siada.foundation.logging import logger
 from siada.foundation.log_context import log_fields
+from .ordered_writer import OrderedWriter
 
 
 class StdioTransport(ACPTransport):
@@ -75,16 +75,15 @@ class StdioTransport(ACPTransport):
         self._reader: Optional[asyncio.StreamReader] = None
         self._writer: Optional[asyncio.StreamWriter] = None
         self._read_buffer = ""
-        self._write_lock = threading.Lock()  # Lock for synchronized writes
+        self._output = OrderedWriter(self._stdout.buffer)
 
     async def connect(self) -> None:
         """
-        Connect stdio streams (sync-only mode)
+        Connect stdio streams with a loop-independent output worker.
         
         Marks the transport as connected without setting up async pipe readers/writers.
         
-        All message sending uses send_sync() which writes directly to stdout.buffer,
-        and stdin reading is done synchronously in io.py's get_input().
+        Output is serialized by one worker, and stdin is read in io.py.
         Therefore async pipe registration (connect_read_pipe/connect_write_pipe) is
         unnecessary and can cause issues:
         - On Windows: ProactorEventLoop's IOCP fails with pipe handles
@@ -99,7 +98,7 @@ class StdioTransport(ACPTransport):
             raise ConnectionError("Already connected")
         
         self.is_connected = True
-        logger.debug("[StdioTransport] Connected in sync-only mode (async pipe registration skipped)")
+        logger.debug("[StdioTransport] Connected with ordered output")
     
     async def disconnect(self) -> None:
         """
@@ -112,6 +111,10 @@ class StdioTransport(ACPTransport):
         
         # Stop receive loop if running
         await self.stop_receive_loop()
+        try:
+            await asyncio.to_thread(self._output.close)
+        finally:
+            self.is_connected = False
         
         # Close writer
         if self._writer:
@@ -126,18 +129,11 @@ class StdioTransport(ACPTransport):
         self.is_connected = False
     
     def send_sync(self, message: ACPMessage) -> None:
-        """
-        Send an ACP message to stdout synchronously.
+        """Wait for delivery from a synchronous caller outside the event loop."""
+        self.enqueue(message, coalesce=False).result()
 
-        Use a direct synchronous write to avoid asyncio event loop issues.
-        This method is thread-safe and can be called from any thread.
-
-        Args:
-            message: ACPMessage to send
-        
-        Raises:
-            SendError: If send fails
-        """
+    def enqueue(self, message: ACPMessage, *, coalesce: bool = True) -> Future[None]:
+        """Queue a notification without waiting for stdout capacity."""
         try:
             # Convert message to JSON
             payload = dict(message.to_dict())
@@ -152,31 +148,27 @@ class StdioTransport(ACPTransport):
             # Using \x1E (Record Separator) as delimiter to avoid conflicts with content
             data = ('\x1E' + json_str + '\n').encode('utf-8')
 
-            # Use lock to ensure thread-safe writes
-            with self._write_lock:
-                # Write directly to stdout buffer
-                self._stdout.buffer.write(data)
-                self._stdout.buffer.flush()
-
-            logger.debug("[STDIO SEND SYNC] method=%s bytes=%d", message.method, len(data))
+            params = payload.get("params") or {}
+            key = None
+            if coalesce and message.method == "context/agentSnapshot":
+                key = (message.method, params.get("rootId"), params.get("agent_id"))
+            elif coalesce and message.method in {"context/agentEntry", "context/subAgentMessage"}:
+                entry = params.get("entry") or {}
+                if entry.get("id") and entry.get("isComplete") is False:
+                    key = (message.method, params.get("rootId"), params.get("agentId", params.get("id")), entry["id"])
+            return self._output.submit(
+                data, key=key, priority=message.method == "context/agentResponse",
+            )
 
         except Exception as e:
             raise SendError(f"Failed to send message: {e}") from e
     
     async def send(self, message: ACPMessage) -> None:
-        """
-        Send an ACP message to stdout
-
-        Use synchronous writes to avoid cross-thread event loop issues.
-
-        Args:
-            message: ACPMessage to send
-
-        Raises:
-            SendError: If send fails
-        """
-        # Use synchronous method directly to avoid asyncio event loop issues
-        self.send_sync(message)
+        """Await ordered delivery without blocking the event loop."""
+        delivery = asyncio.wrap_future(self.enqueue(message, coalesce=False))
+        # Cancellation relinquishes the wait, not an already admitted frame.
+        delivery.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        await asyncio.shield(delivery)
 
     async def receive(self) -> Optional[ACPMessage]:
         """

@@ -6,15 +6,19 @@ describe('backend-approved command execution policy', () => {
     slashCommandService.updateCommandsFromBackend([
       { name: 'status', description: '', execution_mode: 'immediate' },
       { name: 'help', description: '', execution_mode: 'immediate' },
+      { name: 'diff', description: '', execution_mode: 'immediate' },
       { name: 'clear', description: '' },
       { name: 'statusbar', description: '' },
     ]);
     expect(slashCommandService.isImmediateCommand(' /status ')).toBe(true);
     expect(slashCommandService.isImmediateCommand('/help')).toBe(true);
+    expect(slashCommandService.isImmediateCommand('/diff')).toBe(true);
+    expect(slashCommandService.isImmediateCommand('/diff unexpected')).toBe(true);
     for (const text of ['/stat', '/statusbar', '/clear', '!status', 'plain text']) {
       expect(slashCommandService.isImmediateCommand(text)).toBe(false);
     }
     slashCommandService.updateCommandsFromBackend([{ name: 'status', description: '' }]);
     expect(slashCommandService.isImmediateCommand('/status')).toBe(false);
+    expect(slashCommandService.isImmediateCommand('/diff')).toBe(false);
   });
 });

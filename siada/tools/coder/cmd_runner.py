@@ -6,8 +6,11 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
+import uuid
 from functools import lru_cache
 from io import BytesIO
+from typing import Any, Callable
 
 import pexpect
 import psutil
@@ -78,7 +81,27 @@ def _kill_command_tree(process):
 # When Ctrl+C is caught by the main thread (in conversation_turn.py),
 # it sets this event to signal the dedicated loop thread to stop
 # blocking on select.select() in _poll_stdin_with_timeout_check.
-_cancel_event = threading.Event()
+_legacy_cancel_event = threading.Event()
+
+
+class _CancelEvent:
+    def is_set(self):
+        from siada.services.command_scope import current_command_scope
+        scope = current_command_scope.get()
+        return (scope.event if scope is not None else _legacy_cancel_event).is_set()
+
+    def clear(self):
+        from siada.services.command_scope import current_command_scope
+        if current_command_scope.get() is None:
+            _legacy_cancel_event.clear()
+
+    def set(self):
+        from siada.services.command_scope import current_command_scope
+        scope = current_command_scope.get()
+        (scope.event if scope is not None else _legacy_cancel_event).set()
+
+
+_cancel_event = _CancelEvent()
 
 # Global reference to the current pexpect child process.
 # Used by cancel_current_command() to kill the process from outside.
@@ -86,7 +109,101 @@ _current_child_process = None
 _current_child_lock = threading.Lock()
 
 
-def cancel_current_command():
+# Only process creation is serialized; running commands never hold this lock.
+_pty_spawn_lock = threading.Lock()
+_PTY_SPAWN_POLL_INTERVAL = 0.05
+
+
+class _PtySpawnAborted(Exception):
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(reason)
+
+
+@lru_cache(maxsize=1)
+def _pty_backend_versions() -> tuple[str, str, str]:
+    from importlib.metadata import PackageNotFoundError, version
+
+    versions = []
+    for package in ("filelock", "pexpect", "ptyprocess"):
+        try:
+            versions.append(version(package))
+        except PackageNotFoundError:
+            versions.append("unavailable")
+    return tuple(versions)
+
+
+def _spawn_pty(
+    command: str,
+    *,
+    deadline: float,
+    cancel_check: Callable[[], bool],
+    args: list[str] | None = None,
+    cwd: str | None = None,
+    env: dict[str, str] | None = None,
+    timeout: float = 30,
+) -> Any:
+    """Admit one PTY startup without holding the gate during command execution."""
+    spawn_id = uuid.uuid4().hex[:12]
+    wait_started = time.monotonic()
+
+    def check_admission() -> None:
+        reason = "cancelled" if cancel_check() else (
+            "timeout" if time.monotonic() >= deadline else None
+        )
+        if reason is not None:
+            logger.warning(
+                "[run_cmd][pty-spawn] id=%s stage=aborted reason=%s wait_ms=%.1f",
+                spawn_id, reason, (time.monotonic() - wait_started) * 1000,
+            )
+            raise _PtySpawnAborted(reason)
+
+    check_admission()
+    acquired = _pty_spawn_lock.acquire(blocking=False)
+    if not acquired:
+        logger.info("[run_cmd][pty-spawn] id=%s stage=waiting", spawn_id)
+    while not acquired:
+        check_admission()
+        remaining = max(0, deadline - time.monotonic())
+        acquired = _pty_spawn_lock.acquire(
+            timeout=min(_PTY_SPAWN_POLL_INTERVAL, remaining),
+        )
+
+    try:
+        check_admission()
+        filelock_version, pexpect_version, ptyprocess_version = _pty_backend_versions()
+        spawn_started = time.monotonic()
+        wait_ms = (spawn_started - wait_started) * 1000
+        logger.info(
+            "[run_cmd][pty-spawn] id=%s stage=starting wait_ms=%.1f "
+            "platform=%s filelock=%s pexpect=%s ptyprocess=%s",
+            spawn_id, wait_ms, platform.system(), filelock_version,
+            pexpect_version, ptyprocess_version,
+        )
+        check_admission()
+        try:
+            child = pexpect.spawn(
+                command, args=args or [], encoding="utf-8", cwd=cwd,
+                timeout=timeout, env=env,
+            )
+        except Exception as error:
+            logger.exception(
+                "[run_cmd][pty-spawn] id=%s stage=failed exception_type=%s spawn_ms=%.1f",
+                spawn_id, type(error).__name__,
+                (time.monotonic() - spawn_started) * 1000,
+            )
+            raise
+    finally:
+        _pty_spawn_lock.release()
+
+    logger.info(
+        "[run_cmd][pty-spawn] id=%s stage=started pid=%s wait_ms=%.1f spawn_ms=%.1f",
+        spawn_id, child.pid, wait_ms, (time.monotonic() - spawn_started) * 1000,
+    )
+    return child
+
+
+def cancel_current_command(scope=None):
     """
     Cancel the currently running interactive command from outside.
     
@@ -96,6 +213,11 @@ def cancel_current_command():
     
     This function is thread-safe and can be called from any thread.
     """
+    from siada.services.command_scope import current_command_scope
+    scope = scope or current_command_scope.get()
+    if scope is not None:
+        scope.cancel()
+        return
     logger.info("[cancel_current_command] Setting cancel event and killing child process")
     
     # 1. Set the cancel event to unblock _poll_stdin_with_timeout_check
@@ -364,6 +486,10 @@ def _run_subprocess_core(
             env=make_user_shell_env(),
             **_popen_kwargs,
         )
+        from siada.services.command_scope import current_command_scope
+        command_scope = current_command_scope.get()
+        if command_scope is not None:
+            command_scope.add(process)
 
         import codecs as _codecs
         import queue
@@ -410,13 +536,9 @@ def _run_subprocess_core(
                 # the pipe write end open forever.
                 if process_exited_at is None:
                     if time.time() - start_time > effective_timeout:
-                        try:
-                            from siada.io.io import InputOutput
-                            io = InputOutput.get_instance()
-                            if io:
-                                io.print_error("_run_subprocess_core timed out, killing process...")
-                        except Exception:
-                            pass
+                        # Report failure through the tool result below. Global IO
+                        # bypasses agent routing and leaks child errors to the
+                        # main session.
                         # Kill the whole process tree, not just the direct child.
                         # Grandchildren (e.g. where.exe/node.exe spawned by the
                         # shell) inherit the stdout pipe write handle; if they
@@ -437,13 +559,6 @@ def _run_subprocess_core(
                         # exits — don't wait for it; the finally-block guard
                         # skips the pipe close in that case.
                         reader_thread.join(timeout=1)
-                        try:
-                            from siada.io.io import InputOutput
-                            io = InputOutput.get_instance()
-                            if io:
-                                io.print_error("_run_subprocess_core timed out, killing process success.")
-                        except Exception:
-                            pass
                         return 1, f"Command timed out after {effective_timeout} seconds"
 
                     if process.poll() is not None:
@@ -474,6 +589,8 @@ def _run_subprocess_core(
             process.wait()
             return process.returncode, "".join(output)
         finally:
+            if command_scope is not None:
+                command_scope.remove(process)
             # Ensure the process and its streams are properly closed
             try:
                 # Never close the pipe while the reader thread may still be
@@ -722,6 +839,7 @@ def run_cmd_pexpect_acp(command, verbose=False, cwd=None, timeout=None):
     interrupted = False  # Track if user pressed Ctrl+C
     output_truncated = False
     effective_timeout = timeout if timeout and timeout > 0 else COMMAND_TIMEOUT
+    deadline = time.monotonic() + effective_timeout
 
     def timeout_callback():
         nonlocal timed_out
@@ -779,10 +897,6 @@ def run_cmd_pexpect_acp(command, verbose=False, cwd=None, timeout=None):
         # This ensures a previous Ctrl+C doesn't affect the new command.
         _cancel_event.clear()
         
-        # Start timeout timer
-        timer = threading.Timer(effective_timeout, timeout_callback)
-        timer.start()
-
         # Use the SHELL environment variable
         shell = os.environ.get("SHELL", "/bin/sh")
         if verbose:
@@ -791,16 +905,36 @@ def run_cmd_pexpect_acp(command, verbose=False, cwd=None, timeout=None):
         # Spawn the command
         no_pager_env = make_user_shell_env()
         if os.path.exists(shell):
-            child = pexpect.spawn(shell, args=["-c", _shield_from_hangup(command)], encoding="utf-8", cwd=cwd, timeout=1, env=no_pager_env)
+            child = _spawn_pty(
+                shell, args=["-c", _shield_from_hangup(command)], cwd=cwd,
+                timeout=1, env=no_pager_env, deadline=deadline,
+                cancel_check=_cancel_event.is_set,
+            )
         else:
-            child = pexpect.spawn(command, encoding="utf-8", cwd=cwd, timeout=1, env=no_pager_env)
+            child = _spawn_pty(
+                command, cwd=cwd, timeout=1, env=no_pager_env,
+                deadline=deadline, cancel_check=_cancel_event.is_set,
+            )
         
         child.delaybeforesend = None
         
         # Register the child process globally so cancel_current_command() can kill it
         global _current_child_process
+        from siada.services.command_scope import current_command_scope
+        command_scope = current_command_scope.get()
         with _current_child_lock:
-            _current_child_process = child
+            if command_scope is None:
+                _current_child_process = child
+            else:
+                command_scope.add(child)
+
+        # Admission uses the same budget, but queued commands have no child to kill.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timeout_callback()
+        else:
+            timer = threading.Timer(remaining, timeout_callback)
+            timer.start()
 
         # Compile patterns for matching
         compiled_patterns = [re.compile(p, re.IGNORECASE) for p in INTERACTIVE_PATTERNS]
@@ -1004,6 +1138,7 @@ def run_cmd_pexpect_acp(command, verbose=False, cwd=None, timeout=None):
             return 1, "Command interrupted by user (Ctrl+C)"
         
         exit_status = child.exitstatus if child.exitstatus is not None else 1
+        logger.info("[run_cmd][pty] stage=completed pid=%s exit_code=%s", child.pid, exit_status)
         return exit_status, "".join(output_chunks)
 
     except KeyboardInterrupt:
@@ -1031,6 +1166,10 @@ def run_cmd_pexpect_acp(command, verbose=False, cwd=None, timeout=None):
         except:
             pass
         raise  # Re-raise to let conversation_turn handle it
+    except _PtySpawnAborted as error:
+        if error.reason == "timeout":
+            return 1, f"Command timed out after {effective_timeout} seconds"
+        return 1, "Command interrupted by user (Ctrl+C)"
     except (pexpect.ExceptionPexpect, TypeError, ValueError) as e:
         if timed_out:
             return 1, f"Command timed out after {effective_timeout} seconds"
@@ -1040,9 +1179,19 @@ def run_cmd_pexpect_acp(command, verbose=False, cwd=None, timeout=None):
     finally:
         # Clean up global child process reference
         with _current_child_lock:
-            _current_child_process = None
+            from siada.services.command_scope import current_command_scope
+            command_scope = current_command_scope.get()
+            if command_scope is None and child is not None and _current_child_process is child:
+                _current_child_process = None
+            elif command_scope is not None and child is not None:
+                command_scope.remove(child)
         if timer:
             timer.cancel()
+        if child is not None and not child.closed:
+            try:
+                child.close(force=True)
+            except Exception:
+                logger.exception("[run_cmd][pty-spawn] stage=cleanup_failed pid=%s", child.pid)
 
 
 def run_cmd_pexpect(command, verbose=False, cwd=None, timeout=None):
@@ -1065,6 +1214,7 @@ def run_cmd_pexpect(command, verbose=False, cwd=None, timeout=None):
     timed_out = False  # Flag to track if command timed out
     output_truncated = False  # Flag to track if output was truncated
     effective_timeout = timeout if timeout and timeout > 0 else COMMAND_TIMEOUT
+    deadline = time.monotonic() + effective_timeout
 
     def output_callback(b):
         nonlocal output_truncated
@@ -1099,9 +1249,7 @@ def run_cmd_pexpect(command, verbose=False, cwd=None, timeout=None):
                 pass  # Process might already be dead
 
     try:
-        # Start timeout timer
-        timer = threading.Timer(effective_timeout, timeout_callback)
-        timer.start()
+        _cancel_event.clear()
 
         # Use the SHELL environment variable, falling back to /bin/sh if not set
         shell = os.environ.get("SHELL", "/bin/sh")
@@ -1133,17 +1281,35 @@ def run_cmd_pexpect(command, verbose=False, cwd=None, timeout=None):
                 # Use -i for aliases, functions, and version managers (slower but necessary)
                 if verbose:
                     print("Running pexpect.spawn with interactive shell (-i):", shell)
-                child = pexpect.spawn(shell, args=["-i", "-c", _shield_from_hangup(command)], encoding="utf-8", cwd=cwd, env=no_pager_env)
+                child = _spawn_pty(
+                    shell, args=["-i", "-c", _shield_from_hangup(command)],
+                    cwd=cwd, env=no_pager_env, deadline=deadline,
+                    cancel_check=_cancel_event.is_set,
+                )
             else:
                 if verbose:
                     print("Running pexpect.spawn with non-interactive shell (-c):", shell)
-                child = pexpect.spawn(shell, args=["-c", _shield_from_hangup(command)], encoding="utf-8", cwd=cwd, env=no_pager_env)
+                child = _spawn_pty(
+                    shell, args=["-c", _shield_from_hangup(command)],
+                    cwd=cwd, env=no_pager_env, deadline=deadline,
+                    cancel_check=_cancel_event.is_set,
+                )
         else:
             # Fall back to spawning the command directly
             if verbose:
                 print("Running pexpect.spawn without shell.")
-            child = pexpect.spawn(command, encoding="utf-8", cwd=cwd, env=no_pager_env)
+            child = _spawn_pty(
+                command, cwd=cwd, env=no_pager_env, deadline=deadline,
+                cancel_check=_cancel_event.is_set,
+            )
         child.delaybeforesend = None
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timeout_callback()
+        else:
+            timer = threading.Timer(remaining, timeout_callback)
+            timer.start()
 
         # Transfer control to the user, capturing output
         child.interact(output_filter=output_callback)
@@ -1155,8 +1321,13 @@ def run_cmd_pexpect(command, verbose=False, cwd=None, timeout=None):
         if timed_out:
             return 1, f"Command timed out after {effective_timeout} seconds"
         
+        logger.info("[run_cmd][pty] stage=completed pid=%s exit_code=%s", child.pid, child.exitstatus)
         return child.exitstatus, output.getvalue().decode("utf-8", errors="replace")
 
+    except _PtySpawnAborted as error:
+        if error.reason == "timeout":
+            return 1, f"Command timed out after {effective_timeout} seconds"
+        return 1, "Command interrupted by user (Ctrl+C)"
     except (pexpect.ExceptionPexpect, TypeError, ValueError) as e:
         if timed_out:
             return 1, f"Command timed out after {effective_timeout} seconds"
@@ -1166,3 +1337,8 @@ def run_cmd_pexpect(command, verbose=False, cwd=None, timeout=None):
         # Ensure timer is cancelled
         if timer:
             timer.cancel()
+        if child is not None and not child.closed:
+            try:
+                child.close(force=True)
+            except Exception:
+                logger.exception("[run_cmd][pty-spawn] stage=cleanup_failed pid=%s", child.pid)

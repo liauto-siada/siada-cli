@@ -70,7 +70,7 @@ def _turn():
     turn = ConversationTurn.__new__(ConversationTurn)
     turn.config = SimpleNamespace(io=SimpleNamespace(acp_enabled=True, pretty=False),
                                   llm_config=SimpleNamespace(model_name="synthetic-model"))
-    turn.session = SimpleNamespace(spinner=None, state=SimpleNamespace(spinner=None, usage=None))
+    turn.session = SimpleNamespace(state=SimpleNamespace(usage=None))
     turn._message_counter = 0
     turn._current_message_id = None
     turn._stream_start_id = None

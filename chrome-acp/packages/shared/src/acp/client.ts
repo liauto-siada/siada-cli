@@ -780,16 +780,35 @@ export class ACPClient {
         this.onPermissionRequest?.(response.payload);
         break;
 
-      case "model_changed":
+      case "model_options": {
+        if (response.payload.sessionId !== this.sessionId) break;
+        const options = modelStateFromConfigOptions(response.payload.configOptions);
+        if (options) {
+          this._modelState = options.state;
+          this._modelConfigId = options.configId;
+          this.onModelStateChanged?.(this._modelState);
+        }
+        break;
+      }
+
+      case "model_changed": {
+        const { sessionId, configOptions, modelId } = response.payload;
+        if (sessionId && sessionId !== this.sessionId) break;
         console.log("[ACPClient] Model changed:", response.payload.modelId);
-        if (this._modelState) {
+        const options = modelStateFromConfigOptions(configOptions);
+        if (options) {
+          this._modelState = options.state;
+          this._modelConfigId = options.configId;
+          this.onModelStateChanged?.(this._modelState);
+        } else if (this._modelState) {
           this._modelState = {
             ...this._modelState,
-            currentModelId: response.payload.modelId,
+            currentModelId: modelId,
           };
         }
-        this.onModelChanged?.(response.payload.modelId);
+        this.onModelChanged?.(modelId);
         break;
+      }
 
       case "browser_tool_call":
         this.handleBrowserToolCall(response.callId, response.params);
@@ -980,6 +999,11 @@ export class ACPClient {
   cancel(): void {
     this.send({ type: "cancel" });
     this.emitTurn({ kind: "cancel-requested", ...(this.activePrompt ?? {}) });
+  }
+
+  refreshModelOptions(): void {
+    if (!this.sessionId || !this._modelConfigId || this.ws?.readyState !== WebSocket.OPEN) return;
+    this.send({ type: "refresh_model_options", payload: { sessionId: this.sessionId } });
   }
 
   /**

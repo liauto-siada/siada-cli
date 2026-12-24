@@ -16,6 +16,7 @@ from openai import AsyncOpenAI
 from openai.types.responses import Response
 
 from siada.foundation.logging import logger
+from siada.provider.responses.cache_diagnostics import install_http_diagnostics
 from siada.provider.responses.transport import ResponsesTransport
 from siada.provider.lifecycle import EventLoopOwnership
 from siada.provider.request_config import get_default_credentials, has_request_credentials
@@ -120,6 +121,7 @@ class DefaultResponsesTransport(ResponsesTransport):
     async def create(self, **params) -> tuple[Response, Dict[str, Any]]:
         request_params, extra_headers = self._prepare_params("create", params)
         client = self._get_client()
+        install_http_diagnostics(client)
         try:
             response = await client.responses.create(**request_params, extra_headers=extra_headers)
             return response, request_params
@@ -131,6 +133,7 @@ class DefaultResponsesTransport(ResponsesTransport):
         request_params, extra_headers = self._prepare_params("create_stream", params)
         request_params["stream"] = True
         client = self._get_client()
+        install_http_diagnostics(client)
         try:
             stream = await client.responses.create(**request_params, extra_headers=extra_headers)
             return stream, request_params

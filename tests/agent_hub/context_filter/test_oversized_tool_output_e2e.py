@@ -136,7 +136,7 @@ async def _run_chain(items, tmp_root: Path):
     data.agent.tools = None
     data.context = ctx
 
-    async def _fake_summarize(self, model_run_config, history_to_compact):
+    async def _fake_summarize(self, model_run_config, history_to_compact, **kwargs):
         return "SUMMARY: stubbed"
 
     with patch.object(

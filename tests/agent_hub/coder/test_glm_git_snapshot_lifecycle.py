@@ -3,7 +3,7 @@
 - CodeGenAgent merges one snapshot into the turn's user content only when
   the effective history has none; later turns and all model families reuse it.
 - Compaction (passive and /compact) replaces older copies with exactly one
-  fresh snapshot, and the compaction header keeps the original request.
+  fresh snapshot; the original request is eligible for summary replacement.
 - The snapshot never shows up as a chat bubble or as the session title.
 Git itself is mocked here; tests/services/test_git_snapshot.py covers it.
 """
@@ -437,21 +437,19 @@ def test_switch_off_prevents_compaction_refresh(monkeypatch, _fake_git):
     _fake_git.assert_not_called()
 
 
-def test_compaction_header_keeps_first_user_message_with_merged_snapshot():
+def test_compaction_replaces_first_user_message_with_merged_snapshot():
     human = {"role": "user", "content": "original task"}
     reply = {"type": "message", "role": "assistant", "id": "msg_1", "status": "completed",
              "content": [{"type": "output_text", "text": "ok", "annotations": []}]}
     merged_human = git_snapshot.merge_git_snapshot_into_input("original task", _OLD)[0]
     later = {"role": "user", "content": "later"}
 
-    assert CompactionStrategy.try_get_first_user_assistant_pair(
-        [human, reply, later]
-    ) == [human, reply]
-    assert CompactionStrategy.try_get_first_user_assistant_pair(
-        [merged_human, reply, later]
-    ) == [merged_human, reply]
-    assert CompactionStrategy.try_get_first_user_assistant_pair(
-        [merged_human, later]
+    for opening in (human, merged_human):
+        assert CompactionStrategy._history_to_replace(
+            [opening, reply, later], [later],
+        ) == [opening, reply]
+    assert CompactionStrategy._history_to_replace(
+        [merged_human, later], [later],
     ) == [merged_human]
 
 

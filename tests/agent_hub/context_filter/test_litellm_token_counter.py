@@ -535,8 +535,9 @@ class TestCalculateFixedOverhead:
         assert overhead > 0
 
     def test_tools_only(self):
-        """Overhead with only tools should be positive and match litellm delta."""
+        """Overhead with only tools includes the shared estimation margin."""
         from siada.agent_hub.context_filter.compaction_strategy import CompactionStrategy
+        from siada.agent_hub.context_filter.utils import calculate_tokens
 
         ctx = self._make_mock_context()
         tools = [
@@ -550,6 +551,8 @@ class TestCalculateFixedOverhead:
 
         print(f"\nTools-only overhead: {overhead}")
         assert overhead > 0
+        probe = [{"role": "user", "content": "x"}]
+        assert overhead == calculate_tokens("claude-4-sonnet", probe, tools=tools) - calculate_tokens("claude-4-sonnet", probe)
 
     def test_both_instructions_and_tools(self):
         """Overhead with both should be > instructions alone and > tools alone."""

@@ -4,7 +4,6 @@ from siada.foundation.code_agent_context import CodeAgentContext
 from siada.agent_hub.hooks.agent_processors.context_track_processor import ContextTrackProcessor
 from siada.agent_hub.hooks.processors.agent_name_processor import AgentNameProcessor
 from siada.agent_hub.hooks.processors.herdr_state_processor import HerdrStateProcessor
-from siada.agent_hub.hooks.processors.llm_spinner_processor import LLMSpinnerProcessor
 from siada.agent_hub.hooks.processors.cache_status_processor import CacheStatusProcessor
 from siada.agent_hub.hooks.processors.todo_reminder_processor import TodoReminderProcessor
 
@@ -35,19 +34,17 @@ class SiadaAgentHooks(AgentHooks):
             # Default processors
             self.processors = [
                 ContextTrackProcessor(),
-                LLMSpinnerProcessor(),  # Add spinner for LLM calls
                 CacheStatusProcessor(),  # Send cache hit-rate + cost data to frontend
                 # Scope AGENT_NAME to each LLM call so server-side analytics
                 # always see the agent that actually issued the request, and
                 # the value never leaks to unrelated code running on the same
                 # asyncio task after the agent returns.
                 AgentNameProcessor(),
-                # Nudge models prone to looping on an unchanged tool call
-                # (currently the deepseek-v4-flash family) to change course.
+                # Retain periodic DeepSeek reminders for legacy non-coding agents
+                # and replay uncommitted items; the main coding agent skips new ones.
                 ModelHallucinationSuppressionProcessor(),
                 # Event-triggered hidden user reminder after three equivalent
-                # sequential tool calls (main coding agent, GLM-5.3 and later
-                # only); persisted on_llm_end once the call succeeded.
+                # sequential tool calls (main coding agent, GLM-5.2+ and DeepSeek).
                 RepeatedToolReminderProcessor(),
                 # Injects the hidden todo reminder into the real per-call
                 # input on_llm_start, then persists it into

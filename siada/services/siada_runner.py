@@ -5,18 +5,19 @@ import time
 from siada.foundation.context import set_context_var, set_session_id, MODEL_PROVIDER_NAME, LLM_CONFIG, AGENT_NAME
 from siada.foundation.log_context import logged_request
 
-from siada.foundation.code_agent_context import RuntimeSource
+from siada.foundation.code_agent_context import CodeAgentContext, RuntimeSource
 from siada.session.session_models import RunningSession
 from typing import Optional, Literal, overload
 
-from agents import RunResult, RunResultStreaming, set_trace_processors, TResponseInputItem
+from agents import RunResult, RunResultStreaming, TResponseInputItem
 
 from siada.agent_hub.coder.tracing import create_detailed_logger
+from siada.agent_hub.coder.tracing.processor_dispatcher import display_scope
+from siada.foundation import eval_observer
 from siada.agent_hub.siada_agent import SiadaAgent
 from siada.foundation.constants import CHECKPOINT_INIT_TIMEOUT
 from siada.foundation.logging import logger as logging
 from siada.services.agent_loader import get_agent_class_path, import_agent_class
-from siada.support.spinner import WaitingSpinner
 from siada.provider.provider_factory import get_provider
 from agents import RunConfig
 from siada.models.model_setting_converter import ModelSettingsConverter
@@ -48,31 +49,11 @@ class SiadaRunner:
         Args:
             session: The running session object
         """
-        def stop_spinner(spinner_ref):
-            """Helper function to safely stop and cleanup spinner"""
-            if spinner_ref:
-                try:
-                    spinner_ref.stop()
-                except Exception:
-                    pass
-        
         if not session.checkpoint_tracker:
             return
 
         # Check if already initialized
         is_initialized = hasattr(session.checkpoint_tracker, '_is_initialized') and session.checkpoint_tracker._is_initialized
-
-        # Create spinner for visual feedback during checkpoint initialization
-        spinner = None
-        if (
-            session.siada_config
-            and session.siada_config.io
-            and session.siada_config.io.pretty
-        ):
-            if not is_initialized:
-                message = "Preparing checkpoint..."
-                spinner = WaitingSpinner(message, text_color="yellow")
-                spinner.start()
 
         try:
             if not is_initialized:
@@ -84,9 +65,6 @@ class SiadaRunner:
                 )
                 elapsed_time = time.time() - start_time
                 logging.debug(f"Checkpoint initialized for session {session.session_id} (took {elapsed_time:.2f}s)")
-                # Stop spinner if it was created
-                stop_spinner(spinner)
-                spinner = None
             else:
                 # we need to create snapshot because we need conform to keep the snapshot stay before the tool running
                 # todo only create snapshot when tool is write operation
@@ -102,9 +80,6 @@ class SiadaRunner:
                 elapsed_time = time.time() - start_time
                 logging.debug(f"Checkpoint snapshot created for session {session.session_id} (took {elapsed_time:.2f}s)")
         except asyncio.TimeoutError:
-            # Stop spinner if it was created
-            stop_spinner(spinner)
-            spinner = None
             # Timeout handling: disable checkpoint functionality
             session.checkpoint_tracker = None
 
@@ -116,16 +91,9 @@ class SiadaRunner:
                     f"Tip: Try running siada-cli from a subdirectory or use --no-checkpointing to disable checkpoints."
                 )
         except Exception as e:
-            # Ensure spinner is stopped
-            stop_spinner(spinner)
-            spinner = None
             # Disable checkpoint on other exceptions as well
             session.checkpoint_tracker = None
             logging.error(f"Failed to create checkpoint: {e}")
-        finally:
-            # Stop spinner if it was created
-            stop_spinner(spinner)
-            spinner = None
 
     @staticmethod
     async def build_context(
@@ -183,6 +151,12 @@ class SiadaRunner:
         else:
             context = SiadaRunner._context_cache[cache_key]
         if running_session is not None and hasattr(running_session, "state"):
+            from siada.services.agent_control import get_agent_control
+
+            # Agent controls can be the first request after resume. The tree
+            # needs the session's FileSession before any conversation turn runs.
+            context.session = running_session
+            get_agent_control(running_session.session_id).bind_root(context)
             running_session.state.agent_context = context
         return context
 
@@ -208,21 +182,12 @@ class SiadaRunner:
         return candidates[-1] if candidates else None
 
     @staticmethod
-    async def _prepare_context_for_run(
-        context,
+    def _bind_context_to_session(
+        context: CodeAgentContext,
         running_session: RunningSession,
         runtime_source: str = RuntimeSource.CLI,
-    ):
-        """
-        Prepare per-run context state before each agent execution.
-
-        This runs unconditionally on every invocation, regardless of whether
-        context was loaded from cache or built fresh.
-
-        Args:
-            context: The agent execution context.
-            running_session: The current running session.
-        """
+    ) -> None:
+        """Bind session ownership without starting a conversation turn."""
         context.session = running_session
         # Cached contexts must follow this run's session, not process arguments.
         context.interactive_mode = running_session.siada_config.interactive
@@ -235,12 +200,27 @@ class SiadaRunner:
         # subagent_persistence.py). Sub-agent contexts have this set
         # explicitly at spawn time instead (they have no live `session`).
         context.root_session_id = running_session.session_id
+
+    @staticmethod
+    async def _prepare_context_for_run(
+        context,
+        running_session: RunningSession,
+        runtime_source: str = RuntimeSource.CLI,
+    ):
+        """Prepare context on every agent run, whether cached or built fresh."""
+        SiadaRunner._bind_context_to_session(context, running_session, runtime_source)
         context.activated_skill_names = set(
             running_session.state.pending_skill_names
         )
         running_session.state.pending_skill_names.clear()
         await SiadaRunner._prepare_checkpoint_with_timeout(running_session)
+        await SiadaRunner._restore_pending_context(context, running_session)
 
+    @staticmethod
+    async def _restore_pending_context(
+        context: CodeAgentContext, running_session: RunningSession,
+    ) -> None:
+        """Apply staged recovery for both conversation turns and manual compaction."""
         # Consume pending_todos staged by ResumeService after session restore
         if running_session.state.pending_runtime_state is not None:
             from siada.services.session_runtime_state import apply_state
@@ -281,7 +261,12 @@ class SiadaRunner:
             logging.debug("[subagent] Applied recovered sub-agent resume note to context")
         from siada.services.session_runtime_state import save_context
 
+        resume_note = running_session.state.pending_session_resume_note
+        if isinstance(resume_note, str) and resume_note not in context.hook_pending_contexts:
+            context.hook_pending_contexts.append(resume_note)
         await asyncio.to_thread(save_context, context)
+        if isinstance(resume_note, str):
+            running_session.state.pending_session_resume_note = None
 
     @staticmethod
     async def _build_agent_context(
@@ -569,14 +554,9 @@ class SiadaRunner:
         elapsed = time.time() - start_time
         logging.debug(f"[Runner] Context and run config built (took {elapsed:.3f}s)")
 
-        # set_trace_processors([create_detailed_logger(output_file="agent_trace.log")])
         console_output = session.siada_config.console_output if session else True
-        set_trace_processors([create_detailed_logger(console_output=console_output)])
+        display_processor = create_detailed_logger(console_output=console_output)
         logging.info("[Runner] Trace processors configured")
-
-        # Start spinner before running agent (if injected via session)
-        if session and session.spinner:
-            session.spinner.start()
 
         # Ensure SDK initialization completes before a turn runs. This is
         # idempotent — the normal path imports inside the agents-init warmup
@@ -594,14 +574,34 @@ class SiadaRunner:
         # Execute agent with run_config and openai_session
         start_time = time.time()
 
-        if stream:
-            # Stream execution
-            logging.info("[Runner] Starting streamed agent execution")
-            result = await agent.run_streamed(user_input, context, run_config=run_config, openai_session=openai_session)
-        else:
-            # Normal execution
-            logging.info("[Runner] Starting normal agent execution")
-            result = await agent.run(user_input, context, run_config=run_config, openai_session=openai_session)
+        from siada.services.response_throughput import begin_throughput_run
+
+        throughput_run = begin_throughput_run(context)
+        try:
+            with display_scope(display_processor), eval_observer.main_run(
+                agent.name, context, user_input, run_config, session,
+            ):
+                if stream:
+                    logging.info("[Runner] Starting streamed agent execution")
+                    result = await agent.run_streamed(user_input, context, run_config=run_config, openai_session=openai_session)
+                    if throughput_run is not None:
+                        # Returning a streaming result is not run completion. The
+                        # SDK task closes after persistence, even on cancellation.
+                        task = getattr(result, "run_loop_task", None)
+                        if task is not None:
+                            task.add_done_callback(throughput_run.finish)
+                        elif getattr(result, "is_complete", False):
+                            throughput_run.finish()
+                else:
+                    logging.info("[Runner] Starting normal agent execution")
+                    result = await agent.run(user_input, context, run_config=run_config, openai_session=openai_session)
+        except BaseException:
+            if throughput_run is not None:
+                throughput_run.finish()
+            raise
+        finally:
+            if not stream and throughput_run is not None:
+                throughput_run.finish()
         elapsed = time.time() - start_time
         logging.debug(f"[Runner] Agent execution completed (took {elapsed:.2f}s)")
 

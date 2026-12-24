@@ -12,7 +12,8 @@ import {
   StreamRepetitionDetector,
   isRepetitionGuardModel,
 } from '../../../utils/streamRepetition.js';
-import { COMPACTION_CONTENT_PATTERN, COMPACTION_COMPLETE_PATTERN, ThinkingStep } from '../../../constants/phrases.js';
+import { ThinkingStep } from '../../../constants/phrases.js';
+import { getCompactionNoticeStep } from '../../../utils/compactionNotices.js';
 import { isFileEditAwaitingResult, isRenderableToolDiff, parseFileEditPresentation } from '../../../utils/diff.js';
 
 // Throttle interval for streaming message flushes.
@@ -51,20 +52,8 @@ interface StreamingDeps {
 function classifyAgentStep(message: Message): ThinkingStep {
   const subtype = message.metadata?.subtype;
   if (subtype === 'thinking' || subtype === 'answer') return 'reasoning';
-  const metadata = message.metadata;
-  const isNotice = (metadata?.isStreaming === false || metadata?.streamEnd === true) &&
-    metadata?.chunkIndex === undefined;
-  if (isNotice) {
-    const content = (message.content || '').replace(/^[▶►]\s*TOOL\s*USE\s*/i, '').trim();
-    const eventType = metadata?.eventType;
-    if ((!eventType || eventType === 'info') && COMPACTION_CONTENT_PATTERN.test(content)) {
-      return 'compaction';
-    }
-    if ((!eventType || eventType === 'info' || eventType === 'error') &&
-        COMPACTION_COMPLETE_PATTERN.test(content)) {
-      return 'reasoning';
-    }
-  }
+  const compactionStep = getCompactionNoticeStep(message);
+  if (compactionStep) return compactionStep;
   if (subtype === 'tool_use') return 'tool_execution';
   return 'system_processing';
 }
@@ -525,6 +514,22 @@ export function useStreamingMessages({ setMessages, setBannerInfo, stdout, worki
     const chunkIndex = toolData.metadata?.chunkIndex ?? 0;
     const isFinal = toolData.metadata?.streamEnd;
     const content = toolData.content || '';
+
+    const compactionStep = getCompactionNoticeStep(toolData);
+    if (compactionStep) {
+      flushStreamingNow();
+      streamTargetSubtypeRef.current = null;
+      streamPendingAppendRef.current = '';
+      currentStreamingMessageRef.current = null;
+      accumulatedContentRef.current = '';
+      setActiveStep?.(compactionStep);
+      setMessages(prev => [...prev, {
+        id: `tool_${Date.now()}_${toolMessageIdCounterRef.current++}`,
+        type: 'agent', content, timestamp: new Date().toISOString(), author: 'Siada',
+        metadata: { ...toolData.metadata, subtype: 'tool_use', isStreaming: false, streamEnd: true },
+      }]);
+      return;
+    }
 
     const fileEdit = parseFileEditPresentation(content);
     if (fileEdit) {

@@ -218,6 +218,26 @@ class TestBuildSenderMentionTarget:
 
 
 class TestBuildMentionSystemHint:
+    @pytest.mark.parametrize("kwargs", [
+        {"has_any_mention": True},
+        {"sender_open_id": "ou_alice", "sender_name": "Alice"},
+        {"sender_open_id": "ou_alice", "sender_name": "Alice", "chat_name": "Synthetic group"},
+        {"has_any_mention": True, "chat_type": "p2p"},
+        {"chat_type": "p2p", "mentions": [MentionTarget(open_id="ou_alice", name="Alice", key="@_user_1")]},
+    ])
+    def test_hints_are_one_hidden_system_reminder(self, kwargs):
+        from siada.services.memory.holographic.marker import wrap_user_input
+        from siada.support.message_classifier import format_native_items_for_display
+
+        hint = build_mention_system_hint(_make_msg(**kwargs))
+
+        assert hint.startswith("<system-reminder>\n")
+        assert hint.endswith("\n</system-reminder>")
+        assert hint.count("<system-reminder>") == 1
+        assert hint.count("</system-reminder>") == 1
+        assert wrap_user_input(hint) == hint
+        assert format_native_items_for_display([{"role": "user", "content": hint}]) == []
+
     def test_no_mentions_returns_none(self):
         msg = _make_msg(has_any_mention=False, mentions=[])
         assert build_mention_system_hint(msg) is None

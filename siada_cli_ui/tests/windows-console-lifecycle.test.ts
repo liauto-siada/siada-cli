@@ -10,6 +10,26 @@ vi.mock('../src/utils/logger.js', () => ({
 }));
 
 describe('native input control failure', () => {
+  it('keeps the native keyboard transport when mouse ownership is disabled', async () => {
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+      pid: 1234, exitCode: null, signalCode: null,
+    });
+    vi.mocked(spawn).mockReturnValue(child as any);
+    vi.mocked(spawnSync).mockReturnValue({ status: 0, stdout: '', stderr: '' } as any);
+    const pending = WindowsConsoleInput.start('python', 'helper.py', false);
+    child.stdout.write('{"type":"ready"}\n');
+    const input = await pending;
+    try {
+      expect(vi.mocked(spawn).mock.lastCall?.[1]).toContain('--no-mouse');
+      const text = once(input.stream, 'data');
+      child.stdout.write('{"type":"input","data":"\\u001b[127;5u"}\n');
+      expect(String((await text)[0])).toBe('\x1b[127;5u');
+      input.suspend();
+      input.resume();
+      expect(input.stream.destroyed).toBe(false);
+    } finally { input.stop(); }
+  });
   it.each(['pause', 'resume'] as const)(
     'closes and requests restoration when %s was sent but acknowledgement times out', async failedAction => {
     const child = Object.assign(new EventEmitter(), {

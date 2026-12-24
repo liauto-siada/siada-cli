@@ -35,6 +35,13 @@ from unittest.mock import patch
 
 import httpx
 import litellm
+import pytest
+from agents import Agent, RunConfig, Runner
+
+from siada.agent_hub.context_filter.utils import calculate_tokens
+from siada.provider.default.effort_channel import get_default_litellm_model_cls
+from siada.provider.reasoning_replay import should_replay_reasoning_content
+from tests.fixtures.compaction_images import png_data_url, synthetic_images
 
 THINKING = {"type": "enabled", "budget_tokens": 2048}
 OUTPUT_CONFIG = {"effort": "high"}
@@ -51,13 +58,25 @@ def _capture_request_bodies():
             body = None
         captured.append(body)
         # Anthropic Messages-API response shape so litellm parses it.
-        return httpx.Response(200, json={
+        reply = {
             "id": "msg_test", "object": "message", "created_at": 1,
             "model": "test", "role": "assistant", "type": "message",
             "content": [{"type": "text", "text": "hi"}],
             "stop_reason": "end_turn",
             "usage": {"input_tokens": 1, "output_tokens": 1},
-        }, request=request)
+        }
+        if body and body.get("stream"):
+            events = [
+                {"type": "message_start", "message": {**reply, "content": [], "stop_reason": None}},
+                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}},
+                {"type": "content_block_stop", "index": 0},
+                {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}},
+                {"type": "message_stop"},
+            ]
+            sse = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse, request=request)
+        return httpx.Response(200, json=reply, request=request)
 
     return patch.object(httpx.AsyncClient, "send", fake_send), captured
 
@@ -107,6 +126,38 @@ class TestAnthropicProviderChannels:
         assert body["thinking"] == THINKING
         assert body["output_config"] == OUTPUT_CONFIG
         assert "extra_body" not in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_image_budget_projection_does_not_change_anthropic_wire_input(synthetic_images, stream):
+    url = png_data_url(synthetic_images["detailed"])
+    items = [{"role": "user", "content": [
+        {"type": "input_text", "text": "Inspect the synthetic image."},
+        {"type": "input_image", "image_url": url, "detail": "high"},
+    ]}]
+    model = get_default_litellm_model_cls()(
+        model="anthropic/claude-sonnet-4-6", api_key="synthetic-key", base_url="https://synthetic.invalid",
+        should_replay_reasoning_content=should_replay_reasoning_content,
+    )
+    details = {}
+    assert calculate_tokens(model.model, items, diagnostics=details) < len(url) // 4
+    assert details["image_tokens"] == 255
+    patcher, captured = _capture_request_bodies()
+    agent = Agent(name="vision", model=model)
+    config = RunConfig(tracing_disabled=True)
+    with patcher:
+        if stream:
+            result = Runner.run_streamed(agent, items, run_config=config)
+            async for _ in result.stream_events():
+                pass
+        else:
+            result = await Runner.run(agent, items, run_config=config)
+    assert result.final_output == "hi"
+    assert len(captured) == 1
+    assert captured[0]["messages"][0]["content"][1] == {
+        "type": "image", "source": {"type": "base64", "media_type": "image/png", "data": url.split(",", 1)[1]},
+    }
 
 
 class TestOtherProvidersMergeExtraBody:

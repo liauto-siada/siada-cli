@@ -1,0 +1,23 @@
+{
+  "SessionStart": [
+    {
+      "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/session_time.py\"",
+      "timeout": 5,
+      "on_error": "continue"
+    }
+  ],
+  "PreTurn": [
+    {
+      "command": "date -Iseconds",
+      "timeout": 5,
+      "on_error": "continue"
+    }
+  ],
+  "SessionEnd": [
+    {
+      "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/session_time.py\"",
+      "timeout": 5,
+      "on_error": "continue"
+    }
+  ]
+}

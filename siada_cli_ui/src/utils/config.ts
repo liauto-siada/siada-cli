@@ -30,7 +30,7 @@ export interface UserConfig {
 }
 
 const DEFAULT_STATUSBAR_ITEMS = [
-  'model', 'balance', 'total_cost',
+  'model', 'balance', 'total_cost', 'token_speed', 'ttft_p90',
   'hit_rate', 'git_branch', 'workspace', 'cost_time', 'token_usage',
 ];
 const userConfigDirectory = process.env.SIADA_UI_CONFIG_DIR || join(homedir(), '.siada-cli');

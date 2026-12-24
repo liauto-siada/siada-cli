@@ -180,6 +180,8 @@ async def test_log_write_failure_does_not_break_completion():
 
 class SyntheticModel(Model):
     model = "gpt-5.2"
+    uncached_tokens = 1000
+    cache_read_tokens = 500
 
     def __init__(self, *, fail=False, reasoning=False):
         self.calls = 0
@@ -209,8 +211,9 @@ class SyntheticModel(Model):
                 object="response", output=output, parallel_tool_calls=False,
                 tool_choice="auto", tools=[],
                 usage={
-                    "input_tokens": 1000, "output_tokens": 100, "total_tokens": 1600,
-                    "input_tokens_details": {"cached_tokens": 500, "cache_write_tokens": 0},
+                    "input_tokens": self.uncached_tokens, "output_tokens": 100,
+                    "total_tokens": self.uncached_tokens + self.cache_read_tokens + 100,
+                    "input_tokens_details": {"cached_tokens": self.cache_read_tokens, "cache_write_tokens": 0},
                     "output_tokens_details": {"reasoning_tokens": 0},
                 },
             ),
@@ -220,11 +223,16 @@ class SyntheticModel(Model):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["parallel", "reasoning_retry", "failure", "cancel"])
 async def test_subtask_sdk_writes_individual_logs_without_tracing_or_recursion(tmp_path, monkeypatch, mode):
+    from siada.services.agent_control import get_agent_control
+
     monkeypatch.setattr(DirectoryUtils, "get_global_sessions_dir", lambda _: str(tmp_path / "sessions"))
     monkeypatch.setattr(
         "siada.agent_hub.coder.sub_task_agent._build_default_tools", lambda **kwargs: [],
     )
     contexts = []
+    cache_updates = []
+    control = get_agent_control("synthetic-session")
+    control.sender = lambda method, data: cache_updates.append(data) if method == "context/cacheUsage" else None
 
     async def run(model):
         context = CodeAgentContext(root_dir=str(tmp_path), root_session_id="synthetic-session")
@@ -249,6 +257,10 @@ async def test_subtask_sdk_writes_individual_logs_without_tracing_or_recursion(t
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+        # Cancelling the parent wait preserves its child's independent turn.
+        # Host shutdown owns cancellation and request-accounting finalization.
+        from siada.services.agent_control import close_agent_control
+        await close_agent_control("synthetic-session")
     elif mode == "parallel":
         assert await asyncio.gather(run(SyntheticModel()), run(SyntheticModel())) == [
             "usage verified", "usage verified",
@@ -276,3 +288,49 @@ async def test_subtask_sdk_writes_individual_logs_without_tracing_or_recursion(t
             assert f"Input={1000 * expected_requests}" in text
     unfinished = subagent_persistence.scan_unfinished(str(tmp_path), "synthetic-session")
     assert unfinished == []
+    by_agent = {}
+    for update in cache_updates:
+        assert update["session_id"] == "synthetic-session"
+        by_agent.setdefault(update["agent_id"], []).append(update)
+    if mode in ("failure", "cancel"):
+        assert by_agent == {}
+    else:
+        assert set(by_agent) == {path.stem for path in logs}
+        for updates in by_agent.values():
+            assert [(u["cache_read"], u["prompt_total"]) for u in updates] == [
+                (500 * count, 1500 * count) for count in range(1, expected_requests + 1)
+            ]
+
+
+@pytest.mark.asyncio
+async def test_reusable_child_keeps_cache_totals_across_runs_and_reload(tmp_path, monkeypatch):
+    from siada.services.agent_control import close_agent_control, get_agent_control
+    from siada.services.managed_agent_session import ManagedAgentSession
+
+    monkeypatch.setattr(DirectoryUtils, "get_global_sessions_dir", lambda _: str(tmp_path / "sessions"))
+    monkeypatch.setattr("siada.agent_hub.coder.sub_task_agent._build_default_tools", lambda **_: [])
+    context = CodeAgentContext(root_dir=str(tmp_path), root_session_id="synthetic-cache-root")
+    control = get_agent_control(context.root_session_id)
+    control.storage_dir = tmp_path
+    updates = []
+
+    def send(method, data):
+        if method == "context/cacheUsage":
+            updates.append(data)
+
+    control.sender = send
+    model = SyntheticModel()
+    try:
+        assert await subtask.run_subtask_impl("first run", context, RunConfig(
+            model=model, tracing_disabled=True,
+        )) == "usage verified"
+        child_id = updates[0]["agent_id"]
+        model.uncached_tokens, model.cache_read_tokens = 100, 900
+        assert await control.start(child_id, "second run") == "usage verified"
+        assert [(u["cache_read"], u["prompt_total"]) for u in updates] == [(500, 1500), (1400, 2500)]
+        assert {event["agent_id"] for event in updates} == {child_id}
+        restored = ManagedAgentSession(child_id, tmp_path / f"{child_id}.json")
+        expected = {"cache_read": 1400, "prompt_total": 2500}
+        assert restored.cache_usage.to_payload() == control.view(child_id)["cacheUsage"] == expected
+    finally:
+        await close_agent_control(context.root_session_id)

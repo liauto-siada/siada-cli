@@ -25,6 +25,7 @@ Two independent boolean parameters control how the sub-agent is launched:
 """
 import asyncio
 import copy
+from collections.abc import Callable
 from dataclasses import dataclass
 from inspect import getattr_static
 from typing import Any, AsyncIterator, Optional
@@ -44,6 +45,7 @@ from siada.agent_hub.coder.prompt.selection.profiles import PromptFamily, resolv
 from siada.foundation.code_agent_context import CodeAgentContext
 from siada.foundation.logging import logger as logging
 from siada.foundation.setting import settings
+from siada.foundation.tool_arguments import is_null_placeholder
 from siada.models.model_run_config import ModelRunConfig
 from siada.provider.retry import MissingFinalResponseError, is_retryable_model_error
 from siada.provider.token_counting import token_counting_info_from_config
@@ -55,12 +57,13 @@ from siada.services.agents import (
     load_preloaded_skills,
     open_agent_mcp_servers,
 )
+from siada.services.cache_usage import CacheUsage, publish_cache_usage
 from siada.services.sub_agent_run_config import (
     SubAgentRunConfig,
     adapt_fork_tools_for_effective_model,
     build_sub_agent_run_config,
 )
-from siada.tools.agent.subagent_async import register_background_subtask
+from siada.tools.agent.subagent_async import register_background_subtask, wait_for_background_launch
 from siada.tools.agent.subagent_guard import is_blocked_for_subagent, rejection_message_for
 from siada.tools.agent.subagent_recursion import (
     MAX_NESTING_DEPTH,
@@ -100,14 +103,21 @@ parallel with other work — don't wait for the user to explicitly ask for a
 sub-agent.
 
 Args:
+    display_name: A short role name for this child, such as Backend, Context or
+        Review. Do not include numbering; the runtime assigns the hierarchy
+        number. Supply a name when creating an agent; keep the full task in
+        instruction. Names and hierarchy numbers persist across turns and resume.
     instruction: The complete input for the sub-agent. The caller is responsible
         for assembling all necessary context (e.g. design document path, previous
         step result, task directive) into this single string.
     agent: Name of a user-defined agent to run the task with, when the system
         prompt lists one whose description matches the task (see the AGENT TYPES
         section). The named agent supplies its own system prompt, tools, skills,
-        MCP servers and effort level. Omit it to use the general-purpose
-        sub-agent.
+        MCP servers and effort level. To use the general-purpose sub-agent,
+        set this field to JSON null: "agent": null. The strict schema requires
+        the field even when no named agent is selected. Stringified null and
+        empty placeholders are also accepted for compatibility, unless they
+        match an existing named agent.
     fork: Whether the sub-agent should inherit your current context (your tools,
         your system prompt, and your full conversation history so far) instead of
         starting with a clean slate. Set this to True when you will still need the
@@ -166,15 +176,16 @@ def unknown_agent_message(agent_name: str, agent_context: Optional[CodeAgentCont
         available = ", ".join(f"`{a.name}`" for a in outcome.agents)
         return (
             f"Unknown agent '{agent_name}'. Available agents: {available}. "
-            "Re-issue the call with one of those names, or omit `agent` to use "
-            "the general-purpose sub-agent."
+            "Re-issue the call with one of those names, or set "
+            '"agent": null (JSON null, without quotes) to use the '
+            "general-purpose sub-agent."
         )
     return (
         f"Unknown agent '{agent_name}': no user-defined agents were found. "
         "Agents are defined as Markdown files with YAML frontmatter under "
         "`<project>/.agents/agents/`, `<project>/.siada-cli/agents/`, or "
-        "`~/.siada-cli/agents/`. Omit `agent` to use the general-purpose "
-        "sub-agent."
+        '`~/.siada-cli/agents/`. Set "agent": null (JSON null, without quotes) '
+        "to use the general-purpose sub-agent."
     )
 
 
@@ -331,7 +342,7 @@ async def _build_fork_materials(run_ctx: RunContextWrapper[CodeAgentContext]):
     - ``instructions``: the parent's system prompt for this turn, recomputed via
       ``agent.get_system_prompt(run_ctx)`` (same context -> same rendered text).
     - ``history``: a detached copy of the parent's authoritative effective
-      context, read through FileSession rather than a captured UI mirror.
+      context, read through its session store rather than a captured UI mirror.
 
     Falls back to ``(None, None, [])`` per-field when the parent agent isn't
     reachable (e.g. ``run_ctx`` is a bare ``RunContextWrapper`` in tests) so
@@ -405,6 +416,237 @@ async def run_subtask_impl(
     run_ctx: Optional[RunContextWrapper[CodeAgentContext]] = None,
     child_depth: int = 1,
     agent_definition: Optional[UserAgentDefinition] = None,
+    display_name: Optional[str] = None,
+):
+    """Create a reusable child identity and execute its first isolated turn."""
+    from siada.services.agent_control import get_agent_control
+
+    root_id = (
+        getattr(agent_context, "root_session_id", None)
+        or getattr(agent_context, "session_id", None)
+    )
+    # Standalone callers without a session retain the historical one-shot API.
+    if not isinstance(root_id, str) or not root_id:
+        return await _run_subtask_turn(
+            instruction, agent_context, run_config, fork=fork, run_ctx=run_ctx,
+            child_depth=child_depth, agent_definition=agent_definition,
+            model_run_config=model_run_config,
+        )
+    control = get_agent_control(root_id)
+    if getattr(agent_context, "subagent_self_id", None) is None:
+        control.bind_root(agent_context)
+    parent_id = getattr(agent_context, "subagent_self_id", None) or root_id
+    sa_item = start_sub_agent(agent_context, instruction)
+    from siada.services.managed_agent_session import ManagedAgentSession
+    memory_session = ManagedAgentSession(
+        sa_item.id, control.storage_dir / f"{sa_item.id}.json" if control.storage_dir else None,
+    )
+    from siada.services.agent_identity import legacy_agent_name, short_agent_name
+    memory_session.meta["displayName"] = short_agent_name(
+        display_name or (agent_definition.name if isinstance(agent_definition, UserAgentDefinition) else None)
+        or legacy_agent_name(sa_item.title)
+    )
+    await _install_managed_agent(
+        control, agent_context, sa_item, memory_session, fork=fork,
+        run_ctx=run_ctx, child_depth=child_depth, agent_definition=agent_definition,
+        run_config=run_config, model_run_config=model_run_config, initial_turn=True,
+    )
+    try:
+        task = control.start(sa_item.id, instruction)
+    except BaseException as error:
+        await control.close(sa_item.id)
+        finish_sub_agent(agent_context, sa_item.id, "failed", str(error))
+        raise
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        if asyncio.current_task().cancelling() or not control.was_interrupted(sa_item.id):
+            raise
+        return f"Sub-agent {sa_item.id} was interrupted; its history is retained."
+
+
+async def _install_managed_agent(
+    control, agent_context, sa_item, memory_session, *, fork=False, run_ctx=None,
+    child_depth=1, agent_definition=None, run_config=None, initial_turn=False,
+    model_run_config=None,
+):
+    """Build a fresh execution adapter around a persisted, independently owned session."""
+    from dataclasses import asdict
+    from siada.session.session_models import RunningSession
+    from siada.services.session_runtime_state import capture_context, apply_state
+
+    parent_id = getattr(agent_context, "subagent_self_id", None) or control.root_id
+    fork_materials = {}
+    child_context = _clone_context_for_subagent(
+        agent_context, depth=child_depth, self_id=sa_item.id,
+    )
+    child_context.root_session_id = control.root_id
+    # Managed children resolve their own session configuration on every turn.
+    # Legacy cloned contexts keep upstream's explicit per-run inheritance.
+    child_context.subagent_llm_config = None
+    parent_session = getattr(agent_context, "session", None)
+    if parent_session is not None:
+        config = copy.copy(parent_session.siada_config)
+        config.llm_config = copy.deepcopy(parent_session.siada_config.llm_config)
+        if model_run_config is not None:
+            config.llm_config = copy.copy(model_run_config)
+        elif isinstance(run_config, SubAgentRunConfig):
+            config.llm_config = copy.copy(run_config.model_run_config)
+        elif run_config is None:
+            from siada.services.sub_agent_run_config import (
+                resolve_sub_agent_llm_config, _model_override_llm_config, _with_reasoning_effort,
+            )
+            config.llm_config = copy.copy(resolve_sub_agent_llm_config(agent_context))
+            if agent_definition is not None and agent_definition.model:
+                config.llm_config = (
+                    _model_override_llm_config(agent_definition.model, config.llm_config)
+                    or config.llm_config
+                )
+            if agent_definition is not None and agent_definition.effort:
+                config.llm_config = _with_reasoning_effort(config.llm_config, agent_definition.effort)
+                config.llm_config.user_reasoning_effort = agent_definition.effort
+        child_context.session = RunningSession(config, session_id=sa_item.id)
+        child_context.session.state.openai_session = memory_session
+        child_context.session.state.agent_context = child_context
+        child_context.bound_session_id = sa_item.id
+    if memory_session.context_state:
+        apply_state(child_context, memory_session.context_state)
+    first_turn = initial_turn
+    base_run_config = run_config
+    saved = memory_session.meta
+    if not initial_turn and child_context.session is not None and saved.get("model"):
+        from siada.models.model_run_config import ModelRunConfig
+        config = ModelRunConfig(saved.get("runningModel") or saved["model"])
+        config.provider = saved.get("provider") or child_context.model_run_config.provider
+        for name, value in saved.get("reasoningSettings", {}).items():
+            setattr(config, name, value)
+        child_context.session.siada_config.llm_config = config
+    if initial_turn:
+        saved.update({
+            "rootId": control.root_id, "parentId": parent_id, "title": sa_item.title,
+            "depth": child_depth, "fork": fork, "configVersion": 0,
+            "controlMode": "parent", "userStopped": False,
+        })
+        if isinstance(agent_definition, UserAgentDefinition):
+            definition = asdict(agent_definition)
+            definition["path"] = str(definition["path"])
+            saved["definition"] = definition
+
+    def changed(state):
+        status = "cancelled" if state.status == "closed" else state.status
+        summary = "Agent closed" if state.status == "closed" else state.error or state.result
+        finish_sub_agent(agent_context, sa_item.id, status, summary)
+
+    def record_cache_usage(sample: CacheUsage) -> None:
+        # Persist with the managed session's normal response and turn saves.
+        memory_session.cache_usage += sample
+        publish_cache_usage(control.root_id, sa_item.id, memory_session.cache_usage, control.emit)
+
+    async def execute(next_instruction: str) -> str:
+        nonlocal first_turn, base_run_config
+        initial = first_turn
+        first_turn = False
+        await control.save(sa_item.id)
+        if not initial:
+            sa_item.status = "running"
+            sa_item.summary = ""
+        if base_run_config is None or saved.get("model") is not None:
+            if saved.get("model") and child_context.session is not None:
+                from siada.models.model_run_config import ModelRunConfig
+                previous = child_context.session.siada_config.llm_config
+                config = ModelRunConfig(saved["model"])
+                config.provider = saved.get("provider") or previous.provider
+                config.carry_over_reasoning_settings(previous)
+                child_context.session.siada_config.llm_config = config
+            base_run_config = build_sub_agent_run_config(
+                child_context if child_context.session is not None else agent_context,
+                effort=agent_definition.effort if agent_definition is not None else None,
+                model=saved.get("model") or (agent_definition.model if agent_definition is not None else None),
+                use_sub_agent_defaults=False,
+            )
+        effective_model = base_run_config.model
+        if isinstance(effective_model, str):
+            saved.setdefault("model", effective_model)
+            saved["runningModel"] = effective_model
+            saved["runningConfigVersion"] = saved.get("configVersion", 0)
+            memory_session.model_name = effective_model
+        if child_context.session is not None:
+            saved.setdefault("provider", child_context.model_run_config.provider)
+            saved["reasoningSettings"] = {
+                name: getattr(child_context.model_run_config, name, None)
+                for name in ("reasoning_effort", "user_reasoning_effort", "enable_thinking",
+                             "thinking_tokens", "temperature")
+            }
+        if initial:
+            memory_session.note("user", next_instruction, origin=f"agent:{parent_id}")
+        await memory_session.save()
+        try:
+            return await _run_subtask_turn(
+                next_instruction, agent_context,
+                copy.copy(base_run_config),
+                fork=fork, run_ctx=run_ctx, child_depth=child_depth,
+                agent_definition=agent_definition,
+                memory_session=memory_session, sa_item=sa_item,
+                initial_turn=initial, fork_materials=fork_materials,
+                child_context=child_context,
+                record_cache_usage=record_cache_usage,
+                model_run_config=(
+                    base_run_config.model_run_config if isinstance(base_run_config, SubAgentRunConfig)
+                    else model_run_config
+                ),
+            )
+        finally:
+            if child_context.session is not None:
+                memory_session.context_state = capture_context(child_context)
+            await memory_session.save()
+
+    if sa_item.id in control._agents:
+        agent = control._agents[sa_item.id]
+        agent.execute, agent.changed, agent.context = execute, changed, child_context
+    else:
+        control.register(
+            sa_item.id, parent_id, execute, changed,
+            session=memory_session, context=child_context,
+        )
+    await control.save(sa_item.id)
+
+
+async def restore_managed_agent(control, parent_context, agent):
+    """Rehydrate a recorded child without submitting a task or reseeding its history."""
+    from pathlib import Path
+    from siada.services.agents.models import UserAgentDefinition, AgentScope
+    from siada.tools.agent.sub_agent_notifier import SubAgentItem
+
+    saved = agent.session.meta
+    definition = saved.get("definition")
+    if definition:
+        definition = {**definition, "path": Path(definition["path"]), "scope": AgentScope(definition["scope"])}
+        definition = UserAgentDefinition(**definition)
+    item = SubAgentItem(agent.agent_id, saved.get("title", agent.agent_id), agent.status, agent.result)
+    parent_context.sub_agent_items.append(item)
+    await _install_managed_agent(
+        control, parent_context, item, agent.session,
+        child_depth=saved["depth"], agent_definition=definition,
+        fork=saved.get("fork", False),
+    )
+
+
+async def _run_subtask_turn(
+    instruction: str,
+    agent_context: Optional[CodeAgentContext] = None,
+    run_config: Optional[RunConfig] = None,
+    *,
+    model_run_config: Optional[ModelRunConfig] = None,
+    fork: bool = False,
+    run_ctx: Optional[RunContextWrapper[CodeAgentContext]] = None,
+    child_depth: int = 1,
+    agent_definition: Optional[UserAgentDefinition] = None,
+    memory_session: Optional[InMemorySession] = None,
+    sa_item=None,
+    initial_turn: bool = True,
+    fork_materials: Optional[dict] = None,
+    child_context: Optional[CodeAgentContext] = None,
+    record_cache_usage: Callable[[CacheUsage], None] | None = None,
 ):
     """
     Internal implementation of run_subtask, intended to be called directly in tests.
@@ -473,6 +715,8 @@ async def run_subtask_impl(
         effective_llm_config: Optional[Any] = model_run_config
     elif isinstance(run_config, SubAgentRunConfig):
         effective_llm_config = run_config.model_run_config
+    elif child_context is not None and child_context.session is not None:
+        effective_llm_config = child_context.model_run_config
     elif agent_context is not None and agent_context.session is not None:
         effective_llm_config = agent_context.model_run_config
     else:
@@ -481,7 +725,7 @@ async def run_subtask_impl(
     # Create an in-memory session for this sub-agent run. It accumulates history
     # across turns (replacing the default no-session / RunState-only path) and
     # serves as the write-back target for the compaction callback below.
-    in_memory_session = InMemorySession()
+    in_memory_session = memory_session if memory_session is not None else InMemorySession()
 
     # Attach the two cooperating compaction hooks whenever the parent context
     # has a live session (i.e. model_run_config is accessible). In tests that
@@ -490,31 +734,49 @@ async def run_subtask_impl(
     #     the filter's session.get_items() does not lose it.
     #   - call_model_input_filter: performs the actual per-model-call compaction,
     #     reading from (and writing back to) the session.
-    if agent_context and agent_context.session:
-        if effective_llm_config is not None:
+    effective_context = child_context if child_context is not None and child_context.session else agent_context
+    from siada.services.managed_agent_session import ManagedAgentSession
+    if (effective_context and effective_context.session) or isinstance(in_memory_session, ManagedAgentSession):
+        run_config.session_input_callback = make_sub_agent_session_input_callback(in_memory_session)
+        if effective_context and effective_context.session:
             # Per-run snapshot: compaction must follow the model THIS run
             # selected even if the parent session's model changes later.
-            compaction_model_config = copy.copy(effective_llm_config)
-        else:
-            # Unnamed custom models can explicitly supply their configuration;
-            # otherwise they retain the inherited settings used by legacy callers.
-            compaction_model_config = copy.copy(agent_context.model_run_config)
-
-        if not _sub_agent_model_matches_config(run_config.model, compaction_model_config):
-            if model_run_config is None and not isinstance(run_config, SubAgentRunConfig):
-                raise ValueError(
-                    "An explicit RunConfig with a different model requires "
-                    "model_run_config for sub-agent compaction."
-                )
-            raise ValueError(
-                "Sub-agent model and compaction model configuration do not match."
+            compaction_model_config = copy.copy(
+                effective_llm_config if effective_llm_config is not None
+                else effective_context.model_run_config
             )
-        run_config.session_input_callback = make_sub_agent_session_input_callback(
-            in_memory_session
-        )
-        run_config.call_model_input_filter = make_sub_agent_compaction_filter(
-            compaction_model_config, in_memory_session
-        )
+            if not _sub_agent_model_matches_config(run_config.model, compaction_model_config):
+                if model_run_config is None and not isinstance(run_config, SubAgentRunConfig):
+                    raise ValueError(
+                        "An explicit RunConfig with a different model requires "
+                        "model_run_config for sub-agent compaction."
+                    )
+                raise ValueError(
+                    "Sub-agent model and compaction model configuration do not match."
+                )
+            run_config.call_model_input_filter = make_sub_agent_compaction_filter(
+                compaction_model_config, in_memory_session, notice_context=effective_context,
+            )
+        else:
+            async def uncounted_filter(data):
+                from agents.run_config import ModelInputData
+                return ModelInputData(
+                    input=await in_memory_session.get_items(),
+                    instructions=data.model_data.instructions,
+                )
+            run_config.call_model_input_filter = uncounted_filter
+        original_filter = run_config.call_model_input_filter
+
+        async def managed_filter(data):
+            from siada.services.managed_agent_session import ManagedAgentSession
+            if isinstance(in_memory_session, ManagedAgentSession):
+                await in_memory_session.consume_pending()
+                from siada.services.agent_control import get_agent_control
+                owner = get_agent_control(child_context.root_session_id)
+                owner.emit("context/agentSnapshot", owner.view(child_context.subagent_self_id))
+            return await original_filter(data)
+
+        run_config.call_model_input_filter = managed_filter
 
     logging.info(
         f"[run_subtask] Launching sub-agent (fork={fork}): {instruction[:80]}..."
@@ -557,25 +819,44 @@ async def run_subtask_impl(
     fork_instructions = None
     seeded_history: list = []
     if fork and run_ctx is not None:
-        fork_tools, fork_instructions, seeded_history = await _build_fork_materials(run_ctx)
+        if fork_materials:
+            fork_tools, fork_instructions, seeded_history = fork_materials["value"]
+        else:
+            fork_tools, fork_instructions, seeded_history = await _build_fork_materials(run_ctx)
+            if fork_materials is not None:
+                fork_materials["value"] = (fork_tools, fork_instructions, seeded_history)
         if fork_tools is None:
             logging.warning(
                 "[run_subtask][fork] parent agent not reachable via run_ctx; "
                 "falling back to non-fork tool set/prompt for this run."
             )
         else:
+            from siada.services.managed_agent_session import ManagedAgentSession
+            if isinstance(in_memory_session, ManagedAgentSession):
+                in_memory_session.meta["forkInstructions"] = fork_instructions
+                in_memory_session.meta["forkTools"] = [getattr(tool, "name", "") for tool in fork_tools]
+                await in_memory_session.save()
             fork_tools = adapt_fork_tools_for_effective_model(fork_tools, sub_model_name)
             logging.info(
                 "[run_subtask][fork] aligned tools=%d instructions_len=%d history_items=%d",
                 len(fork_tools), len(fork_instructions or ""), len(seeded_history),
             )
+    elif fork and run_ctx is None and getattr(in_memory_session, "meta", {}).get("forkInstructions"):
+        from siada.services.siada_runner import SiadaRunner
+        parent_agent = await SiadaRunner.get_agent(agent_context.session.siada_config.agent_name)
+        available = {getattr(tool, "name", ""): tool for tool in parent_agent.tools}
+        names = in_memory_session.meta["forkTools"]
+        if any(name not in available for name in names):
+            raise ValueError("Restored fork requires tools unavailable in its parent")
+        fork_tools = adapt_fork_tools_for_effective_model([available[name] for name in names], sub_model_name)
+        fork_instructions = in_memory_session.meta["forkInstructions"]
     elif fork and run_ctx is None:
         logging.warning(
             "[run_subtask][fork] fork=True but no run_ctx supplied; "
             "falling back to non-fork tool set/prompt for this run."
         )
 
-    if seeded_history:
+    if seeded_history and initial_turn:
         # Seed the fork's own in-memory session with the parent's real
         # (post-compaction) message history BEFORE the run starts, so the
         # first model call's history-layer prefix matches the parent's.
@@ -583,7 +864,14 @@ async def run_subtask_impl(
         # input admission and must not be deduplicated by content.
         await in_memory_session.add_items(seeded_history)
 
-    sa_item = start_sub_agent(agent_context, instruction)
+    if child_context is not None and child_context.hook_pending_contexts:
+        notes = list(child_context.hook_pending_contexts)
+        await in_memory_session.add_items([
+            {"role": "system", "content": note} for note in notes
+        ])
+        del child_context.hook_pending_contexts[:len(notes)]
+
+    sa_item = sa_item or start_sub_agent(agent_context, instruction)
 
     # Recursion controls the spawned agent's tool set, not transcript logging.
     recursive_enabled = bool(agent_context and agent_context.allow_recursive_subagents)
@@ -624,7 +912,7 @@ async def run_subtask_impl(
         and isinstance(agent_context.root_dir, str) and agent_context.root_dir
         and isinstance(agent_context.root_session_id, str) and agent_context.root_session_id
     )
-    if persist:
+    if persist and initial_turn:
         try:
             subagent_persistence.record_start(
                 agent_context.root_dir,
@@ -646,7 +934,7 @@ async def run_subtask_impl(
                 sa_item.id, kind, text,
             )
 
-    usage_hooks = SubAgentUsageHooks(sub_model_name or "unknown", append_usage)
+    usage_hooks = SubAgentUsageHooks(sub_model_name or "unknown", append_usage, record_cache_usage=record_cache_usage)
     run_status = "failed"
 
     # Wrap execution in a dedicated trace so sub-agent spans are recorded under
@@ -687,7 +975,7 @@ async def run_subtask_impl(
                     tools_override=definition_tools,
                 ),
                 input=instruction,
-                context=_clone_context_for_subagent(
+                context=child_context if child_context is not None else _clone_context_for_subagent(
                     agent_context,
                     depth=child_depth,
                     self_id=sa_item.id,
@@ -725,11 +1013,13 @@ async def run_subtask_impl(
                                     persist_reasoning,
                                 )
                                 try:
-                                    async with aclosing(result.stream_events()) as events:
+                                    from siada.services.agent_turn_runner import AgentTurnRunner
+                                    async with AgentTurnRunner.events(result) as events:
                                         async for event in events:
                                             if isinstance(event, RawResponsesStreamEvent):
                                                 reasoning.handle_raw(event.data)
                                             elif isinstance(event, RunItemStreamEvent):
+                                                reasoning.flush()
                                                 if isinstance(event.item, ReasoningItem):
                                                     reasoning.complete_item(event.item.raw_item)
                                             yield event
@@ -903,6 +1193,7 @@ async def run_subtask(
     agent: Optional[str] = None,
     fork: bool = False,
     async_mode: bool = Field(default=False, alias="async"),
+    display_name: Optional[str] = None,
 ):
     agent_context = run_ctx.context
 
@@ -935,9 +1226,11 @@ async def run_subtask(
     agent_definition: Optional[UserAgentDefinition] = None
     if agent:
         agent_definition = resolve_user_agent_definition(agent, agent_context)
-        if agent_definition is None:
+        if agent_definition is None and not is_null_placeholder(agent):
             logging.info(f"[run_subtask] Unknown agent '{agent}' requested")
             return unknown_agent_message(agent, agent_context)
+    if is_null_placeholder(display_name):
+        display_name = None
 
     # ---- Recursive-mode extras: nesting-depth + concurrency cap ----
     #
@@ -982,17 +1275,20 @@ async def run_subtask(
                     run_ctx=run_ctx,
                     child_depth=child_depth,
                     agent_definition=agent_definition,
+                    display_name=display_name,
                 )
             finally:
                 if recursive_enabled:
                     release_alive(agent_context.root_session_id)
 
-        task_id = register_background_subtask(agent_context, _run_and_release)
-        return (
-            f"Sub-agent started in the background (task_id={task_id}). "
-            "You will be notified with its summary once it completes — "
-            "continue with other work in the meantime."
+        task_id = register_background_subtask(
+            agent_context, _run_and_release, instruction=instruction,
+            on_launch_failure=(lambda: release_alive(agent_context.root_session_id)) if recursive_enabled else None,
         )
+        from siada.services.background_task_state import launch_message
+
+        await wait_for_background_launch(agent_context.session_id or "unknown-session", task_id)
+        return launch_message(task_id)
 
     try:
         return await run_subtask_impl(
@@ -1002,6 +1298,7 @@ async def run_subtask(
             run_ctx=run_ctx,
             child_depth=child_depth,
             agent_definition=agent_definition,
+            display_name=display_name,
         )
     finally:
         if recursive_enabled:

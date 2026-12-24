@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -172,6 +173,28 @@ class _FakeAgent:
         return self.tools
 
 
+class _FakeStreamResult:
+    """Expose final output only after the private stream is fully consumed."""
+
+    def __init__(self, output=None, *, error=None, before_stream=None):
+        self.final_output = None
+        self.output = output
+        self.error = error
+        self.before_stream = before_stream
+        self.consumed = False
+        self.cancel = MagicMock()
+        self.run_loop_task = None
+
+    async def stream_events(self):
+        if self.before_stream is not None:
+            await self.before_stream()
+        yield object()
+        if self.error is not None:
+            raise self.error
+        self.final_output = self.output
+        self.consumed = True
+
+
 @pytest.fixture(autouse=True)
 def _stub_build_sub_agent_run_config():
     """Every test below uses a lightweight SimpleNamespace stand-in for
@@ -212,15 +235,15 @@ async def test_verify_goal_with_context_reuses_main_agent_and_denies_tools():
 
     captured_run_kwargs = {}
 
-    async def fake_run(forked_agent, **kwargs):
+    def fake_run(forked_agent, **kwargs):
         captured_run_kwargs["forked_agent"] = forked_agent
         captured_run_kwargs.update(kwargs)
-        return fake_result
+        return _FakeStreamResult(fake_result.final_output)
 
     with patch(
         "siada.services.siada_runner.SiadaRunner.get_agent",
         new=AsyncMock(return_value=fake_agent),
-    ), patch("siada.services.goal.verifier.Runner.run", new=fake_run):
+    ), patch("siada.services.goal.verifier.Runner.run_streamed", new=fake_run):
         verdict = await verify_goal_with_context(context, fork_input=["placeholder"])
 
     assert verdict.passed is True
@@ -242,6 +265,8 @@ async def test_verify_goal_with_context_reuses_main_agent_and_denies_tools():
     assert captured_run_kwargs["session"] is None
     # Isolated to a single, no-tool turn.
     assert captured_run_kwargs["max_turns"] == 1
+    assert captured_run_kwargs["context"].subagent_enabled is True
+    assert captured_run_kwargs["context"].activated_skill_names == set()
     # output_type is deliberately left untouched (None on the fake agent) —
     # setting a structured output_type would fold a JSON schema into the
     # outgoing request and bust the provider's prompt cache.
@@ -251,6 +276,90 @@ async def test_verify_goal_with_context_reuses_main_agent_and_denies_tools():
     # Never mutates the cached agent's own name/hooks/mcp_servers.
     assert fake_agent.name == "CodeGenAgent"
     assert fake_agent.mcp_servers == ["mcp-server-placeholder"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_name", ["gpt-5.4", "gpt-6-astra"])
+@pytest.mark.parametrize("subagent_enabled", [True, False], ids=["subagents-on", "subagents-off"])
+@pytest.mark.parametrize(
+    "activated_skill_names", [set(), {"long-horizon"}], ids=["no-activation", "hidden-skill-active"]
+)
+async def test_verify_goal_with_context_preserves_prompt_fields(
+    monkeypatch, model_name, subagent_enabled, activated_skill_names
+):
+    from pathlib import Path
+
+    from agents import RunContextWrapper
+    from agents.tool import FunctionTool
+
+    from siada.agent_hub.coder.code_gen_agent import CodeGenAgent
+    from siada.agent_hub.coder.prompt import code_gen_prompt
+    from siada.services.skills.models import SkillMetadata, SkillScope
+    from siada.services.skills.renderer import render_skills_section
+
+    context = _make_context()
+    context.session.siada_config.llm_config.model_name = model_name
+    context.preferred_language = "zh-CN"
+    context.subagent_enabled = subagent_enabled
+    context.activated_skill_names = set(activated_skill_names)
+    tool_names = ["run_cmd"] + (["run_subtask"] if subagent_enabled else [])
+    fake_agent = _FakeAgent(tools=[
+        FunctionTool(
+            name=name,
+            description="Synthetic tool.",
+            params_json_schema={"type": "object", "properties": {}},
+            on_invoke_tool=AsyncMock(return_value="unused"),
+        )
+        for name in tool_names
+    ])
+    skills = [
+        SkillMetadata(
+            name, "Synthetic skill.", Path(f"/synthetic/skills/{name}/SKILL.md"), SkillScope.SYSTEM
+        )
+        for name in ("sample", "long-horizon")
+    ]
+    monkeypatch.setattr(code_gen_prompt, "get_username", lambda: "synthetic-user")
+    monkeypatch.setattr(code_gen_prompt, "_skills_context_window", lambda _: 128000)
+    monkeypatch.setattr(
+        code_gen_prompt, "get_skills_section",
+        lambda cwd, **kwargs: render_skills_section(skills, **kwargs),
+    )
+    monkeypatch.setattr(
+        code_gen_prompt, "get_agents_section", lambda _: "# AGENT TYPES\n- reviewer: Synthetic agent."
+    )
+    # Exercise the real prompt renderer without configuring tools or contacting MCP.
+    main_prompt = await CodeGenAgent.get_system_prompt(fake_agent, RunContextWrapper(context))
+    assert ("- long-horizon:" in main_prompt) is bool(activated_skill_names)
+
+    async def check_prompt(forked_agent, **kwargs):
+        fork_ctx = kwargs["context"]
+        fork_prompt = await CodeGenAgent.get_system_prompt(forked_agent, RunContextWrapper(fork_ctx))
+        assert fork_prompt == main_prompt
+        assert fork_ctx.subagent_enabled is subagent_enabled
+        assert fork_ctx.activated_skill_names == context.activated_skill_names
+        assert fork_ctx.activated_skill_names is not context.activated_skill_names
+        assert fork_ctx.memory_store is None
+        assert fork_ctx.holographic_provider is None
+        assert kwargs["session"] is None
+        assert kwargs["max_turns"] == 1
+        fork_ctx.activated_skill_names.add("fork-only")
+        assert "fork-only" not in context.activated_skill_names
+
+    def fake_run(forked_agent, **kwargs):
+        return _FakeStreamResult(
+            '{"passed": true, "reason": "ok", "nextAction": ""}',
+            before_stream=lambda: check_prompt(forked_agent, **kwargs),
+        )
+
+    with patch(
+        "siada.services.siada_runner.SiadaRunner.get_agent",
+        new=AsyncMock(return_value=fake_agent),
+    ), patch("siada.services.goal.verifier.Runner.run_streamed", new=fake_run):
+        verdict = await verify_goal_with_context(context, fork_input=["placeholder"])
+
+    assert verdict.passed is True
+    assert context.subagent_enabled is subagent_enabled
+    assert context.activated_skill_names == activated_skill_names
 
 
 @pytest.mark.asyncio
@@ -268,7 +377,8 @@ async def test_verify_goal_with_context_falls_back_to_local_tools_on_get_all_too
         "siada.services.siada_runner.SiadaRunner.get_agent",
         new=AsyncMock(return_value=fake_agent),
     ), patch(
-        "siada.services.goal.verifier.Runner.run", new=AsyncMock(return_value=fake_result)
+        "siada.services.goal.verifier.Runner.run_streamed",
+        new=MagicMock(return_value=_FakeStreamResult(fake_result.final_output)),
     ):
         verdict = await verify_goal_with_context(context, fork_input=["placeholder"])
 
@@ -287,8 +397,8 @@ async def test_verify_goal_with_context_returns_failed_verdict_on_max_turns_exce
         "siada.services.siada_runner.SiadaRunner.get_agent",
         new=AsyncMock(return_value=fake_agent),
     ), patch(
-        "siada.services.goal.verifier.Runner.run",
-        new=AsyncMock(side_effect=MaxTurnsExceeded("boom")),
+        "siada.services.goal.verifier.Runner.run_streamed",
+        new=MagicMock(return_value=_FakeStreamResult(error=MaxTurnsExceeded("boom"))),
     ):
         verdict = await verify_goal_with_context(context, fork_input=["placeholder"])
 
@@ -301,6 +411,160 @@ async def test_verify_goal_with_context_returns_failed_verdict_on_max_turns_exce
     assert verdict.systemError is True
 
 
+# ---------------------------------------------------------------------------
+# Streaming lifecycle with the real SDK producer, without external services.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_verifier_consumes_both_streams_before_parsing_and_preserves_config():
+    from siada.foundation.context import LLM_CONFIG, context_var_scope, get_context_var
+    from siada.services.goal.models import GoalVerdict
+
+    context = _make_context()
+    fake_agent = _FakeAgent(tools=[])
+    prior_config = object()
+    streams = [
+        _FakeStreamResult("not a JSON verdict"),
+        _FakeStreamResult(GoalVerdict(passed=True, reason="streamed retry complete")),
+    ]
+    captured = []
+
+    async def check_config():
+        assert get_context_var(LLM_CONFIG) is context.session.siada_config.llm_config
+
+    def fake_run_streamed(agent, **kwargs):
+        assert get_context_var(LLM_CONFIG) is context.session.siada_config.llm_config
+        captured.append((agent.output_type, kwargs))
+        result = streams[len(captured) - 1]
+        result.before_stream = check_config
+        return result
+
+    with context_var_scope(LLM_CONFIG, prior_config), patch(
+        "siada.services.siada_runner.SiadaRunner.get_agent",
+        new=AsyncMock(return_value=fake_agent),
+    ), patch(
+        "siada.services.goal.verifier.Runner.run_streamed", new=fake_run_streamed,
+    ), patch(
+        "siada.services.goal.verifier.Runner.run",
+        side_effect=AssertionError("Verifier requests must be streamed"),
+    ):
+        verdict = await verify_goal_with_context(context, fork_input=["synthetic input"])
+        assert get_context_var(LLM_CONFIG) is prior_config
+
+    assert verdict.passed is True
+    assert verdict.reason == "streamed retry complete"
+    assert [output_type for output_type, _ in captured] == [None, GoalVerdict]
+    for result in streams:
+        assert result.consumed
+        result.cancel.assert_not_called()
+    for _, kwargs in captured:
+        assert kwargs["session"] is None
+        assert kwargs["max_turns"] == 1
+        assert kwargs["input"] == ["synthetic input"]
+
+
+def _make_gated_verifier_model(gate_on_call, error=None):
+    from agents.models.interface import Model
+    from openai.types.responses import (
+        Response, ResponseCompletedEvent, ResponseCreatedEvent,
+        ResponseOutputMessage, ResponseOutputText,
+    )
+
+    class GatedVerifierModel(Model):
+        def __init__(self):
+            self.started = asyncio.Event()
+            self.closed = asyncio.Event()
+            self.release = asyncio.Event()
+            self.calls = 0
+
+        async def get_response(self, *args, **kwargs):
+            raise AssertionError("Verifier requests must be streamed")
+
+        async def stream_response(self, *args, **kwargs):
+            self.calls += 1
+            call = self.calls
+            response = Response(
+                id=f"resp_synthetic_{call}", created_at=0, model="synthetic", object="response",
+                output=[], parallel_tool_calls=False, tool_choice="auto", tools=[],
+            )
+            try:
+                yield ResponseCreatedEvent(type="response.created", sequence_number=0, response=response)
+                if call == gate_on_call:
+                    self.started.set()
+                    await self.release.wait()
+                    if error is not None:
+                        raise error
+                text = (
+                    "not a JSON verdict" if call < gate_on_call
+                    else '{"passed": true, "reason": "stream complete", "nextAction": ""}'
+                )
+                response.output = [ResponseOutputMessage(
+                    id=f"msg_synthetic_{call}", type="message", role="assistant", status="completed",
+                    content=[ResponseOutputText(type="output_text", text=text, annotations=[])],
+                )]
+                response.status = "completed"
+                yield ResponseCompletedEvent(type="response.completed", sequence_number=1, response=response)
+            finally:
+                if call == gate_on_call:
+                    self.closed.set()
+
+    return GatedVerifierModel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gate_on_call", [1, 2], ids=["plain-verdict", "structured-retry"])
+async def test_verifier_cancellation_closes_the_real_sdk_stream(gate_on_call):
+    from agents import Agent, RunConfig
+    from siada.foundation.context import LLM_CONFIG, context_var_scope, get_context_var
+
+    model = _make_gated_verifier_model(gate_on_call)
+    agent = Agent(name="CodeGenAgent", model=model)
+    prior_config = object()
+    with patch(
+        "siada.services.siada_runner.SiadaRunner.get_agent", new=AsyncMock(return_value=agent),
+    ), patch(
+        "siada.services.sub_agent_run_config.build_sub_agent_run_config",
+        return_value=RunConfig(model=model, tracing_disabled=True),
+    ), context_var_scope(LLM_CONFIG, prior_config):
+        consumer = asyncio.create_task(verify_goal_with_context(_make_context(), ["synthetic input"]))
+        try:
+            await asyncio.wait_for(model.started.wait(), timeout=1)
+            consumer.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(consumer, timeout=1)
+            assert model.closed.is_set()
+            assert model.calls == gate_on_call
+            assert get_context_var(LLM_CONFIG) is prior_config
+        finally:
+            consumer.cancel()
+            await asyncio.gather(consumer, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gate_on_call", [1, 2], ids=["plain-verdict", "structured-retry"])
+async def test_verifier_stream_failure_closes_the_real_sdk_stream(gate_on_call):
+    from agents import Agent, RunConfig
+
+    model = _make_gated_verifier_model(gate_on_call, error=RuntimeError("synthetic stream failed"))
+    model.release.set()
+    agent = Agent(name="CodeGenAgent", model=model)
+    with patch(
+        "siada.services.siada_runner.SiadaRunner.get_agent", new=AsyncMock(return_value=agent),
+    ), patch(
+        "siada.services.sub_agent_run_config.build_sub_agent_run_config",
+        return_value=RunConfig(model=model, tracing_disabled=True),
+    ):
+        verdict = await asyncio.wait_for(
+            verify_goal_with_context(_make_context(), ["synthetic input"]), timeout=1,
+        )
+
+    assert verdict.passed is False
+    assert verdict.systemError is True
+    assert "synthetic stream failed" in verdict.reason
+    assert model.closed.is_set()
+    assert model.calls == gate_on_call
+
+
 @pytest.mark.asyncio
 async def test_verify_goal_with_context_returns_failed_verdict_on_exception():
     fake_agent = _FakeAgent(tools=[])
@@ -310,8 +574,8 @@ async def test_verify_goal_with_context_returns_failed_verdict_on_exception():
         "siada.services.siada_runner.SiadaRunner.get_agent",
         new=AsyncMock(return_value=fake_agent),
     ), patch(
-        "siada.services.goal.verifier.Runner.run",
-        new=AsyncMock(side_effect=RuntimeError("boom")),
+        "siada.services.goal.verifier.Runner.run_streamed",
+        new=MagicMock(return_value=_FakeStreamResult(error=RuntimeError("boom"))),
     ):
         verdict = await verify_goal_with_context(context, fork_input=["placeholder"])
 
@@ -333,7 +597,8 @@ async def test_verify_goal_with_context_returns_failed_verdict_on_unparsable_out
         "siada.services.siada_runner.SiadaRunner.get_agent",
         new=AsyncMock(return_value=fake_agent),
     ), patch(
-        "siada.services.goal.verifier.Runner.run", new=AsyncMock(return_value=fake_result)
+        "siada.services.goal.verifier.Runner.run_streamed",
+        new=MagicMock(side_effect=lambda *args, **kwargs: _FakeStreamResult(fake_result.final_output)),
     ):
         verdict = await verify_goal_with_context(context, fork_input=["placeholder"])
 
@@ -357,7 +622,8 @@ async def test_verify_goal_with_context_parses_json_wrapped_in_markdown_fence():
         "siada.services.siada_runner.SiadaRunner.get_agent",
         new=AsyncMock(return_value=fake_agent),
     ), patch(
-        "siada.services.goal.verifier.Runner.run", new=AsyncMock(return_value=fake_result)
+        "siada.services.goal.verifier.Runner.run_streamed",
+        new=MagicMock(return_value=_FakeStreamResult(fake_result.final_output)),
     ):
         verdict = await verify_goal_with_context(context, fork_input=["placeholder"])
 
@@ -387,7 +653,8 @@ async def test_verify_goal_with_context_parses_json_mixed_with_surrounding_prose
         "siada.services.siada_runner.SiadaRunner.get_agent",
         new=AsyncMock(return_value=fake_agent),
     ), patch(
-        "siada.services.goal.verifier.Runner.run", new=AsyncMock(return_value=fake_result)
+        "siada.services.goal.verifier.Runner.run_streamed",
+        new=MagicMock(return_value=_FakeStreamResult(fake_result.final_output)),
     ):
         verdict = await verify_goal_with_context(context, fork_input=["placeholder"])
 
@@ -424,14 +691,14 @@ async def test_run_goal_verification_composes_input_and_verify():
 
     captured = {}
 
-    async def fake_run(forked_agent, **kwargs):
+    def fake_run(forked_agent, **kwargs):
         captured["input"] = kwargs["input"]
-        return fake_result
+        return _FakeStreamResult(fake_result.final_output)
 
     with patch(
         "siada.services.siada_runner.SiadaRunner.get_agent",
         new=AsyncMock(return_value=fake_agent),
-    ), patch("siada.services.goal.verifier.Runner.run", new=fake_run):
+    ), patch("siada.services.goal.verifier.Runner.run_streamed", new=fake_run):
         verdict = await run_goal_verification(fake_file_session, goal, context)
 
     assert verdict.passed is True
@@ -501,8 +768,8 @@ async def test_verify_goal_with_context_returns_system_error_on_model_behavior_e
         "siada.services.siada_runner.SiadaRunner.get_agent",
         new=AsyncMock(return_value=fake_agent),
     ), patch(
-        "siada.services.goal.verifier.Runner.run",
-        new=AsyncMock(side_effect=ModelBehaviorError("bad tool call")),
+        "siada.services.goal.verifier.Runner.run_streamed",
+        new=MagicMock(return_value=_FakeStreamResult(error=ModelBehaviorError("bad tool call"))),
     ):
         verdict = await verify_goal_with_context(context, fork_input=["placeholder"])
 
@@ -525,8 +792,11 @@ async def test_retry_with_structured_output_returns_system_error_on_max_turns_ex
         "siada.services.siada_runner.SiadaRunner.get_agent",
         new=AsyncMock(return_value=fake_agent),
     ), patch(
-        "siada.services.goal.verifier.Runner.run",
-        new=AsyncMock(side_effect=[unparsable_result, MaxTurnsExceeded("boom")]),
+        "siada.services.goal.verifier.Runner.run_streamed",
+        new=MagicMock(side_effect=[
+            _FakeStreamResult(unparsable_result.final_output),
+            _FakeStreamResult(error=MaxTurnsExceeded("boom")),
+        ]),
     ):
         verdict = await verify_goal_with_context(context, fork_input=["placeholder"])
 
@@ -549,8 +819,11 @@ async def test_retry_with_structured_output_returns_system_error_on_model_behavi
         "siada.services.siada_runner.SiadaRunner.get_agent",
         new=AsyncMock(return_value=fake_agent),
     ), patch(
-        "siada.services.goal.verifier.Runner.run",
-        new=AsyncMock(side_effect=[unparsable_result, ModelBehaviorError("bad tool call")]),
+        "siada.services.goal.verifier.Runner.run_streamed",
+        new=MagicMock(side_effect=[
+            _FakeStreamResult(unparsable_result.final_output),
+            _FakeStreamResult(error=ModelBehaviorError("bad tool call")),
+        ]),
     ):
         verdict = await verify_goal_with_context(context, fork_input=["placeholder"])
 
@@ -571,8 +844,11 @@ async def test_retry_with_structured_output_returns_system_error_on_generic_exce
         "siada.services.siada_runner.SiadaRunner.get_agent",
         new=AsyncMock(return_value=fake_agent),
     ), patch(
-        "siada.services.goal.verifier.Runner.run",
-        new=AsyncMock(side_effect=[unparsable_result, RuntimeError("retry boom")]),
+        "siada.services.goal.verifier.Runner.run_streamed",
+        new=MagicMock(side_effect=[
+            _FakeStreamResult(unparsable_result.final_output),
+            _FakeStreamResult(error=RuntimeError("retry boom")),
+        ]),
     ):
         verdict = await verify_goal_with_context(context, fork_input=["placeholder"])
 

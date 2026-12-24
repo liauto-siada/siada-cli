@@ -9,7 +9,7 @@ from siada.foundation.logging import logger
 from siada.services.plugins.types import HookEntry, HookResponse, LoadedPlugin
 from siada.foundation.shell_env import make_user_shell_env
 
-_HOOK_TIMEOUT_SECONDS = 5
+_CONTEXT_OUTPUT_EVENTS = ("PreTurn", "UserPromptSubmit", "SessionStart")
 
 # Module-level active runner reference, set by controller before each turn.
 # Allows HookRunnerProcessor (inside the agent SDK stack) to call the
@@ -63,12 +63,12 @@ class HookRunner:
 
         For async-marked hooks (HookEntry.async_=True), the command is fired as
         a background task and an empty list is returned immediately.
-        Errors are logged and a default HookResponse is included so callers
-        can always treat the result as a non-empty list.
+        Failures return a UI notice and honor the entry's on_error policy.
+        A stop response prevents later commands for the same event.
         """
         entries = self._hooks.get(event, [])
         responses: list[HookResponse] = []
-        stdin_json = json.dumps(context or {})
+        stdin_json = json.dumps({**(context or {}), "hook_event_name": event})
 
         for hook_entry, plugin_name, plugin_path in entries:
             if not self._should_run(hook_entry, event, context):
@@ -82,6 +82,8 @@ class HookRunner:
                 hook_entry, plugin_name, plugin_path, event, stdin_json
             )
             responses.append(resp)
+            if not resp.continue_ or resp.decision == "block":
+                break
 
         return responses
 
@@ -102,6 +104,16 @@ class HookRunner:
 
     # ── private ───────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _failure(entry: HookEntry, plugin_name: str, event: str, detail: str) -> HookResponse:
+        reason = f"Hook '{event}' from plugin '{plugin_name}' {detail}"
+        logger.warning(reason)
+        return HookResponse(
+            continue_=entry.on_error != "stop",
+            stop_reason=reason if entry.on_error == "stop" else "",
+            message=reason,
+        )
+
     def _should_run(self, entry: HookEntry, event: str, context: dict | None) -> bool:
         if event in ("PreToolUse", "PostToolUse") and entry.matcher:
             tool_name = (context or {}).get("tool_name", "")
@@ -121,7 +133,7 @@ class HookRunner:
             result = subprocess.run(
                 entry.command,
                 shell=True,
-                timeout=_HOOK_TIMEOUT_SECONDS,
+                timeout=entry.timeout,
                 capture_output=True,
                 text=True,
                 input=stdin_data,
@@ -136,7 +148,7 @@ class HookRunner:
         except subprocess.TimeoutExpired:
             logger.warning(
                 f"Hook '{event}' from plugin '{plugin_name}' timed out after "
-                f"{_HOOK_TIMEOUT_SECONDS}s"
+                f"{entry.timeout}s"
             )
         except Exception as e:
             logger.warning(f"Hook '{event}' from plugin '{plugin_name}' failed: {e}")
@@ -163,33 +175,29 @@ class HookRunner:
             )
             stdout, stderr = await asyncio.wait_for(
                 proc.communicate(stdin_json.encode()),
-                timeout=_HOOK_TIMEOUT_SECONDS,
+                timeout=entry.timeout,
             )
             if proc.returncode != 0:
-                logger.warning(
-                    f"Hook '{event}' from plugin '{plugin_name}' exited with "
-                    f"code {proc.returncode}: {stderr.decode().strip()}"
+                return self._failure(
+                    entry, plugin_name, event,
+                    f"exited with code {proc.returncode}: {stderr.decode().strip()}",
                 )
             raw = stdout.decode().strip()
             if not raw:
                 return HookResponse.default()
             try:
-                return HookResponse.from_dict(json.loads(raw))
+                data = json.loads(raw)
             except json.JSONDecodeError:
-                logger.warning(
-                    f"Hook '{event}' from plugin '{plugin_name}' returned "
-                    f"non-JSON stdout: {raw[:200]}"
-                )
-                return HookResponse.default()
+                if event in _CONTEXT_OUTPUT_EVENTS:
+                    return HookResponse(additional_context=raw)
+                return HookResponse(message=raw)
+            if not isinstance(data, dict):
+                return self._failure(entry, plugin_name, event, "returned a JSON value instead of an object")
+            return HookResponse.from_dict(data)
         except asyncio.TimeoutError:
-            logger.warning(
-                f"Hook '{event}' from plugin '{plugin_name}' timed out after "
-                f"{_HOOK_TIMEOUT_SECONDS}s"
-            )
-            return HookResponse.default()
+            return self._failure(entry, plugin_name, event, f"timed out after {entry.timeout}s")
         except Exception as e:
-            logger.warning(f"Hook '{event}' from plugin '{plugin_name}' failed: {e}")
-            return HookResponse.default()
+            return self._failure(entry, plugin_name, event, f"failed: {e}")
         finally:
             if proc is not None and proc.returncode is None:
                 await self._terminate_process(proc)
@@ -216,7 +224,7 @@ class HookRunner:
             )
             _, stderr = await asyncio.wait_for(
                 proc.communicate(stdin_json.encode()),
-                timeout=_HOOK_TIMEOUT_SECONDS,
+                timeout=entry.timeout,
             )
             if proc.returncode != 0:
                 logger.warning(

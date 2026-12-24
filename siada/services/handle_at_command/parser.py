@@ -29,6 +29,22 @@ _KNOWN_BARE_FILENAMES = frozenset({
     'setup', 'manage', 'conftest',
 })
 
+_NPM_DEPRECATED_PACKAGE = re.compile(
+    r'\bnpm[ \t]+WARN[ \t]+deprecated[ \t]+'
+    r'(?P<package>(?:@[a-zA-Z0-9._~-]+/)?[a-zA-Z0-9._~-]+@[^\s:]+):',
+    re.IGNORECASE,
+)
+_NPM_REPLACEMENT = re.compile(
+    r'[ \t]*Use[ \t]+(?P<package>@[a-zA-Z0-9._~-]+/[a-zA-Z0-9._~-]+)'
+    r'[ \t]+instead\b',
+    re.IGNORECASE,
+)
+_EMAIL_ADDRESS = re.compile(
+    r'(?<![\w.+-])[\w.+-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.[a-zA-Z]{2,}\b',
+    # Unicode identifiers would mistake Chinese text adjacent to @file.py for email.
+    re.ASCII,
+)
+
 
 class AtCommandParser:
     """Parser for @ commands in user queries"""
@@ -76,7 +92,9 @@ class AtCommandParser:
             # If config cannot be read or parsed, gracefully fall back to no extra rules
             return []
     
-    def parse_all_at_commands(self, query: str) -> List[AtCommandPart]:
+    def parse_all_at_commands(
+        self, query: str, *, _ignored_at_indices: set[int] | None = None,
+    ) -> List[AtCommandPart]:
         """
         Parse all @ commands from the query string
         
@@ -94,7 +112,7 @@ class AtCommandParser:
         
         while current_index < len(query):
             # Find next unescaped '@'
-            at_index = self._find_next_unescaped_at(query, current_index)
+            at_index = self._find_next_unescaped_at(query, current_index, _ignored_at_indices)
             
             if at_index == -1:
                 # No more '@' symbols, add remaining text
@@ -134,7 +152,9 @@ class AtCommandParser:
         - Hex-like tokens from logs such as ``@2f2e49`` or ``@0x3db83141`` are
           considered invalid @ commands and left as plain text.
         """
-        parts = self.parse_all_at_commands(query)
+        if not query:
+            return []
+        parts = self.parse_all_at_commands(query, _ignored_at_indices=self._literal_at_indices(query))
         if not parts:
             return parts
 
@@ -216,7 +236,30 @@ class AtCommandParser:
 
         return merged_parts
     
-    def _find_next_unescaped_at(self, query: str, start_index: int) -> int:
+    @staticmethod
+    def _literal_at_indices(query: str) -> set[int]:
+        """Keep npm warning package names and email addresses as literal text."""
+        indices: set[int] = set()
+
+        def ignore_group(match: re.Match, group: str | int = 0) -> None:
+            start, end = match.span(group)
+            indices.update(index for index in range(start, end) if query[index] == '@')
+
+        for match in _EMAIL_ADDRESS.finditer(query):
+            ignore_group(match)
+
+        for match in _NPM_DEPRECATED_PACKAGE.finditer(query):
+            ignore_group(match, 'package')
+            # Only consume the immediate npm replacement, not later user instructions.
+            replacement = _NPM_REPLACEMENT.match(query, match.end())
+            if replacement:
+                ignore_group(replacement, 'package')
+
+        return indices
+
+    def _find_next_unescaped_at(
+        self, query: str, start_index: int, ignored_at_indices: set[int] | None = None,
+    ) -> int:
         """
         Find the next unescaped '@' symbol
         
@@ -230,6 +273,9 @@ class AtCommandParser:
         index = start_index
         while index < len(query):
             if query[index] == '@':
+                if ignored_at_indices and index in ignored_at_indices:
+                    index += 1
+                    continue
                 # Check if it's escaped (preceded by backslash)
                 if index > 0 and query[index - 1] == '\\':
                     index += 1

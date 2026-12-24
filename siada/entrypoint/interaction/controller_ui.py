@@ -180,11 +180,15 @@ class ControllerUI:
                 f"[ControllerUI] Failed to send ACP notification {method}: {e}"
             )
 
-    def register_notification_handler(self) -> None:
+    def register_notification_handler(
+        self, diff_handler: Callable[[str, dict], None] | None = None,
+    ) -> None:
         """Register the IO callback dispatching frontend JSON-RPC notifications.
 
         The handler always resolves the session through ``_get_session()``, so
         after a /clear the very same callback targets the new session.
+        ``diff_handler`` receives diff/commit requests as ``(method, params)``;
+        the caller must be thread-safe because this runs in a worker thread.
         """
         if not self.config.acp_mode or not self.config.io:
             return
@@ -192,6 +196,11 @@ class ControllerUI:
         def notification_handler(method: str, params: dict):
             if method == "session/pullHistory":
                 self.sync_history_state(self._get_session())
+            elif method in ("ui/requestDiffFile", "_ui/requestDiffFile",
+                            "ui/requestCommitFiles", "_ui/requestCommitFiles",
+                            "ui/requestDiffRefresh", "_ui/requestDiffRefresh"):
+                if diff_handler is not None:
+                    diff_handler(method, params if isinstance(params, dict) else {})
             else:
                 logging.debug(f"[ControllerUI] Unhandled notification: {method}")
 

@@ -91,6 +91,23 @@ def push_sub_agent_message(
     if is_complete is not None:
         entry["isComplete"] = is_complete
     _send_notification("context/subAgentMessage", {"id": sa_id, "entry": entry})
+    from siada.services.agent_control import current_agent_control
+    control = current_agent_control.get()
+    if control is not None and sa_id in control._agents:
+        session = control._agents[sa_id].session
+        if session is not None:
+            session.note(kind, text or "", entry_id=entry_id, **{
+                key: value for key, value in entry.items() if key not in {"id", "kind", "text"}
+            })
+            if kind == "thinking" and entry_id is not None:
+                # The current entry is cumulative; resending the entire transcript
+                # for every reasoning update amplifies output as history grows.
+                control.emit("context/agentEntry", {
+                    "agentId": sa_id, "sequence": session.sequence,
+                    "entry": dict(next(item for item in session.entries if item.get("id") == entry_id)),
+                })
+            else:
+                control.emit("context/agentSnapshot", control.view(sa_id))
 
 
 def finish_sub_agent(

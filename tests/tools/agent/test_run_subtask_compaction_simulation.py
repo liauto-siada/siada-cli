@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import pytest_asyncio
 from agents import Agent, RunConfig, RunContextWrapper, Runner, function_tool
 from agents.exceptions import MaxTurnsExceeded
 from agents.items import ModelResponse
@@ -21,7 +22,10 @@ from siada.foundation.code_agent_context import CodeAgentContext
 from siada.models.model_run_config import ModelRunConfig
 from siada.provider import provider_factory
 from siada.provider.token_counting import TokenCountingInfo
+from siada.services import managed_agent_session as managed_session_module
+from siada.services.agent_control import close_loop_agent_controls
 from siada.services.file_session import FileSession
+from siada.services.managed_agent_session import ManagedAgentSession
 from siada.session.session_models import RunningSession
 from siada.tools.agent import sub_agent_compaction_filter as compaction_module
 from tests.tools.agent.test_sub_agent_compaction_e2e import (
@@ -36,6 +40,22 @@ subtask_module = importlib.import_module("siada.tools.agent.run_subtask")
 agent_module = importlib.import_module("siada.agent_hub.coder.sub_task_agent")
 
 
+@pytest_asyncio.fixture(autouse=True)
+async def release_test_agent_controls():
+    yield
+    await close_loop_agent_controls()
+
+
+@pytest.fixture(autouse=True)
+def isolate_lifecycle_simulations_from_prompt_family(monkeypatch):
+    """Keep these prompt-agnostic lifetime probes on their shared default instance."""
+    monkeypatch.setattr(
+        compaction_module,
+        "SummarizeWithHeaderCompaction",
+        lambda **kwargs: compaction_module._STRATEGY,
+    )
+
+
 @pytest.fixture(autouse=True)
 def synthetic_counting_provider(monkeypatch):
     provider = SimpleNamespace(get_token_counting_info=TokenCountingInfo)
@@ -45,6 +65,18 @@ def synthetic_counting_provider(monkeypatch):
         return provider
 
     monkeypatch.setattr(provider_factory, "get_provider", resolve)
+    monkeypatch.setattr(compaction_module._STRATEGY, "recent_tokens", 1)
+
+    # The small run windows exercise retention, input ownership, and retries;
+    # the synthetic summary service accepts its full prompt and source input.
+    # Summary budget rejection has separate deterministic regression coverage.
+    real_summary_call = strategy_module.CompactionStrategy.call_llm_to_compact
+
+    async def summarize(self, model_run_config, history_to_compact, **kwargs):
+        kwargs["budget_tokens"] = 128_000
+        return await real_summary_call(self, model_run_config, history_to_compact, **kwargs)
+
+    monkeypatch.setattr(strategy_module.CompactionStrategy, "call_llm_to_compact", summarize)
 
 
 def _summary_response(text: str) -> ModelResponse:
@@ -102,7 +134,7 @@ async def test_run_subtask_real_compaction_simulation(
     monkeypatch.delenv("SIADA_COMPACT_MODEL", raising=False)
     logs = tmp_path / "logs"
     instruction = "Inspect the synthetic module and report its result."
-    summary = "<context>synthetic-summary: Earlier inspection completed; continue the task.</context>"
+    summary = f"<context>synthetic-summary: Earlier inspection completed; {instruction}</context>"
     payload = "\n".join(
         f"def synthetic_{index:04d}(): return {index} * 7 + {index % 13}"
         for index in range(120)
@@ -156,9 +188,9 @@ async def test_run_subtask_real_compaction_simulation(
 
     sessions = []
 
-    class ObservedSession(compaction_module.InMemorySession):
-        def __init__(self):
-            super().__init__()
+    class ObservedSession(ManagedAgentSession):
+        def __init__(self, agent_id: str, path: Path | None = None) -> None:
+            super().__init__(agent_id, path)
             self.saves = []
             sessions.append(self)
 
@@ -180,7 +212,7 @@ async def test_run_subtask_real_compaction_simulation(
             requests.append({
                 "model_turn": len(requests) + 1, "items": len(items),
                 "tokens": compaction_module.calculate_tokens(cfg.model_name, items),
-                "summary_present": {"role": "user", "content": summary} in items,
+                "summary_present": any(strategy_module.CompactionStrategy.checkpoint_kind(item) == "checkpoint" for item in items),
                 "original_input_copies": items.count({"role": "user", "content": instruction}),
             })
             return await super().get_response(system_instructions, input, *args, **kwargs)
@@ -191,7 +223,7 @@ async def test_run_subtask_real_compaction_simulation(
     ]
     model = ObservedModel(steps)
     client = SimpleNamespace(completion=AsyncMock(return_value=_summary_response(summary)))
-    with patch.object(subtask_module, "InMemorySession", ObservedSession), \
+    with patch.object(managed_session_module, "ManagedAgentSession", ObservedSession), \
          patch.object(agent_module, "_build_default_tools", return_value=[synthetic_lookup]), \
          patch.object(compaction_module, "get_log_directory", return_value=str(logs)), \
          patch.object(strategy_module, "one_shot_completion", client.completion), \
@@ -203,16 +235,20 @@ async def test_run_subtask_real_compaction_simulation(
         )
 
     assert result == "simulation completed"
-    compact.assert_awaited_once()
+    assert compact.await_count >= 1
     client.completion.assert_awaited_once()
     final_items = await sessions[0].get_items()
     assert final_items.count({"role": "user", "content": instruction}) == 1
+    assert instruction in summary
     assert requests[-1]["summary_present"]
     first_summary_turn = next(request["model_turn"] for request in requests if request["summary_present"])
     assert first_summary_turn == (1 if fork else 3)
     output_ids = [item["call_id"] for item in final_items if item.get("type") == "function_call_output"]
     assert output_ids[-1] == "new-3"
-    assert all(request["original_input_copies"] == 1 for request in requests)
+    assert all(
+        request["original_input_copies"] == 1
+        for request in requests
+    )
     assert tools_used == ([3] if fork else [1, 2, 3])
     assert context.sub_agent_items[-1].status == "completed"
     assert await store.get_context_snapshot() == parent_snapshot
@@ -224,6 +260,11 @@ async def test_run_subtask_real_compaction_simulation(
     dumps = [json.loads(line) for line in dump_file.read_text().splitlines()]
     before = next(entry for entry in dumps if entry["label"] == "before-compaction")
     after = next(entry for entry in dumps if entry["label"] == "after-compaction")
+    assert before["items"].count({"role": "user", "content": instruction}) == 1
+    assert after["items"].count({"role": "user", "content": instruction}) == 1
+    assert strategy_module.CompactionStrategy.checkpoint_text(after["items"][0]) == summary
+    if not fork:
+        assert instruction in json.dumps(client.completion.await_args.args[0])
     assert dumps[-1]["label"] == "subtask-finished"
     assert dumps[-1]["items"] == final_items
     before_tokens = compaction_module.calculate_tokens(cfg.model_name, before["items"])
@@ -231,9 +272,11 @@ async def test_run_subtask_real_compaction_simulation(
     assert before_tokens >= cfg.context_window - 60_000
     assert after_tokens < cfg.context_window - 60_000
     assert after_tokens < before_tokens
-    assert after["item_count"] < before["item_count"]
+    from siada.services.compaction_recovery import is_runtime_snapshot
+
+    assert sum(not is_runtime_snapshot(item) for item in after["items"]) <= before["item_count"]
     if fork:
-        assert not any(item.get("call_id", "").startswith("old-") for item in after["items"])
+        assert _assert_tool_pairs(after["items"]) == {"old-2"}
     for items in [after["items"], *model.received_inputs, final_items]:
         calls = [item["call_id"] for item in items if item.get("type") == "function_call"]
         outputs = [item["call_id"] for item in items if item.get("type") == "function_call_output"]
@@ -272,7 +315,7 @@ async def test_run_subtask_multicycle_simulation(
         for index in range(lines)
     )
     tools_used = []
-    rounds = 24 if width == 1 else 12
+    rounds = 24 if width == 1 else 18
 
     @function_tool
     async def synthetic_lookup(stage: int) -> str:
@@ -305,7 +348,7 @@ async def test_run_subtask_multicycle_simulation(
     cfg, context, store = await _simulation_parent(tmp_path, history)
     # The successful matrix budgets for one entire latest parallel group.
     # Smaller/uncompressible keep budgets are exercised separately.
-    cfg.context_window *= width
+    cfg.context_window = 8_000 * width
     # Scale the fixed headroom with the synthetic window to retain the
     # tight keep budgets exercised by this long-chain matrix.
     monkeypatch.setattr(threshold_module, "COMPACTION_HEADROOM_TOKENS", 1800 * width)
@@ -319,9 +362,9 @@ async def test_run_subtask_multicycle_simulation(
     summaries = []
     input_summarized = False
 
-    class ObservedSession(compaction_module.InMemorySession):
-        def __init__(self):
-            super().__init__()
+    class ObservedSession(ManagedAgentSession):
+        def __init__(self, agent_id: str, path: Path | None = None) -> None:
+            super().__init__(agent_id, path)
             self.input_saves = []
             sessions.append(self)
 
@@ -339,8 +382,8 @@ async def test_run_subtask_multicycle_simulation(
             assert input == items
             present = _assert_tool_pairs(items)
             assert not (present & removed_ids), "SDK resurrected a summarized tool group"
-            # Fork's header belongs to the parent; the task input may later be
-            # summarized. Its disappearance must be owned by compaction, and
+            # The task input may later be summarized along with older history.
+            # Its disappearance must be owned by compaction, and
             # the SDK must never resurrect it afterward.
             assert items.count({"role": "user", "content": instruction}) == int(not input_summarized)
             turn = len(requests)
@@ -413,11 +456,11 @@ async def test_run_subtask_multicycle_simulation(
     model = ObservedModel(script)
     logs = tmp_path / "logs"
     client = SimpleNamespace(completion=AsyncMock(side_effect=summarize))
-    with patch.object(subtask_module, "InMemorySession", ObservedSession), \
+    with patch.object(managed_session_module, "ManagedAgentSession", ObservedSession), \
          patch.object(agent_module, "_build_default_tools", return_value=[synthetic_lookup]), \
          patch.object(compaction_module, "get_log_directory", return_value=str(logs)), \
          patch.object(strategy_module, "one_shot_completion", client.completion), \
-         patch.object(compaction_module._STRATEGY, "compact", side_effect=observe_compact), \
+          patch.object(compaction_module._STRATEGY, "compact", side_effect=observe_compact), \
          patch("siada.tools.agent.sub_agent_notifier._send_notification"), \
          patch.object(subtask_module.settings, "MAX_TURNS", rounds + 2):
         result = await subtask_module.run_subtask_impl(
@@ -536,20 +579,17 @@ def test_end_boundary_retreats_before_complete_parallel_group(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("width", [1, 3], ids=["serial", "parallel"])
-async def test_latest_tool_group_over_keep_budget_preserves_session(
+async def test_latest_tool_group_over_keep_budget_is_trimmed_without_breaking_pairs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, width: int,
 ) -> None:
-    """An unsatisfiable keep budget falls back without corrupting tool history.
-
-    This characterizes the existing limitation, not a context-size guarantee:
-    callers may still face provider overflow until tool output is bounded.
-    """
+    """Basic trimming keeps the latest group and never sends the oversized original."""
     monkeypatch.setenv("SIADA_SUBAGENT_DUMP", "0")
     monkeypatch.delenv("SIADA_COMPACT_MODEL", raising=False)
     cfg, context, store = await _simulation_parent(tmp_path, [])
     cfg.context_window = 1800 * width
     original_parent = await store.get_context_snapshot()
-    payload = "synthetic oversized tool result " * 500
+    # Keep the truncated head and tail over budget even for a single tool call.
+    payload = "0 1 2 3 4 5 6 7 8 9 " * 500
     rounds = 6
 
     @function_tool
@@ -563,17 +603,22 @@ async def test_latest_tool_group_over_keep_budget_preserves_session(
     ) for offset in range(width)] for turn in range(rounds)] + [[_text("finished")]]
     sessions = []
     errors = []
+    trimmed_results = []
 
-    class ObservedSession(compaction_module.InMemorySession):
-        def __init__(self):
-            super().__init__()
+    class ObservedSession(ManagedAgentSession):
+        def __init__(self, agent_id: str, path: Path | None = None) -> None:
+            super().__init__(agent_id, path)
             sessions.append(self)
 
     class ObservedModel(_ScriptedModel):
         async def get_response(self, system_instructions, input, *args, **kwargs):
             assert input == await sessions[0].get_items()
             assert input.count({"role": "user", "content": "oversized task"}) == 1
-            assert len(_assert_tool_pairs(input)) == self._turn * width
+            ids = _assert_tool_pairs(input)
+            if self._turn:
+                assert {f"call-{self._turn - 1}-{offset}" for offset in range(width)} <= ids
+                trimmed_results.extend(item["output"] for item in input if item.get("type") == "function_call_output")
+            assert compaction_module.calculate_tokens(cfg.model_name, input) <= threshold_module.get_request_token_limit(cfg.context_window)
             return await super().get_response(system_instructions, input, *args, **kwargs)
 
     actual_compact = compaction_module._STRATEGY.compact
@@ -581,15 +626,15 @@ async def test_latest_tool_group_over_keep_budget_preserves_session(
     async def observe_compact(model_run_config, items, **kwargs):
         try:
             return await actual_compact(model_run_config, items, **kwargs)
-        except ValueError as exc:
-            assert str(exc) == "No messages to keep after trimming"
+        except compaction_module.CompactionError as exc:
+            assert "retention hard budget" in str(exc)
             assert await sessions[0].get_items() == items
             errors.append(str(exc))
             raise
 
     model = ObservedModel(script)
     client = SimpleNamespace(completion=AsyncMock(return_value=_summary_response("<context>oversized summary</context>")))
-    with patch.object(subtask_module, "InMemorySession", ObservedSession), \
+    with patch.object(managed_session_module, "ManagedAgentSession", ObservedSession), \
          patch.object(agent_module, "_build_default_tools", return_value=[oversized_lookup]), \
          patch.object(strategy_module, "one_shot_completion", client.completion), \
          patch.object(compaction_module._STRATEGY, "compact", side_effect=observe_compact), \
@@ -601,13 +646,13 @@ async def test_latest_tool_group_over_keep_budget_preserves_session(
     assert result == "finished"
     assert errors, "The synthetic latest group must exceed the keep budget"
     assert len(model.received_inputs) == rounds + 1
-    assert len(_assert_tool_pairs(await sessions[0].get_items())) == rounds * width
+    assert len(_assert_tool_pairs(await sessions[0].get_items())) >= width
+    assert any("truncated" in output and len(output) < len(payload) for output in trimmed_results)
     assert context.sub_agent_items[-1].status == "completed"
     assert await store.get_context_snapshot() == original_parent
-    assert compaction_module.calculate_tokens(cfg.model_name, await sessions[0].get_items()) > cfg.context_window
     print("SUBAGENT_OVERSIZED " + json.dumps({
         "width": width, "tool_calls": rounds * width, "compaction_failures": len(errors),
-        "context_over_window": True, "history_intact": True,
+        "oversized_request_sent": False, "parent_context_unchanged": True,
     }, sort_keys=True))
 
 
@@ -621,7 +666,7 @@ async def test_real_token_threshold_boundary(offset: int, monkeypatch: pytest.Mo
     session = compaction_module.InMemorySession()
     items = [{"role": "user", "content": "synthetic text " * 100}]
     await session.add_items(items)
-    tokens = compaction_module.calculate_tokens("gpt-4o", items)
+    tokens = compaction_module.calculate_tokens("gpt-4o", items) + compaction_module.calculate_tokens("gpt-4o", "sys")
     # This config is a threshold probe only, not a provider context-window claim.
     cfg = SimpleNamespace(model_name="gpt-4o", context_window=tokens - offset + 60_000)
     assert compaction_module._STRATEGY.should_compact(tokens, cfg) == (offset >= 0)
@@ -688,6 +733,8 @@ async def test_multicompaction_model_failure_and_retry(streamed: bool, monkeypat
         assert f"retry-{rounds - 1}" in retained
         assert len(retained) < rounds
         assert before_retry.count({"role": "user", "content": "retry task"}) == 1
+        assert strategy_module.CompactionStrategy.checkpoint_text(before_retry[0]) == summary
+        assert "retry task" in json.dumps(client.completion.await_args_list[0].args[0])
         assert tools_used == list(range(rounds))
 
         recovered_model = _ScriptedModel([[_text("recovered after multiple compactions")]])
@@ -720,6 +767,9 @@ async def test_stream_cancel_and_retry_after_admission(phase: str) -> None:
     settled = asyncio.Event()
     request_items = []
     summary = "<context>synthetic cancellation summary</context>"
+    expected_checkpoint = strategy_module.CompactionStrategy.create_compressed_message_history(
+        compaction_module._STRATEGY, summary, [{"role": "user", "content": "new task"}],
+    )[0]
 
     async def summarize(input, **kwargs):
         if phase == "summary" and not entered.is_set():
@@ -763,13 +813,13 @@ async def test_stream_cancel_and_retry_after_admission(phase: str) -> None:
                 assert before_cancel == history + [{"role": "user", "content": "new task"}]
             else:
                 assert request_items == [before_cancel]
-                assert {"role": "user", "content": summary} in before_cancel
+                assert expected_checkpoint in before_cancel
             retry_model = _ScriptedModel([[_text("recovered")]])
             retry = await _run_agent(Agent(name="retry", model=retry_model), session, config, streamed=True, input="new task")
             assert retry.final_output == "recovered"
             final_items = await session.get_items()
             assert final_items.count({"role": "user", "content": "new task"}) == 1
-            assert {"role": "user", "content": summary} in final_items
+            assert expected_checkpoint in final_items
         finally:
             result.cancel()
             if not consumer.done():
@@ -787,9 +837,9 @@ async def test_subtask_max_turn_failure_preserves_context(
     parent = await store.get_context_snapshot()
     sessions = []
 
-    class ObservedSession(compaction_module.InMemorySession):
-        def __init__(self):
-            super().__init__()
+    class ObservedSession(ManagedAgentSession):
+        def __init__(self, agent_id: str, path: Path | None = None) -> None:
+            super().__init__(agent_id, path)
             sessions.append(self)
 
     @function_tool
@@ -801,7 +851,7 @@ async def test_subtask_max_turn_failure_preserves_context(
         id=f"call-{i}", call_id=f"call-{i}", name="bounded_tool", arguments="{}", type="function_call",
     )] for i in range(3)]
     model = _ScriptedModel(script)
-    with patch.object(subtask_module, "InMemorySession", ObservedSession), \
+    with patch.object(managed_session_module, "ManagedAgentSession", ObservedSession), \
          patch.object(agent_module, "_build_default_tools", return_value=[bounded_tool]), \
          patch("siada.tools.agent.sub_agent_notifier._send_notification"), \
          patch.object(subtask_module.settings, "MAX_TURNS", 2):
@@ -812,6 +862,7 @@ async def test_subtask_max_turn_failure_preserves_context(
     assert len(model.received_inputs) == 2
     assert context.sub_agent_items[-1].status == "failed"
     assert _assert_tool_pairs(await sessions[0].get_items()) == {"call-0", "call-1"}
+    assert not sessions[0]._admitted_inputs
     assert await store.get_context_snapshot() == parent
 
 
@@ -836,10 +887,11 @@ async def test_concurrent_subtasks_keep_compaction_isolated(
     sessions = {}
     tools_used = {label: [] for label in labels}
     summary_counts = {label: 0 for label in labels}
+    input_summarized = {label: False for label in labels}
     rounds = 12
     logs = tmp_path / "logs"
 
-    class ObservedSession(compaction_module.InMemorySession):
+    class ObservedSession(ManagedAgentSession):
         async def admit_input(self, admission_id: str, items: list) -> None:
             await super().admit_input(admission_id, items)
             label = next(label for label in labels if instructions[label] == items[0]["content"])
@@ -863,7 +915,9 @@ async def test_concurrent_subtasks_keep_compaction_isolated(
 
         async def get_response(self, system_instructions, input, *args, **kwargs):
             assert input == await sessions[self.label].get_items()
-            assert input.count({"role": "user", "content": instructions[self.label]}) == 1
+            assert input.count({"role": "user", "content": instructions[self.label]}) == int(
+                not input_summarized[self.label]
+            )
             other = next(label for label in labels if label != self.label)
             assert instructions[other] not in json.dumps(input)
             assert all(identity.startswith(self.label + "-") for identity in _assert_tool_pairs(input))
@@ -893,10 +947,27 @@ async def test_concurrent_subtasks_keep_compaction_isolated(
 
     client = SimpleNamespace(completion=AsyncMock(side_effect=summarize))
     models = {label: ObservedModel(label) for label in labels}
-    with patch.object(subtask_module, "InMemorySession", ObservedSession), \
+    actual_compact = compaction_module._STRATEGY.compact
+
+    async def observe_compact(model_run_config, items, **kwargs):
+        serialized = json.dumps(items)
+        owners = [label for label in labels if instructions[label] in serialized]
+        assert len(owners) == 1
+        label = owners[0]
+        original_input = {"role": "user", "content": instructions[label]}
+        assert items.count(original_input) == int(not input_summarized[label])
+        result = await actual_compact(model_run_config, items, **kwargs)
+        if result.compacted and original_input not in result.messages:
+            assert result.summary and instructions[label] in result.summary
+            input_summarized[label] = True
+        assert result.messages.count(original_input) == int(not input_summarized[label])
+        return result
+
+    with patch.object(managed_session_module, "ManagedAgentSession", ObservedSession), \
          patch.object(agent_module, "_build_default_tools", return_value=[concurrent_lookup]), \
          patch.object(compaction_module, "get_log_directory", return_value=str(logs)), \
          patch.object(strategy_module, "one_shot_completion", client.completion), \
+          patch.object(compaction_module._STRATEGY, "compact", side_effect=observe_compact), \
          patch("siada.tools.agent.sub_agent_notifier._send_notification"), \
          patch.object(subtask_module.settings, "MAX_TURNS", rounds + 2):
         results = await asyncio.wait_for(asyncio.gather(*(
@@ -916,6 +987,7 @@ async def test_concurrent_subtasks_keep_compaction_isolated(
         assert summary_counts[label] >= 3
         final_items = await sessions[label].get_items()
         assert len(models[label].received_inputs) == rounds + 1
+        assert not input_summarized[label]
         assert final_items.count({"role": "user", "content": instructions[label]}) == 1
         assert _assert_tool_pairs(final_items) < {f"{label}-{i}" for i in range(rounds)}
         path = logs / "sub_agent_dumps" / f"{sessions[label].session_id}.jsonl"

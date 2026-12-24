@@ -8,7 +8,7 @@ import { SiadaACPClient } from '../client.js';
 import { logger } from '../../utils/logger.js';
 
 describe('command output during a live model stream', () => {
-  it('does not use slash-command buffers or stop the active animation', () => {
+  it.each(['status', 'diff'])('keeps %s output independent of the active animation and stream', command => {
     const adapter = new SiadaACPAdapter();
     const result = vi.fn(), stop = vi.fn(), message = vi.fn();
     adapter.on('ui:commandResult', result);
@@ -16,7 +16,7 @@ describe('command output during a live model stream', () => {
     adapter.on('message', message);
     const stream = { isActive: true, content: ['unfinished model output'] };
     (adapter as any).streamingBuffer = stream;
-    const params = { commandId: 'q', command: 'status', content: 'Model: synthetic' };
+    const params = { commandId: 'q', requestId: 'r', command, content: 'synthetic query output' };
     (adapter as any).tryParseACPJson(JSON.stringify({
       jsonrpc: '2.0', method: 'ui/commandResult', params,
     }));
@@ -26,9 +26,62 @@ describe('command output during a live model stream', () => {
     expect(stop).not.toHaveBeenCalled();
     expect(message).not.toHaveBeenCalled();
   });
+
+  it('routes the SDK underscore-prefixed extension notification to the same event', () => {
+    const adapter = new SiadaACPAdapter();
+    const result = vi.fn();
+    adapter.on('ui:commandResult', result);
+    const params = { commandId: 'q', requestId: 'r', command: 'diff', content: 'synthetic query output' };
+    expect((adapter as any).tryParseACPJson(JSON.stringify({
+      jsonrpc: '2.0', method: '_ui/commandResult', params,
+    }))).toBe(true);
+    expect(result).toHaveBeenCalledWith(params);
+  });
+
+  it('routes lazily loaded diff file patches to the diff pane event', () => {
+    const adapter = new SiadaACPAdapter();
+    const result = vi.fn();
+    adapter.on('ui:diffFileResult', result);
+    const params = { requestId: 'r', path: 'src/a.ts', content: '+one', error: false };
+    for (const method of ['ui/diffFileResult', '_ui/diffFileResult']) {
+      expect((adapter as any).tryParseACPJson(JSON.stringify({
+        jsonrpc: '2.0', method, params,
+      }))).toBe(true);
+    }
+    expect(result).toHaveBeenCalledWith(params);
+  });
+});
+
+describe('model switch notifications', () => {
+  it.each([undefined, 1_000_000])('routes ui/modelChanged with context limit %s', contextMax => {
+    const adapter = new SiadaACPAdapter();
+    const changed = vi.fn();
+    adapter.on('ui:modelChanged', changed);
+    const params = { model: 'synthetic-model', ...(contextMax === undefined ? {} : { contextMax }) };
+    for (const method of ['ui/modelChanged', '_ui/modelChanged']) {
+      expect((adapter as any).tryParseACPJson(JSON.stringify({
+        jsonrpc: '2.0', method, params,
+      }))).toBe(true);
+    }
+    expect(changed).toHaveBeenCalledWith(params);
+    expect(changed).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe('ACP log correlation', () => {
+  it('transmits the diff caller request ID through the real client and adapter', async () => {
+    const client = new SiadaACPClient({} as any);
+    const write = vi.fn(() => true);
+    (client as any).connected = true;
+    (client.adapter as any).process = { stdin: { write, writable: true } };
+    (client.adapter as any).isReady = true;
+    await client.sendMessage('/diff', undefined, { requestId: 'diff-request' });
+    const envelope = JSON.parse(write.mock.calls[0][0].split('\n')[1]);
+    expect(envelope.prompt).toBe('/diff');
+    expect(envelope._meta.siadaLog.requestId).toBe('diff-request');
+    expect(envelope.queue_id).toBeUndefined();
+  });
+
   it('transmits a unique request identifier without altering prompt or image fields', async () => {
     const adapter = new SiadaACPAdapter();
     const write = vi.fn(() => true);
@@ -152,8 +205,7 @@ describe('SiadaACPAdapter handleACPSessionUpdate', () => {
       (adapter as any).handleACPSessionUpdate({
         params: { reason: 'input_ready', metadata: { animation_control: 'stop' } },
       });
-      expect(emit).toHaveBeenCalledOnce();
-      expect(emit).toHaveBeenCalledWith('animation:stop');
+      expect(emit.mock.calls).toEqual([['turn:end'], ['animation:stop']]);
     },
   );
 

@@ -9,6 +9,8 @@ import { MarkdownText } from '../src/components/common/MarkdownText.js';
 import { TerminalScreen } from './helpers/terminalScreen.js';
 import { ConversationViewport } from '../src/components/Chat/ConversationViewport.js';
 import { isMermaidControlAt } from '../src/utils/mermaidControls.js';
+import { NoAltScreenContext } from '../src/contexts/TerminalModeContext.js';
+import { NativeHistoryOutputContext } from '../src/contexts/NativeHistoryOutputContext.js';
 
 vi.mock('../src/utils/logger.js', () => ({
   logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
@@ -37,13 +39,14 @@ const clean = (value: string) => value.replace(/\x1b\[[0-9;]*m/g, '');
 const apps: ReturnType<typeof render>[] = [];
 afterEach(() => { for (const app of apps.splice(0)) { app.unmount(); app.cleanup(); } });
 
-async function mount(content: React.ReactNode, columns = 42) {
+async function mount(content: React.ReactNode, columns = 42, native = false) {
   const stdout = Object.assign(new PassThrough(), { columns, rows: 40 });
   const stdin = Object.assign(new PassThrough(), { isTTY: false, isRaw: undefined });
   const terminal = new TerminalScreen(40, columns);
   stdout.on('data', value => terminal.feed(String(value)));
   let output: string | undefined;
-  const app = render(<KeypressProvider>{content}</KeypressProvider>, {
+  const wrapped = <KeypressProvider>{content}</KeypressProvider>;
+  const app = render(native ? <NoAltScreenContext.Provider value={true}>{wrapped}</NoAltScreenContext.Provider> : wrapped, {
     stdout, stdin, patchConsole: false, exitOnCtrlC: false, maxFps: 0,
     onRender: value => { output = clean(value.output); },
   });
@@ -95,6 +98,34 @@ describe('Mermaid column slicing', () => {
 });
 
 describe('Mermaid horizontal navigation in actual Ink output', () => {
+  it('supports Ctrl+Alt arrows with native mouse reporting disabled', async () => {
+    const view = await mount(<MarkdownText content={fenced} availableWidth={40} />, 42, true);
+    const before = view.output();
+    await view.click('▶');
+    expect(view.output()).toBe(before);
+    process.stdin.emit('data', '\x1b[1;7C');
+    await vi.waitFor(() => expect(view.output()).toContain('37–76'));
+    process.stdin.emit('data', '\x1b[1;7D');
+    await vi.waitFor(() => expect(view.output()).toContain('1–40'));
+  });
+  it('moves only the first visible diagram on a keyboard event', async () => {
+    const view = await mount(<MarkdownText content={`${fenced}\n\n${fenced}`} availableWidth={40} />, 42, true);
+    process.stdin.emit('data', '\x1b[1;7C');
+    await vi.waitFor(() => expect(view.output()).toContain('37–76'));
+    const ranges = view.output().split('\n').filter(line => line.includes(' / '));
+    expect(ranges[0]).toContain('37–76');
+    expect(ranges[1]).toContain('1–40');
+  });
+  it('prints all horizontal pages into immutable history without dead arrow controls', async () => {
+    const view = await mount(<NativeHistoryOutputContext.Provider value={true}>
+      <MarkdownText content={fenced} availableWidth={40} />
+    </NativeHistoryOutputContext.Provider>, 42, true);
+    expect(view.output()).toContain('① 输入');
+    expect(view.output()).toContain('归档');
+    expect(view.output()).not.toMatch(/◀.*▶.*\d+–\d+/);
+    expect(view.output().split('\n').every(line => stringWidth(line) <= 42)).toBe(true);
+    expect(isMermaidControlAt(view.stdout, { x: 4, y: 0 })).toBe(false);
+  });
   it.each([2, 3, 4, 5, 6])('keeps navigation inside a %i-column viewport', async width => {
     const view = await mount(<MarkdownText content={fenced} availableWidth={width} />, width);
     expect(view.output()).toContain('◀');

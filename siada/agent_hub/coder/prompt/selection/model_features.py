@@ -105,5 +105,10 @@ def is_deepseek_profile_model(model_name: str | None) -> bool:
     return re.search(r"(?:^|[^a-z0-9])deepseek(?=$|[^a-z0-9])", str(model_name).lower()) is not None
 
 
+def uses_repeated_tool_reminder(model_name: Optional[str]) -> bool:
+    """GLM-5.2+ and DeepSeek share the event-triggered tool-loop reminder."""
+    return uses_glm_repeated_tool_reminder(model_name) or is_deepseek_profile_model(model_name)
+
+
 def resolve_skill_usage_profile(model_name: Optional[str]) -> SkillUsageProfile:
     return SkillUsageProfile.GPT6 if is_gpt6_model(model_name) else SkillUsageProfile.STRICT

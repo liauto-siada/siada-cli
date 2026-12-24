@@ -23,7 +23,10 @@ pipeline are exercised for real.
 """
 
 import copy
+import json
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from agents import Agent, Runner, RunConfig, RunResult, RunResultStreaming, function_tool
@@ -39,6 +42,7 @@ from openai.types.responses import (
 )
 
 import siada.tools.agent.sub_agent_compaction_filter as mod
+from siada.services.compaction_recovery import is_runtime_snapshot
 from siada.agent_hub.context_filter.compaction_strategy import CompactionResult
 from siada.tools.agent.sub_agent_compaction_filter import (
     InMemorySession,
@@ -169,8 +173,69 @@ class TestSubAgentCompactionE2E(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         _TOOL_CALLS.clear()
 
+    async def test_malformed_history_is_repaired_before_replay(self):
+        """Both Runner loops recover poisoned history without executing it."""
+        for streamed in (False, True):
+            for dangling in (False, True):
+                with self.subTest(streamed=streamed, dangling=dangling), tempfile.TemporaryDirectory() as tmp:
+                    _TOOL_CALLS.clear()
+                    raw = '{"note": "truncated'
+                    call = {
+                        "type": "function_call", "name": "record_tool",
+                        "call_id": "broken-call", "arguments": raw,
+                    }
+                    history = [call]
+                    if not dangling:
+                        history.append({
+                            "type": "function_call_output", "call_id": "broken-call",
+                            "output": "Tool execution failed: invalid JSON",
+                        })
+                    session = InMemorySession()
+                    await session.add_items(history)
+                    cfg = _make_model_run_config()
+                    cfg.model_name = "lpai-glm-5.3"
+                    model = _ScriptedModel([
+                        [_tool_call("valid-call", "fresh")], [_text("recovered")],
+                    ])
+                    agent = Agent(name="repair-test", model=model, tools=[record_tool])
+                    with patch.object(mod, "get_log_directory", return_value=tmp), \
+                         patch.object(mod, "calculate_tokens", return_value=100):
+                        result = await _run_agent(
+                            agent, session, _build_run_config(session, cfg),
+                            streamed=streamed,
+                        )
+                    self.assertEqual(result.final_output, "recovered")
+                    self.assertEqual(_TOOL_CALLS, ["fresh"])
+                    self.assertEqual(call["arguments"], raw)
+                    self.assertEqual(len(model.received_inputs), 2)
+                    for items in [*model.received_inputs, await session.get_items()]:
+                        repaired = [
+                            item for item in items
+                            if item.get("type") == "function_call"
+                            and item.get("call_id") == "broken-call"
+                        ]
+                        self.assertEqual(len(repaired), 1)
+                        self.assertIsInstance(json.loads(repaired[0]["arguments"]), dict)
+                        outputs = [
+                            item for item in items
+                            if item.get("type") == "function_call_output"
+                            and item.get("call_id") == "broken-call"
+                        ]
+                        self.assertEqual(len(outputs), 1)
+                    saved = list((Path(tmp) / "tool_call_args" / session.session_id).glob("*.txt"))
+                    self.assertEqual(len(saved), 1)
+                    self.assertIn(raw, saved[0].read_text())
+    def conversation_items(self, items):
+        self.assertLessEqual(sum(is_runtime_snapshot(item) for item in items), 1)
+        return [item for item in items if not is_runtime_snapshot(item)]
+
     async def test_first_call_compaction_does_not_restore_original_input(self):
         """The SDK's initial save must not resurrect an input replaced by a summary."""
+        def count_tokens(_, items, **kwargs):
+            if not isinstance(items, list):
+                return 0
+            return 900 if any(item.get("content") == "start" for item in items) else 10
+
         for streamed in (False, True):
             for fork in (False, True):
                 with self.subTest(streamed=streamed, fork=fork):
@@ -187,7 +252,7 @@ class TestSubAgentCompactionE2E(unittest.IsolatedAsyncioTestCase):
                     agent = Agent(name="first-compact", model=model, tools=[record_tool])
                     compacted = [{"role": "user", "content": "[[SUMMARY]]"}]
                     config = _build_run_config(session, _make_model_run_config())
-                    with patch.object(mod, "calculate_tokens", side_effect=[900, 10]), \
+                    with patch.object(mod, "calculate_tokens", side_effect=count_tokens), \
                          patch.object(mod._STRATEGY, "compact", new=AsyncMock(
                              return_value=CompactionResult(messages=compacted, compacted=True)
                          )) as compact:
@@ -195,11 +260,11 @@ class TestSubAgentCompactionE2E(unittest.IsolatedAsyncioTestCase):
 
                     compact.assert_awaited_once()
                     self.assertEqual(result.final_output, "done")
-                    self.assertEqual(model.received_inputs[0], compacted)
-                    final_items = await session.get_items()
+                    self.assertEqual(self.conversation_items(model.received_inputs[0]), compacted)
+                    final_items = self.conversation_items(await session.get_items())
                     for items in [*model.received_inputs, final_items]:
                         self.assertNotIn({"role": "user", "content": "start"}, items)
-                    self.assertEqual(len(model.received_inputs[1]), 3)
+                    self.assertEqual(len(self.conversation_items(model.received_inputs[1])), 3)
                     self.assertEqual(len(final_items), 4)
                     self.assertEqual(_TOOL_CALLS, ["n1"])
                     self.assertEqual(final_items[1]["call_id"], "c1")
@@ -255,15 +320,16 @@ class TestSubAgentCompactionE2E(unittest.IsolatedAsyncioTestCase):
                      )):
                     with self.assertRaisesRegex(RuntimeError, "synthetic model failure"):
                         await _run_agent(failed_agent, session, config, streamed=streamed)
-                self.assertEqual(await session.get_items(), compacted)
+                admitted = await session.get_items()
+                self.assertEqual(self.conversation_items(admitted), compacted)
 
                 retry_model = _ScriptedModel([[_text("recovered")]])
                 retry_agent = Agent(name="retry", model=retry_model)
                 with patch.object(mod, "calculate_tokens", return_value=10):
                     result = await _run_agent(retry_agent, session, config, streamed=streamed)
                 self.assertEqual(result.final_output, "recovered")
-                self.assertEqual(retry_model.received_inputs[0], compacted)
-                final_items = await session.get_items()
+                self.assertEqual(retry_model.received_inputs[0], admitted)
+                final_items = self.conversation_items(await session.get_items())
                 self.assertEqual(len(final_items), 2)
                 self.assertNotIn({"role": "user", "content": "start"}, final_items)
 
@@ -278,17 +344,23 @@ class TestSubAgentCompactionE2E(unittest.IsolatedAsyncioTestCase):
         agent = Agent(name="mid-run-stream", model=model, tools=[record_tool])
         config = _build_run_config(session, _make_model_run_config())
         compacted = [{"role": "user", "content": "[[SUMMARY]]"}]
-        with patch.object(mod, "calculate_tokens", side_effect=[10, 900, 10]), \
+
+        def count_tokens(_, items, **kwargs):
+            if not isinstance(items, list):
+                return 0
+            return 900 if any(item.get("output") == "tool-result-1" for item in items) else 10
+
+        with patch.object(mod, "calculate_tokens", side_effect=count_tokens), \
              patch.object(mod._STRATEGY, "compact", new=AsyncMock(
                  return_value=CompactionResult(messages=compacted, compacted=True)
              )) as compact:
             result = await _run_agent(agent, session, config, streamed=True)
         compact.assert_awaited_once()
         self.assertEqual(result.final_output, "done")
-        self.assertEqual(model.received_inputs[1], compacted)
-        self.assertEqual(model.received_inputs[2][1]["call_id"], "c2")
-        self.assertEqual(model.received_inputs[2][2]["output"], "tool-result-2")
-        final_items = await session.get_items()
+        self.assertEqual(self.conversation_items(model.received_inputs[1]), compacted)
+        self.assertEqual(self.conversation_items(model.received_inputs[2])[1]["call_id"], "c2")
+        self.assertEqual(self.conversation_items(model.received_inputs[2])[2]["output"], "tool-result-2")
+        final_items = self.conversation_items(await session.get_items())
         self.assertEqual(len(final_items), 4)
         self.assertNotIn({"role": "user", "content": "start"}, final_items)
         self.assertEqual(_TOOL_CALLS, ["n1", "n2"])
@@ -346,7 +418,7 @@ class TestSubAgentCompactionE2E(unittest.IsolatedAsyncioTestCase):
         # Token count grows with the number of items in the effective input:
         # 1 item -> 200, 3 items -> 600 (still < 700), 5 items -> 1000 (>= 700).
         def _tokens(model_name, items, **kwargs):
-            return len(items) * 200
+            return len(items) * 200 if isinstance(items, list) else 0
 
         with patch.object(mod, "calculate_tokens", side_effect=_tokens), \
              patch.object(
@@ -377,7 +449,7 @@ class TestSubAgentCompactionE2E(unittest.IsolatedAsyncioTestCase):
             "expected at least one model call to receive the compacted input",
         )
         # And that compacted input is exactly what the filter wrote back.
-        self.assertEqual(compacted_turns[0], compacted)
+        self.assertEqual(self.conversation_items(compacted_turns[0]), compacted)
 
         # The pre-compaction turn was longer than the compacted turn.
         pre_compaction_lengths = [
@@ -414,7 +486,7 @@ class TestSubAgentCompactionE2E(unittest.IsolatedAsyncioTestCase):
         agent = Agent(name="e2e-once", model=model, tools=[record_tool])
 
         def _tokens(model_name, items, **kwargs):
-            return len(items) * 200
+            return len(items) * 200 if isinstance(items, list) else 0
 
         with patch.object(mod, "calculate_tokens", side_effect=_tokens), \
              patch.object(

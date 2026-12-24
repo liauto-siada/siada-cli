@@ -17,6 +17,8 @@ import { useApp, useStdin } from '@jrichman/ink';
 import { logger } from '../utils/logger.js';
 import { getTerminalInput } from '../services/windowsConsole.js';
 import { createJediTermWheelFilter, isJediTerm, type DisposableKeypressHandler } from '../utils/jediTermWheel.js';
+import { writeToStdout } from '../utils/stdio.js';
+import { handleProgramStatusDA1, handleProgramStatusResponse, startProgramStatusProbe } from '../utils/programStatus.js';
 
 // Timeouts for buffering sequences
 export const ESC_TIMEOUT = 50;           // ESC key disambiguation timeout
@@ -368,6 +370,7 @@ function bufferFastReturn(keypressHandler: KeypressHandler): KeypressHandler {
 export function* emitKeys(
   keypressHandler: KeypressHandler,
 ): Generator<void, void, string> {
+  let bracketedPaste = false;
   while (true) {
     let ch = yield;
     let sequence = ch;
@@ -400,22 +403,40 @@ export function* emitKeys(
         // ESC ] <params> ; <data> BEL
         // ESC ] <params> ; <data> ESC \
         let buffer = '';
+        let terminator = '';
+        let overflow = false;
 
         // Read until BEL, `ESC \`, or timeout (empty string)
         while (true) {
           const next = yield;
           if (next === '' || next === '\u0007') {
+            terminator = next;
             break;
           } else if (next === ESC) {
             const afterEsc = yield;
             if (afterEsc === '' || afterEsc === '\\') {
+              terminator = next + afterEsc;
               break;
             }
-            buffer += next + afterEsc;
+            if (!overflow) buffer += next + afterEsc;
+            if (buffer.length > 4096) { buffer = ''; overflow = true; }
             continue;
           }
-          buffer += next;
+          if (!overflow) buffer += next;
+          // Query replies are bounded; a malformed terminal must not grow
+          // the input parser indefinitely.
+          if (buffer.length > 4096) { buffer = ''; overflow = true; }
         }
+
+        if (overflow) continue;
+        if (bracketedPaste) {
+          keypressHandler({
+            name: 'text', shift: false, alt: false, ctrl: false, cmd: false,
+            insertable: true, sequence: `${sequence}${buffer}${terminator}`,
+          });
+          continue;
+        }
+        handleProgramStatusResponse(buffer);
 
         // Check for OSC 52 (Clipboard) response
         // Format: 52;c;<base64> or 52;p;<base64>
@@ -461,6 +482,10 @@ export function* emitKeys(
         }
 
         const cmdStart = sequence.length - 1;
+        if (ch === '?' || ch === '>') {
+          ch = yield;
+          sequence += ch;
+        }
         while (ch >= '0' && ch <= '9') {
           ch = yield;
           sequence += ch;
@@ -498,6 +523,10 @@ export function* emitKeys(
         const cmd = sequence.slice(cmdStart);
         let match;
 
+        if (!bracketedPaste && /^\?[0-9;]*c$/.test(cmd)) {
+          handleProgramStatusDA1();
+          continue;
+        }
         if ((match = /^(\d+)(?:;(\d+))?(?:;(\d+))?([~^$u])$/.exec(cmd))) {
           if (match[1] === '27' && match[3] && match[4] === '~') {
             code += match[3] + 'u';
@@ -520,6 +549,8 @@ export function* emitKeys(
       shift = !!(modifier & 1);
 
       const keyInfo = KEY_INFO_MAP[code];
+      if (code === '[200~') bracketedPaste = true;
+      if (code === '[201~') bracketedPaste = false;
       if (keyInfo) {
         name = keyInfo.name;
         if (keyInfo.shift) shift = true;
@@ -950,7 +981,7 @@ export function KeypressProvider({
     // This allows bufferPaste() to detect and batch the entire paste as one event
     // instead of processing each character individually (which causes freeze on large pastes)
     if (process.stdout.isTTY) {
-      process.stdout.write('\x1b[?2004h'); // Enable bracketed paste mode
+      writeToStdout('\x1b[?2004h'); // Enable bracketed paste mode
       logger.info('Bracketed paste mode enabled', {
         component: 'KeypressContext',
         operation: 'enable_bracketed_paste',
@@ -963,7 +994,7 @@ export function KeypressProvider({
     // enabling reliable newline-vs-submit disambiguation.
     const kittyEnabled = shouldEnableKittyKeyboard() && process.stdout.isTTY;
     if (kittyEnabled) {
-      process.stdout.write('\x1b[>1u'); // Push Kitty keyboard protocol (flags=1)
+      writeToStdout('\x1b[>1u'); // Push Kitty keyboard protocol (flags=1)
       logger.info('Kitty keyboard protocol enabled', {
         component: 'KeypressContext',
         operation: 'enable_kitty_keyboard',
@@ -996,6 +1027,7 @@ export function KeypressProvider({
       dataListener(data);
     };
     terminalInput.on('data', handleData);
+    startProgramStatusProbe();
     
     logger.info('✅ Process.stdin listener registered', {
       component: 'KeypressContext',
@@ -1007,11 +1039,11 @@ export function KeypressProvider({
       processor.dispose();
       // Disable Bracketed Paste Mode on cleanup
       if (process.stdout.isTTY) {
-        process.stdout.write('\x1b[?2004l'); // Disable bracketed paste mode
+        writeToStdout('\x1b[?2004l'); // Disable bracketed paste mode
       }
       // Pop Kitty keyboard protocol stack entry if we pushed one
       if (kittyEnabled) {
-        process.stdout.write('\x1b[<u'); // Pop Kitty keyboard protocol
+        writeToStdout('\x1b[<u'); // Pop Kitty keyboard protocol
       }
       terminalInput.removeListener('data', handleData);
       if (wasRaw === false) {

@@ -123,7 +123,6 @@ class TestCompactedHistoryChatReplay:
     def _compacted_history(self) -> list:
         strategy = SummarizeWithHeaderCompaction()
         return strategy.create_compressed_message_history(
-            header_message=[{"role": "user", "content": "original task"}],
             summary="<context>summary of earlier work</context>",
             history_to_keep=[{"role": "user", "content": "next request"}],
         )

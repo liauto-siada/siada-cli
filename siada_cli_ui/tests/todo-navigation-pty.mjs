@@ -16,7 +16,7 @@ import { useKeypress } from './dist/hooks/useKeypress.js';
 import { createPresentationDemoState } from './examples/three-pane-demo-data.mjs';
 function Fixture() {
   const [current, setCurrent] = useState(3);
-  useKeypress(key => { if (key.name === 'p') setCurrent(6); });
+  useKeypress(key => { if (key.alt && key.name === 'p') setCurrent(6); });
   const state = createPresentationDemoState();
   const tasks = Array.from({ length: 8 }, (_, index) => ({
     content: 'Task ' + (index + 1),
@@ -102,19 +102,29 @@ try {
   assert(has('▶ ◐ Task 4'));
   await key('\x1b');
   assert(!has('▶ '));
-  await key('p');
+  await key('\x1bp');
   await wait(() => has('◐ Task 7'), 'unfocused Todo follows progress');
   assert(!has('Task 4'));
   await click('▲');
-  await wait(() => has('▶ ✓ Task 6') && has('Task 5'), 'click scrolls up one row');
+  assert(has('◐ Task 7') && !has('▶ ') && !has('Task 5'), 'click does not select or scroll Todo');
   await click('▼');
-  await wait(() => has('▶ ◐ Task 7') && !has('Task 5'), 'click scrolls down one row');
-  await click('▼');
-  assert(has('▶ ◐ Task 7') && !has('Task 5'), 'disabled down arrow stays at the end');
-  await key('\x1b');
+  assert(!has('▶ ') && !has('Task 5'));
+  await key('\t');
+  assert(has('▶ ◐ Task 7'));
+  await click('▲');
+  assert(has('▶ ◐ Task 7'), 'click preserves keyboard selection');
+  await key('x');
+  assert(has('▸ x') && !has('▶ '), 'typing returns focus and keeps first character');
+  await key('中文');
+  assert(has('x中文'), 'continued Unicode input is kept');
+  await key('\x15');
+  await key('\t');
+  assert(has('▶ ◐ Task 7'));
+  await key('\x1b[200~粘贴内容\x1b[201~');
+  assert(has('粘贴内容') && !has('▶ '), 'paste returns focus and keeps text');
   assert(has('◐ Task 7') && !has('▶ '));
   assert(!has('Copied'), 'buttons do not select text');
-  console.log(`PASS ${columns}×${rows}: alignment, Tab/↑/↓/Enter/Esc, progress following, mouse scroll and bounds`);
+  console.log(`PASS ${columns}×${rows}: alignment, Tab/↑/↓/Enter/Esc, progress following, inert mouse clicks, typing and paste focus`);
   console.log(screen.display().split('\n').filter(line => /Todo|Task [5-8]|Thinking/.test(line)).join('\n'));
 } finally {
   driver.stdin.end('quit\n');

@@ -1,0 +1,1 @@
+As you work, you use progress updates to share concise, meaningful updates including relevant assumptions, findings, decisions, or changes in direction.

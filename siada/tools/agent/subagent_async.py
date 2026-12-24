@@ -33,7 +33,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import uuid
-from typing import TYPE_CHECKING, Awaitable, Callable, Dict, Set
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Set
 
 from siada.foundation.logging import logger
 
@@ -44,6 +44,8 @@ if TYPE_CHECKING:
 # session_id -> {task_id -> asyncio.Task}. Module-private; access only via
 # the functions below.
 _SESSION_TASKS: Dict[str, Dict[str, "asyncio.Task"]] = {}
+# Launch admission is separate from completion; futures carry errors as values.
+_SESSION_LAUNCHES: Dict[str, Dict[str, "asyncio.Future"]] = {}
 
 # session_id -> wakeup callback. Invoked (best-effort) right after a
 # background task's completion note is staged, from the task's own thread
@@ -89,6 +91,7 @@ def _tasks_for_session(session_id: str) -> Dict[str, "asyncio.Task"]:
 def register_background_subtask(
     agent_context: "CodeAgentContext",
     run_coro_factory: Callable[[], Awaitable[str]],
+    *, instruction: str = "", on_launch_failure: Callable[[], None] | None = None,
 ) -> str:
     """Schedule a sub-agent run in the background and return its task id.
 
@@ -108,11 +111,53 @@ def register_background_subtask(
         refer to this background run.
     """
     task_id = uuid.uuid4().hex[:8]
-    session_id = agent_context.session_id or "unknown-session"
+    child_id = getattr(agent_context, "subagent_self_id", None)
+    session_id = (
+        child_id if isinstance(child_id, str) and child_id
+        else agent_context.session_id or "unknown-session"
+    )
+    ready = asyncio.get_running_loop().create_future()
+
+    async def persist(function: Callable[..., None], *args: Any) -> None:
+        from siada.services.file_session import FileSession
+
+        session = getattr(agent_context, "session", None)
+        store = session.state.openai_session if session is not None else None
+        if isinstance(store, FileSession):
+            # Cancellation must not race a still-running disk write.
+            write = asyncio.create_task(asyncio.to_thread(function, agent_context, *args))
+            cancelled = None
+            while not write.done():
+                try:
+                    await asyncio.shield(write)
+                except asyncio.CancelledError as error:
+                    cancelled = cancelled or error
+            write.result()
+            if cancelled is not None:
+                raise cancelled
+        else:
+            function(agent_context, *args)
 
     async def _wrapped() -> None:
+        from siada.services.background_task_state import record_launch, record_result
+
+        try:
+            await persist(record_launch, task_id, instruction)
+        except BaseException as error:
+            if isinstance(error, asyncio.CancelledError) and task_id in getattr(agent_context, "background_tasks", {}):
+                try:
+                    await persist(record_result, task_id, "cancelled", f"[Background sub-agent task {task_id} cancelled before execution]")
+                except Exception as storage_error:
+                    logger.warning("[subagent_async] cancelled launch state failed: %s", type(storage_error).__name__)
+            ready.set_result(error)
+            if on_launch_failure is not None:
+                on_launch_failure()
+            logger.warning("[subagent_async] launch admission failed: %s", type(error).__name__)
+            return
+        ready.set_result(None)
         try:
             summary = await run_coro_factory()
+            status = "completed"
             note = (
                 f"[Background sub-agent task {task_id} completed]\n{summary}"
             )
@@ -122,8 +167,11 @@ def register_background_subtask(
             )
         except asyncio.CancelledError:
             logger.info("[subagent_async] task=%s session=%s cancelled", task_id, session_id)
+            note = f"[Background sub-agent task {task_id} cancelled]"
+            await persist(record_result, task_id, "cancelled", note)
             raise
         except Exception as e:
+            status = "failed"
             note = f"[Background sub-agent task {task_id} failed]\n{type(e).__name__}: {e}"
             logger.warning(
                 "[subagent_async] task=%s session=%s failed: %s", task_id, session_id, e
@@ -137,11 +185,26 @@ def register_background_subtask(
         # effort: a context that has since been torn down (e.g. process
         # exiting) must not raise out of the background task.
         try:
-            if (agent_context.session_id or "unknown-session") != session_id:
+            current_id = (
+                child_id if isinstance(child_id, str) and child_id
+                else agent_context.session_id or "unknown-session"
+            )
+            if current_id != session_id:
                 logger.warning("[subagent_async] completion belongs to a replaced session: %s", session_id)
                 return
+            await persist(record_result, task_id, status, note)
             from siada.services.session_runtime_state import stage_notification
-            if agent_context.session is None:
+            if getattr(agent_context, "is_subagent", False):
+                # A child may borrow the root's configuration session. Its
+                # notification queue still belongs to its own retained context.
+                agent_context.hook_pending_contexts.append(note)
+                store = getattr(getattr(agent_context, "session", None), "openai_session", None)
+                from siada.services.managed_agent_session import ManagedAgentSession
+                if isinstance(store, ManagedAgentSession):
+                    from siada.services.session_runtime_state import capture_context
+                    store.context_state = capture_context(agent_context)
+                    await store.save()
+            elif agent_context.session is None:
                 stage_notification(agent_context, note)
             else:
                 await asyncio.to_thread(stage_notification, agent_context, note)
@@ -160,9 +223,23 @@ def register_background_subtask(
     task = asyncio.create_task(_wrapped(), name=f"run_subtask-async-{task_id}")
     tasks = _tasks_for_session(session_id)
     tasks[task_id] = task
+    _SESSION_LAUNCHES.setdefault(session_id, {})[task_id] = ready
 
     def _cleanup(_task: "asyncio.Task", *, _tid=task_id, _sid=session_id) -> None:
-        _tasks_for_session(_sid).pop(_tid, None)
+        if not ready.done():
+            ready.set_result(asyncio.CancelledError("Background launch was cancelled"))
+            if on_launch_failure is not None:
+                on_launch_failure()
+        owned = _SESSION_TASKS.get(_sid)
+        if owned is not None:
+            owned.pop(_tid, None)
+            if not owned:
+                _SESSION_TASKS.pop(_sid, None)
+        _SESSION_LAUNCHES.get(_sid, {}).pop(_tid, None)
+        if not _SESSION_LAUNCHES.get(_sid):
+            _SESSION_LAUNCHES.pop(_sid, None)
+        if not _task.cancelled() and _task.exception() is not None:
+            logger.warning("[subagent_async] task cleanup observed failure: %s", type(_task.exception()).__name__)
 
     task.add_done_callback(_cleanup)
 
@@ -171,6 +248,16 @@ def register_background_subtask(
         task_id, session_id,
     )
     return task_id
+
+
+async def wait_for_background_launch(session_id: str, task_id: str) -> None:
+    """Do not report a successful launch until its record is committed."""
+    ready = _SESSION_LAUNCHES.get(session_id, {}).get(task_id)
+    if ready is None:
+        raise RuntimeError("Background launch has no admission receipt")
+    error = await asyncio.shield(ready)
+    if error is not None:
+        raise error
 
 
 async def shutdown_session_background_subtasks(
@@ -219,6 +306,8 @@ async def shutdown_loop_background_subtasks() -> None:
             if task is not current and task.get_loop() is loop and not task.done()
         ]
         if not pending:
+            from siada.services.agent_control import close_loop_agent_controls
+            await close_loop_agent_controls()
             return
         for task in pending:
             task.cancel()

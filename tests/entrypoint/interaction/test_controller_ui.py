@@ -321,6 +321,68 @@ class TestHistoryState:
         assert done.params == {"messages": [{"role": "user", "content": "new message"}]}
         session.openai_session.get_history_items.assert_awaited_once_with(include_injected=False)
 
+    def test_diverged_sync_filters_model_context_without_changing_history_offset(self):
+        ctx = _build_ui()
+        assistant = {"role": "assistant", "content": "Resumed reply"}
+        items = [
+            {"role": "user", "content": "continue"},
+            {"role": "system", "content": "[Session resume notice] resume_id=synthetic-resume\n# Session Resumed"},
+            {"role": "developer", "content": "Internal model instructions"},
+            assistant,
+        ]
+        session = _make_session(file_session=_make_file_session("sig-v2", items))
+        ctx.ui._known_sig = "sig-v1"
+        ctx.ui._known_count = 1
+
+        ctx.ui.sync_history_state(session)
+
+        assert ctx.sent[-1].method == "session/pullHistoryDone"
+        assert ctx.sent[-1].params == {"messages": [assistant]}
+        assert ctx.ui._known_sig == "sig-v2"
+        assert ctx.ui._known_count == len(items)
+        session.openai_session.get_history_items.assert_awaited_once_with(include_injected=False)
+
+        ctx.ui.sync_history_state(session)
+
+        assert ctx.sent[-1].params == {}
+
+    def test_diverged_sync_acknowledges_when_only_model_context_was_added(self):
+        ctx = _build_ui()
+        items = [
+            {"role": "user", "content": "continue"},
+            {"role": "system", "content": "[Session resume notice] resume_id=synthetic-resume\n# Session Resumed"},
+        ]
+        session = _make_session(file_session=_make_file_session("sig-v2", items))
+        ctx.ui._known_sig = "sig-v1"
+        ctx.ui._known_count = 1
+
+        ctx.ui.sync_history_state(session)
+
+        assert ctx.sent[-1].method == "session/pullHistoryDone"
+        assert ctx.sent[-1].params == {"messages": []}
+        assert ctx.ui._known_sig == "sig-v2"
+        assert ctx.ui._known_count == len(items)
+
+    def test_diverged_sync_replays_reasoning_before_answer(self):
+        ctx = _build_ui()
+        assistant = {"role": "assistant", "content": "Resumed reply"}
+        reasoning = {"type": "reasoning", "id": "synthetic-reasoning", "summary": [
+            {"type": "summary_text", "text": "Inspect the restored task."},
+        ], "encrypted_content": "synthetic-opaque-state"}
+        items = [{"role": "user", "content": "continue"}, reasoning, assistant]
+        session = _make_session(file_session=_make_file_session("sig-v2", items))
+        ctx.ui._known_sig = "sig-v1"
+        ctx.ui._known_count = 1
+
+        ctx.ui.sync_history_state(session)
+
+        assert ctx.sent[-1].params == {"messages": [
+            {"role": "assistant", "content": "Inspect the restored task.", "subtype": "thinking"},
+            assistant,
+        ]}
+        assert ctx.ui._known_count == len(items)
+        session.openai_session.get_history_items.assert_awaited_once_with(include_injected=False)
+
     def test_sync_without_session_acknowledges_immediately(self):
         ctx = _build_ui()
         ctx.ui.sync_history_state(None)

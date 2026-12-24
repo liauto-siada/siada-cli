@@ -1,6 +1,7 @@
 import './helpers/chineseLocale.js';
 import React from 'react';
 import { PassThrough } from 'node:stream';
+import { EventEmitter } from 'node:events';
 import { render } from '@jrichman/ink';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LoginSelectorProps } from '../src/components/Login/LoginSelector.js';
@@ -12,13 +13,17 @@ const state = vi.hoisted(() => ({
   requestId: undefined as string | undefined,
 }));
 
+const client = Object.assign(new EventEmitter(), {
+  adapter: new EventEmitter(), sendLoginChoice: state.sendLoginChoice,
+});
+
 vi.mock('../src/hooks/useACP.js', () => ({
   useACP: () => ({
     messages: [],
     connectionStatus: { connecting: false, connected: true, ready: true },
     loading: false,
     loginState: { phase: 'selecting', cancelable: true, requestId: state.requestId },
-    client: { sendLoginChoice: state.sendLoginChoice },
+    client,
     clientRef: { current: null },
   }),
 }));

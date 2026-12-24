@@ -3,6 +3,9 @@ import { SiadaACPClient } from '../../../acp/client.js';
 import { Message, ConnectionStatus } from '../../../types/index.js';
 import { BannerInfo, TokenUsage, InteractiveInputRequest, LoginState, TodoItem, TodoMessageRange, CacheStatusData, GoalState, SubAgentItem, SubAgentMessageEntry } from '../types.js';
 import type { ThinkingStep } from '../../../constants/phrases.js';
+import type { TokenSpeed } from '../../../utils/tokenSpeed.js';
+import type { AgentCacheUsage } from '../../../utils/cacheUsage.js';
+import type { DiffViewState } from '../types.js';
 
 export function useACPState() {
   const [client, setClient] = useState<SiadaACPClient | null>(null);
@@ -19,9 +22,12 @@ export function useACPState() {
   const [activeStep, setActiveStep] = useState<ThinkingStep | null>(null);
   const [tokenUsage, setTokenUsage] = useState<TokenUsage | null>(null);
   const [cacheStatus, setCacheStatus] = useState<CacheStatusData | null>(null);
+  const [cacheUsageByAgent, setCacheUsageByAgent] = useState<Map<string, AgentCacheUsage>>(() => new Map());
+  const [tokenSpeed, setTokenSpeed] = useState<TokenSpeed | null>(null);
   const [bannerInfo, setBannerInfo] = useState<BannerInfo | null>(null);
   const [interactiveInput, setInteractiveInput] = useState<InteractiveInputRequest | null>(null);
   const [loginState, setLoginState] = useState<LoginState>(null);
+  const [diffView, setDiffView] = useState<DiffViewState | null>(null);
   const [todoItems, setTodoItems] = useState<TodoItem[]>([]);
   const [todoMessageRanges, setTodoMessageRanges] = useState<Map<string, TodoMessageRange>>(new Map());
   const [goalState, setGoalState] = useState<GoalState | null>(null);
@@ -47,9 +53,12 @@ export function useACPState() {
     activeStep, setActiveStep,
     tokenUsage, setTokenUsage,
     cacheStatus, setCacheStatus,
+    cacheUsageByAgent, setCacheUsageByAgent,
+    tokenSpeed, setTokenSpeed,
     bannerInfo, setBannerInfo,
     interactiveInput, setInteractiveInput,
     loginState, setLoginState,
+    diffView, setDiffView,
     todoItems, setTodoItems,
     todoMessageRanges, setTodoMessageRanges,
     goalState, setGoalState,

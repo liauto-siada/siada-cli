@@ -1,33 +1,26 @@
 #!/usr/bin/env python
 
 """
-Thread-based, killable spinner utility with beautiful animations and colors.
+Thread-based spinner utility with beautiful animations and colors.
 
 Features:
 - Unicode braille patterns for smooth animation
 - Color support with automatic terminal detection
 - Graceful fallback to ASCII for limited terminals
-- Thread-safe operation
+- No-op rendering when stdout is not a TTY
 
-Use it like:
+The spinner only owns frame rendering; callers drive it while blocking:
 
-    from siada.support.spinner import WaitingSpinner
+    from siada.support.spinner import Spinner
 
-    spinner = WaitingSpinner("Waiting for LLM")
-    spinner.start()
-    ...  # long task
-    spinner.stop()
-    
-Or as a context manager:
-
-    with WaitingSpinner("Processing...") as spinner:
-        # long task
-        pass
+    spinner = Spinner("Waiting for LLM")
+    ...
+    spinner.step()  # call from the blocking loop
+    spinner.end()
 """
 
 import os
 import sys
-import threading
 import time
 
 
@@ -63,24 +56,20 @@ class Spinner:
                 "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"
             ]
             self.colors = ["cyan", "bright_cyan", "blue", "bright_blue", "magenta", "bright_magenta"]
-            self.scan_char = "⠋"
         elif self._supports_unicode():
             # Unicode without colors
             self.frames = [
                 "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"
             ]
             self.colors = None
-            self.scan_char = "⠋"
         else:
             # Fallback to ASCII with improved pattern
             self.frames = [
                 "|", "/", "-", "\\", "|", "/", "-", "\\"
             ]
             self.colors = None
-            self.scan_char = "|"
 
         self.frame_idx = Spinner.last_frame_idx  # Initialize from class variable
-        self.animation_len = 1  # Single character spinner
         self.last_display_len = 0  # Length of the last spinner line (frame + text)
 
     def _supports_unicode(self) -> bool:
@@ -124,27 +113,10 @@ class Spinner:
             return self.colors[self.frame_idx % len(self.colors)]
         return "white"
     
-    def set_text_color(self, color: str):
-        """Set the color for the spinner text."""
-        self.text_color = color
-    
-    def set_text(self, text: str, color: str = None):
-        """Set the spinner text and optionally change its color."""
-        self.text = text
-        if color is not None:
-            self.text_color = color
-
-    def step(self, text: str = None, io_instance=None) -> None:
-        """Update the spinner animation and optionally change the text."""
-        if text is not None:
-            self.text = text
-
+    def step(self) -> None:
+        """Update the spinner animation."""
         if not self.is_tty:
             return
-
-        # Check if panel is active - if so, don't update spinner
-        # if io_instance and hasattr(io_instance, '_panel_is_active') and io_instance._panel_is_active:
-        #     return
 
         try:
             now = time.time()
@@ -211,116 +183,3 @@ class Spinner:
             pass
         finally:
             self.visible = False
-
-
-class WaitingSpinner:
-    """Background spinner that can be started/stopped safely and restarted."""
-
-    def __init__(self, text: str = "Waiting for LLM", delay: float = 0.15, text_color: str = "bright_cyan", io_instance=None):
-        self.text = text
-        self.text_color = text_color
-        self.delay = delay
-        self.io_instance = io_instance  # Store IO instance to check panel status
-        self.spinner = None
-        self._stop_event = None
-        self._thread = None
-
-    def _spin(self):
-        """Internal spinning loop."""
-        if self.spinner is None:
-            return
-        while not self._stop_event.is_set():
-            self.spinner.step(io_instance=self.io_instance)  # Pass io_instance to step
-            time.sleep(self.delay)
-        self.spinner.end()
-
-    def start(self):
-        """Start the spinner in a background thread."""
-        if self._thread is not None and self._thread.is_alive():
-            return  # Already running
-            
-        # Create fresh instances for restart capability
-        self.spinner = Spinner(self.text, self.text_color)
-        self._stop_event = threading.Event()
-        self._thread = threading.Thread(target=self._spin, daemon=True)
-        self._thread.start()
-
-    def stop(self):
-        """Request the spinner to stop and wait briefly for the thread to exit."""
-        if self._stop_event is not None:
-            self._stop_event.set()
-        if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=self.delay * 2)  # Give more time for cleanup
-        if self.spinner is not None:
-            self.spinner.end()
-            
-    def update_text(self, text: str, color: str = None):
-        """Update the spinner text dynamically and optionally change its color."""
-        self.text = text
-        if color is not None:
-            self.text_color = color
-        if self.spinner is not None:
-            if color is not None:
-                self.spinner.set_text(text, color)
-            else:
-                self.spinner.text = text
-    
-    def set_text_color(self, color: str):
-        """Set the color for the spinner text."""
-        self.text_color = color
-        if self.spinner is not None:
-            self.spinner.set_text_color(color)
-
-    # Allow use as a context-manager
-    def __enter__(self):
-        self.start()
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        self.stop()
-
-
-def main():
-    """Demo the improved spinner with colors and unicode."""
-    print("🎨 Testing the colorful spinner...")
-    print("Press Ctrl+C to stop")
-    
-    # Test the basic Spinner with different text colors
-    print("\n🔸 Testing basic Spinner with color changes...")
-    spinner = Spinner("Starting with white text...", "bright_white")
-    try:
-        for i in range(100):
-            time.sleep(0.1)
-            if i == 20:
-                spinner.set_text("Now in green! 🟢", "bright_green")
-            elif i == 40:
-                spinner.set_text("Switching to red! 🔴", "bright_red")
-            elif i == 60:
-                spinner.set_text("Beautiful blue! 🔵", "bright_blue")
-            elif i == 80:
-                spinner.set_text("Magnificent magenta! 🟣", "bright_magenta")
-            else:
-                spinner.step()
-        spinner.end()
-        print("✅ Color-changing spinner test completed!")
-        
-        # Test the WaitingSpinner with color changes
-        print("\n🔸 Testing WaitingSpinner with dynamic colors...")
-        with WaitingSpinner("Starting in cyan...", text_color="bright_cyan") as waiting_spinner:
-            time.sleep(1)
-            waiting_spinner.update_text("Now in yellow! ⚡", "bright_yellow")
-            time.sleep(1)
-            waiting_spinner.set_text_color("bright_red")
-            waiting_spinner.update_text("Finishing in red! 🚀")
-            time.sleep(1)
-        
-        print("✅ All colorful tests completed successfully! 🌈")
-        
-    except KeyboardInterrupt:
-        print("\n❌ Interrupted by user.")
-    finally:
-        spinner.end()
-
-
-if __name__ == "__main__":
-    main()

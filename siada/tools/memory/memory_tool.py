@@ -400,12 +400,9 @@ async def _summarize_session(content: str, query: str, path: str, detail_level: 
     max_tokens = 800 if detail_level == "brief" else 2000
     try:
         response = await fast_completion(
-            "",
+            user_prompt,
             agent_name="search_memory",
-            messages=[
-                {"role": "system", "content": SUMMARIZE_SYSTEM_PROMPT},
-                {"role": "user", "content": user_prompt},
-            ],
+            system_instructions=SUMMARIZE_SYSTEM_PROMPT,
             temperature=0.1,
             max_tokens=max_tokens,
         )

@@ -1,4 +1,5 @@
 import os
+import asyncio
 import re
 import uuid
 from pathlib import Path
@@ -230,12 +231,36 @@ def _run_cmd_impl_tool(context: RunContextWrapper[CodeAgentContext], command: st
     """Shared implementation for both TUI and IM run_cmd variants."""
     effective_cwd = resolve_cwd(context, cwd)
     effective_timeout = min(int(timeout), MAX_TIMEOUT_S) if timeout and timeout > 0 else DEFAULT_TIMEOUT_S
-    code, output = run_cmd_impl(command=command, verbose=True, cwd=effective_cwd, timeout=effective_timeout)
+    from siada.tools.coder.cmd_runner import _validate_cwd
+    cwd_error = _validate_cwd(effective_cwd)
+    if cwd_error:
+        return RunCmdResult(command=command, output=cwd_error, code=1, cwd=effective_cwd)
+    if getattr(context.context, "is_subagent", False):
+        from siada.tools.coder.cmd_runner import run_cmd_subprocess
+        code, output = run_cmd_subprocess(command=command, verbose=False, cwd=effective_cwd, timeout=effective_timeout)
+    else:
+        from siada.foundation.logging import logger
+        config = getattr(getattr(context.context, "session", None), "siada_config", None)
+        code, output = run_cmd_impl(
+            command=command, verbose=not getattr(config, "acp_mode", False),
+            cwd=effective_cwd, timeout=effective_timeout, error_print=logger.error,
+        )
     return RunCmdResult(command=command, output=output, code=code, cwd=effective_cwd)
 
 
 @function_tool(
     name_override="run_cmd", description_override=RUN_CMD_DOCS
 )
-def run_cmd(context: RunContextWrapper[CodeAgentContext], command: str, cwd: str | None = None, timeout: int | None = None) -> FunctionCallResult:
-    return _run_cmd_impl_tool(context, command, cwd, timeout)
+async def run_cmd(context: RunContextWrapper[CodeAgentContext], command: str, cwd: str | None = None, timeout: int | None = None) -> FunctionCallResult:
+    from siada.services.command_scope import CommandScope, current_command_scope
+    scope = current_command_scope.get() or CommandScope()
+    token = current_command_scope.set(scope)
+    task = asyncio.create_task(asyncio.to_thread(_run_cmd_impl_tool, context, command, cwd, timeout))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.to_thread(scope.cancel)
+        await task
+        raise
+    finally:
+        current_command_scope.reset(token)

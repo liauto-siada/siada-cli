@@ -17,6 +17,7 @@ from openai.types.responses.response_usage import ResponseUsage
 
 from siada.foundation.context import AGENT_NAME, agent_name_scope, get_context_var
 from siada.provider import one_shot
+from siada.provider.retry import MissingFinalResponseError
 
 
 def response_with_text(text="answer"):
@@ -406,7 +407,9 @@ async def test_stream_rejects_partial_or_failed_responses_and_closes_iterator(pr
             closed.set()
 
     model.stream_response = Mock(side_effect=events)
-    with pytest.raises(ModelBehaviorError, match="One-shot model stream"):
+    error_type = MissingFinalResponseError if terminal is None else ModelBehaviorError
+    error_pattern = "ended without a final response" if terminal is None else "One-shot model stream"
+    with pytest.raises(error_type, match=error_pattern):
         await one_shot.one_shot_completion("hello", model="gpt-4o")
     assert closed.is_set()
     model.get_response.assert_not_awaited()

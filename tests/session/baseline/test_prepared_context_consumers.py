@@ -126,7 +126,13 @@ async def test_prepared_resume_preserves_context_and_bypasses_legacy_tracking(ba
     assert target.task_message_state.get_messages() == []
     assert target.task_message_state.get_real_messages() == []
     assert await target.openai_session.get_context_items() == items
-    assert before == {path.name: path.read_bytes() for path in store.session_folder.glob("*.json")}
+    after = {path.name: path.read_bytes() for path in store.session_folder.glob("*.json")}
+    assert {name: value for name, value in before.items() if name != "runtime_state.json"} == {
+        name: value for name, value in after.items() if name != "runtime_state.json"
+    }
+    state = json.loads(after["runtime_state.json"])
+    assert state["resume_event"] is not None
+    assert len(state["pending_notifications"]) == 1
     tracking.assert_not_called()
     model = baseline.model(target, [[baseline.text("resumed answer")]])
     await run_bridge(baseline, target, model, stream=stream, input="new turn")

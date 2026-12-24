@@ -1,0 +1,1 @@
+If the user's request requires calling tools, start with a progress update.

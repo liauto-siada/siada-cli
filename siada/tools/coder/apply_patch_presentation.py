@@ -93,6 +93,10 @@ class PatchPresentationRecorder:
     ) -> Mapping[str, Any]:
         """Return SDK-only display information for the completed output item."""
         call_id = _mapping_value(context.raw_item, "call_id") or ""
+        # This callback runs inside the native tool span. Unlike function
+        # hooks, the native patch start hook receives no ToolContext/call ID.
+        from siada.foundation import eval_observer
+        eval_observer.notify("tool_identity", call_id=call_id)
         presentations = [
             self._presentations.pop(id(operation), self._fallback(operation, context))
             for operation in context.operations

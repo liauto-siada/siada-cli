@@ -1,21 +1,12 @@
 """
-Turn-prune-summary compaction strategy: multi-layer context compression.
-
-Pipeline:
-  Layer 1: Tool result truncation — head+tail large outputs (no LLM)
-  Layer 2: Prune-then-summarize — prune oldest messages to budget,
-           then single LLM structured summarization (at most 1 LLM call)
+Historical IM strategy name, delegating to the shared token checkpoint pipeline.
+Legacy truncation and turn helpers remain available for compatibility.
 """
 from __future__ import annotations
 
-import time
-from dataclasses import dataclass
+from copy import copy
 from typing import List, Tuple, TYPE_CHECKING
 
-from siada.agent_hub.coder.prompt.im_compaction_prompt import (
-    get_im_compaction_system_prompt,
-    get_im_compaction_user_prompt,
-)
 from siada.agent_hub.context_filter.compaction_strategy import (
     CompactionResult,
     CompactionStrategy,
@@ -54,20 +45,12 @@ class TurnPruneSummaryCompaction(CompactionStrategy):
 
     @property
     def preserve_ratio(self) -> float:
-        return 0.5  # not directly used; split logic uses DEFAULT_RECENT_BOUNDARIES_PRESERVE
+        return 0.5  # Legacy helper compatibility; production uses shared token retention.
 
     @property
     def summary_budget_ratio(self) -> float:
         """Max portion of context window for the LLM summarization call."""
         return 0.75
-
-    # ── Prompt overrides for IM mode ─────────────────────────────────
-
-    def _get_compaction_system_prompt(self) -> str:
-        return get_im_compaction_system_prompt()
-
-    def _get_compaction_user_prompt(self) -> str:
-        return get_im_compaction_user_prompt()
 
     # ── compact entry point ──────────────────────────────────────────
 
@@ -77,6 +60,7 @@ class TurnPruneSummaryCompaction(CompactionStrategy):
         real_api_messages: List,
         *,
         fixed_overhead_tokens: int = 0,
+        current_instructions: str | None = None,
     ) -> CompactionResult:
         """
         CompactionStrategy ABC interface: compact messages and return a
@@ -88,6 +72,7 @@ class TurnPruneSummaryCompaction(CompactionStrategy):
         return await self._do_compact(
             model_run_config, real_api_messages,
             fixed_overhead_tokens=fixed_overhead_tokens,
+            current_instructions=current_instructions,
         )
 
     async def _do_compact(
@@ -96,71 +81,17 @@ class TurnPruneSummaryCompaction(CompactionStrategy):
         messages: List,
         *,
         fixed_overhead_tokens: int = 0,
+        current_instructions: str | None = None,
     ) -> CompactionResult:
         """
         Execute the full compaction pipeline (internal, returns CompactionResult).
 
-        Flow:
-          1. Split: keep recent N boundary segments verbatim, rest → to_summarize
-          2. If to_summarize is too long for LLM, truncate tool results + prune oldest
-          3. Single LLM call to summarize
-          4. Assemble: [summary] + [recent verbatim]
+        Select shared token-budgeted interactions, update one checkpoint, then
+        validate the final request. Helpers below are legacy compatibility APIs.
         """
-        _t_compact_start = time.perf_counter()
-
-        # Split: recent N turns kept verbatim, older turns → to_summarize
-        _t0 = time.perf_counter()
-        recent, to_summarize = self._split_recent_turns(messages)
-        _t_split = time.perf_counter() - _t0
-
-        if not to_summarize:
-            return CompactionResult(messages=messages, compacted=False, reason="no_compressible_history")
-
-        # Prune + truncate tool results so it fits the LLM budget
-        _t0 = time.perf_counter()
-        to_summarize = self._prepare_for_summarization(
-            to_summarize, model_run_config,
-            fixed_overhead_tokens=fixed_overhead_tokens,
-        )
-        _t_prepare = time.perf_counter() - _t0
-
-        if not to_summarize:
-            logger.info(
-                "[PERF][TurnPruneSummaryCompaction._do_compact] input_messages=%d "
-                "compacted=False (nothing left after prepare) | split=%.1fms "
-                "prepare=%.1fms total=%.1fms",
-                len(messages), _t_split * 1000, _t_prepare * 1000,
-                (time.perf_counter() - _t_compact_start) * 1000,
-            )
-            return CompactionResult(messages=recent, compacted=False, reason="no_history_after_prepare")
-
-        # Single LLM call to summarize (uses base class template method)
-        _t0 = time.perf_counter()
-        summary = await self.call_llm_to_compact(model_run_config, to_summarize)
-        _t_llm_summarize = time.perf_counter() - _t0
-
-        if not summary:
-            logger.info(
-                "[PERF][TurnPruneSummaryCompaction._do_compact] input_messages=%d "
-                "compacted=False (no summary returned) | split=%.1fms "
-                "prepare=%.1fms llm_summarize=%.1fms total=%.1fms",
-                len(messages), _t_split * 1000, _t_prepare * 1000,
-                _t_llm_summarize * 1000,
-                (time.perf_counter() - _t_compact_start) * 1000,
-            )
-            return CompactionResult(messages=messages, compacted=False, reason="empty_summary")
-
-        compacted = self._assemble_compacted(summary, recent)
-        logger.info(
-            "[PERF][TurnPruneSummaryCompaction._do_compact] input_messages=%d "
-            "output_messages=%d compacted=True | split=%.1fms prepare=%.1fms "
-            "llm_summarize=%.1fms total=%.1fms",
-            len(messages), len(compacted), _t_split * 1000, _t_prepare * 1000,
-            _t_llm_summarize * 1000,
-            (time.perf_counter() - _t_compact_start) * 1000,
-        )
-        return CompactionResult(
-            messages=compacted, summary=summary, compacted=True
+        return await self._compact_recent_checkpoint(
+            model_run_config, messages, fixed_overhead_tokens=fixed_overhead_tokens,
+            current_instructions=current_instructions,
         )
 
     # ── Tool result truncation ───────────────────────────────────────
@@ -220,11 +151,9 @@ class TurnPruneSummaryCompaction(CompactionStrategy):
                 new_msg["content"] = text
             return new_msg
         else:
-            try:
-                msg.output = text
-            except Exception:
-                pass
-            return msg
+            result = copy(msg)
+            result.output = text
+            return result
 
     # ── Prune-then-summarize ─────────────────────────────────────────
 
@@ -238,23 +167,7 @@ class TurnPruneSummaryCompaction(CompactionStrategy):
         matching function_call_output. The last N such segment-start
         positions are kept verbatim.
         """
-        split_candidates: set[int] = set()
-        open_tool_call_ids: set = set()
-        for i, m in enumerate(messages):
-            if self.is_user_message(m) and not open_tool_call_ids:
-                split_candidates.add(i)
-
-            if self.is_assistant_message(m):
-                open_tool_call_ids.update(self._extract_tool_use_ids(m))
-            elif self.is_function_response(m):
-                resolved_ids = open_tool_call_ids.intersection(
-                    self._extract_tool_result_ids(m)
-                )
-                open_tool_call_ids.difference_update(resolved_ids)
-                if resolved_ids and not open_tool_call_ids and i + 1 < len(messages):
-                    split_candidates.add(i + 1)
-
-        sorted_candidates = sorted(split_candidates)
+        sorted_candidates = self._complete_interaction_boundaries(messages)
 
         if len(sorted_candidates) <= self.DEFAULT_RECENT_BOUNDARIES_PRESERVE:
             return messages[:], []  # too few boundaries, nothing to summarize

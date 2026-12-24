@@ -37,7 +37,7 @@ class Inbox {
   }
 }
 
-async function runProxy(slow = false) {
+async function runProxy(slow = false, agentArgs: string[] = []) {
   const port = await new Promise<number>(resolve => {
     const server = createServer();
     server.listen(0, "127.0.0.1", () => {
@@ -52,7 +52,7 @@ async function runProxy(slow = false) {
     join(import.meta.dir, "../dist/cli/bin.js"),
     "--host", "127.0.0.1", "--port", String(port),
     "node", "--", join(import.meta.dir, "fixtures/fake-agent.mjs"),
-    "--retention", ...(slow ? ["--slow-init"] : []),
+    "--retention", ...(slow ? ["--slow-init"] : []), ...agentArgs,
   ], {
     env: {
       ...process.env, ACP_AUTH_TOKEN: "synthetic-retention", SIADA_PROXY_MANAGED: "1",
@@ -98,6 +98,32 @@ async function runProxy(slow = false) {
 }
 
 const ID = "11111111-1111-4111-8111-111111111111";
+
+test("refresh model options in place and forward the full list on model selection", async () => {
+  const proxy = await runProxy(false, ["--model-options"]);
+  try {
+    const client = await proxy.open(ID);
+    await client.next("status");
+    client.send({ type: "new_session" });
+    const { sessionId, configOptions } = (await client.next("session_created")).payload;
+    expect(configOptions[0].options.map((option: { value: string }) => option.value)).toEqual(["local-model"]);
+
+    client.send({ type: "refresh_model_options", payload: { sessionId } });
+    expect((await client.next("model_options")).payload).toMatchObject({
+      sessionId,
+      configOptions: [{ currentValue: "local-model", options: [{ value: "local-model" }, { value: "gpt-6.2-sol" }] }],
+    });
+
+    client.send({ type: "set_config_option", payload: { configId: "model", value: "gpt-6.2-sol" } });
+    expect((await client.next("model_changed")).payload).toMatchObject({
+      sessionId, modelId: "gpt-6.2-sol",
+      configOptions: [{ currentValue: "gpt-6.2-sol", options: [{ value: "local-model" }, { value: "gpt-6.2-sol" }] }],
+    });
+    expect(await proxy.starts()).toHaveLength(1);
+    await client.close();
+  } finally { await proxy.stop(); }
+}, 20_000);
+
 test("reopen reuses the agent, restores history through the new socket, and explicit disconnect releases it", async () => {
   const proxy = await runProxy();
   try {

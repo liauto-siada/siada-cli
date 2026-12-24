@@ -166,20 +166,13 @@ class LegacyACPAdapter:
             return loop.run_until_complete(coro)
     
     def _send_if_acp(self, message_func, *args, **kwargs):
-        """Helper to send ACP message or fallback to console
-        
-        Send synchronously through transport.send_sync() without relying
-        on an asyncio event loop.
-        """
+        """Admit terminal output without waiting for the consumer."""
         if not self.acp_enabled:
             return None
         
         try:
             msg = message_func(*args, **kwargs)
-            # Use synchronous sending directly, no event loop needed
-            # StdioTransport.send() internally calls send_sync(),
-            # so no need to wrap in an async call via _run_async()
-            self.transport.send_sync(msg)
+            self._queue_message(msg)
             return msg
         except Exception as e:
             import sys
@@ -191,39 +184,15 @@ class LegacyACPAdapter:
             else:
                 raise
     
+    def _queue_message(self, message):
+        """Keep custom transports compatible with the synchronous interface."""
+        if isinstance(self.transport, StdioTransport):
+            self.transport.enqueue(message)
+        else:
+            self.transport.send_sync(message)
+
     def _send_if_acp_robust(self, message_func, *args, **kwargs):
-        """
-        Robust version of _send_if_acp for cleanup scenarios
-        
-        Ensure delivery in cleanup paths such as finally blocks.
-        Send synchronously without depending on the asyncio event loop.
-        
-        Differences from _send_if_acp:
-        1. Detailed logging for cleanup paths.
-        2. Explicit stdout flushing.
-        3. Additional exception handling and fallback behavior.
-        
-        Use cases:
-        - Sending stop animation messages from finally blocks.
-        - Cleanup messages during process exit.
-        - Critical paths that require delivery confirmation.
-        
-        Args:
-            message_func: Message factory, usually a lambda.
-            *args, **kwargs: Arguments passed to message_func.
-        
-        Returns:
-            ACPMessage if sent, or None if sending failed or ACP is disabled.
-        
-        Example:
-            # Use inside a finally block.
-            adapter._send_if_acp_robust(
-                lambda: builder.build_session_update(
-                    reason="input_ready",
-                    metadata={"animation_control": "stop"}
-                )
-            )
-        """
+        """Queue cleanup events; transport disconnect owns the final drain."""
         from siada.foundation.logging import logger
         
         if not self.acp_enabled:
@@ -242,19 +211,13 @@ class LegacyACPAdapter:
             if not self.transport.is_connected:
                 logger.warning("[_send_if_acp_robust] Transport not connected, attempting anyway")
             
-            self.transport.send_sync(msg)
-            sys.stdout.flush()
+            # Cleanup events share the queue; disconnect drains it before exit.
+            self._queue_message(msg)
 
             return msg
             
         except Exception as e:
             logger.error(f"[_send_if_acp_robust] Failed to send message: {e}", exc_info=True)
-            
-            # Try to force flush
-            try:
-                sys.stdout.flush()
-            except:
-                pass
             
             if self.fallback_to_console:
                 return None

@@ -40,6 +40,17 @@ def synthetic_counting_provider(monkeypatch):
 
     monkeypatch.setattr(provider_factory, "get_provider", resolve)
 
+    # These tiny windows stress final retention and persistence. The fake
+    # summary service has its own input capacity, including checkpoint prompts.
+    # Actual shared-window admission is covered by checkpoint recovery tests.
+    real_summary_call = shared.CompactionStrategy.call_llm_to_compact
+
+    async def summarize(self, model_run_config, history_to_compact, **kwargs):
+        kwargs["budget_tokens"] = 128_000
+        return await real_summary_call(self, model_run_config, history_to_compact, **kwargs)
+
+    monkeypatch.setattr(shared.CompactionStrategy, "call_llm_to_compact", summarize)
+
 
 class PreparedContextModel(ScriptedModel):
     """Observe committed effective context before the provider proxy conversion."""
@@ -117,6 +128,8 @@ async def test_main_real_strategy_commits_and_replays_safely(baseline, monkeypat
     cfg.model_name = "gpt-4o"
     cfg.provider = "synthetic"
     cfg.context_window = {"normal": 4500, "trim": 2000, "trim-no-user": 2000, "oversized": 600, "oversized-no-user": 600}[budget] * width
+    if native_wire and budget != "normal":
+        cfg.context_window = cfg.context_window * 3 // 2
     # Keep this budget-stress matrix small while exercising the fixed-headroom
     # trigger. Default 60k boundaries are covered by the strategy threshold tests.
     monkeypatch.setattr(threshold_module, "COMPACTION_HEADROOM_TOKENS", int(cfg.context_window * 0.3))
@@ -125,6 +138,10 @@ async def test_main_real_strategy_commits_and_replays_safely(baseline, monkeypat
     if budget in ("trim-no-user", "oversized-no-user"):
         # Exercise assistant-leading tails with a fitting or oversized latest group.
         del history[18]
+    if budget.startswith("oversized"):
+        # An oversized latest prompt cannot be fixed by shortening tool results.
+        request = next(item for item in reversed(history) if item.get("role") == "user")
+        request["content"] += " oversized" * cfg.context_window
     original = copy.deepcopy(history)
     await store.add_items(history)
     await store.migrate_legacy_context(allow_history_only=True)
@@ -132,7 +149,7 @@ async def test_main_real_strategy_commits_and_replays_safely(baseline, monkeypat
     session.siada_config.auto_compact = not manual
     session.siada_config.compaction_strategy = "header_summary"
     context.task_message_state.reset_message_history([{"role": "user", "content": "stale mirror"}])
-    strategy = SummarizeWithHeaderCompaction()
+    strategy = SummarizeWithHeaderCompaction(recent_tokens=1)
     monkeypatch.setattr(transfer, "get_compaction_strategy", lambda _: strategy)
     monkeypatch.setattr(shared, "get_compaction_strategy", lambda _: strategy)
     summary = "<context>Synthetic main summary; continue the task.</context>"
@@ -167,15 +184,27 @@ async def test_main_real_strategy_commits_and_replays_safely(baseline, monkeypat
             monkeypatch.setattr(SiadaRunner, "find_session_context", lambda _: context)
             SlashCommands(io=io).cmd_compact(session, "")
             compacted = await store.get_items()
-            assert io.print_error.called == (budget == "oversized-no-user")
+            if io.print_error.called:
+                assert await store.get_items() == original
             assert await store.get_history_items() == original
+            if budget.startswith("oversized"):
+                assert io.print_error.called
+                assert compacted == original
+                return
         model = PreparedContextModel(store, [
             [baseline.call("new-main", "next_step", {})], [baseline.text("main finished", "new-final")],
         ])
         model.supports_native_responses_items = native_wire
+        if budget.startswith("oversized"):
+            with pytest.raises(shared.CompactionBudgetError, match="Original request exceeds the request budget"):
+                await run_default(baseline, session, model, stream=stream, context=context, tools=[next_step], input=[])
+            assert not model.requests
+            assert await store.get_items() == original
+            assert await store.get_history_items() == original
+            return
         result = await run_default(baseline, session, model, stream=stream, context=context, tools=[next_step], input=[])
         assert result.final_output == "main finished"
-        assert trim.called == (budget != "normal")
+    trim.assert_not_called()
 
     assert history == original, "The strategy mutated its caller's history"
     first = model.requests[0]["effective_snapshot"]["items"]
@@ -186,24 +215,38 @@ async def test_main_real_strategy_commits_and_replays_safely(baseline, monkeypat
     assert store.get_context_snapshot_sync()["items"] == final
     assert not (store.session_folder / "api_messages.json").exists()
     assert (await store.get_history_items())[:len(original)] == original
-    assert first[0] == original[0]
     assert {"role": "user", "content": "stale mirror"} not in final
-    if budget == "oversized-no-user":
+    if "error" in observed_attempts[0] or first == original:
         assert first == original
-        assert observed_attempts[0] == {"error": "ValueError"}
-        # Automatic compaction retries per request; the new small tool group
-        # allows a later successful compaction without reviving old groups.
+        # A new tool group can make a later replacement fit. Tiny windows may
+        # still reject it once the continuation and recovery overhead is counted.
         if manual:
-            assert not observed_results
+            assert first == original
         else:
-            assert observed_attempts[1] == {"compacted": True}
-            assert len(observed_results) == 1
-            assert model.requests[1]["effective_snapshot"]["items"] == observed_results[0]
-            assert "new-main" in _paired_ids(observed_results[-1])
-            assert not (_paired_ids(observed_results[-1]) & _paired_ids(original))
+            from siada.services.compaction_recovery import is_runtime_snapshot
+
+            later = model.requests[1]["effective_snapshot"]["items"]
+            if "error" in observed_attempts[1]:
+                assert observed_attempts[1] == {"error": "CompactionError"}
+                assert len(observed_results) == sum(attempt.get("compacted", False) for attempt in observed_attempts)
+                assert later[:len(original)] == original
+                assert "new-main" in _paired_ids(later)
+            else:
+                assert observed_attempts[1] == {"compacted": True}
+                assert len(observed_results) == sum(attempt.get("compacted", False) for attempt in observed_attempts)
+                if any(is_runtime_snapshot(item) for item in later):
+                    assert [item for item in later if not is_runtime_snapshot(item)] == observed_results[-1]
+                else:
+                    assert later[:len(original)] == original
+                assert "new-main" in _paired_ids(observed_results[-1])
+                assert not (_paired_ids(observed_results[-1]) & _paired_ids(original))
     else:
         assert observed_results
-        assert {"role": "user", "content": summary} in first
+        assert shared.CompactionStrategy.checkpoint_text(first[0]) == summary
+        assert original[0] not in first
+        assert original[1] not in first
+        assert original[0] in client.completion.await_args_list[0].args[0][:-1]
+        assert shared.CompactionStrategy.checkpoint_kind(first[0]) == "checkpoint"
         if manual:
             assert first == compacted
         dropped = _paired_ids(original) - _paired_ids(first)
@@ -212,12 +255,8 @@ async def test_main_real_strategy_commits_and_replays_safely(baseline, monkeypat
         assert not (_paired_ids(final) & dropped)
         if budget in ("trim", "trim-no-user"):
             assert _paired_ids(first) == {f"old-tool-2-{i}" for i in range(width)}
-        elif budget == "oversized":
-            # A retained user allows a successful result even if no tool group fits.
-            assert not _paired_ids(first)
-            assert {"role": "user", "content": "Continue the current main task."} in first
         else:
-            assert _paired_ids(first) == _paired_ids(original)
+            assert _paired_ids(first) == {f"old-tool-2-{i}" for i in range(width)}
     assert "new-main" in _paired_ids(model.requests[1]["effective_snapshot"]["items"])
     assert "new-main" in _paired_ids(final)
     for items in [first, model.requests[1]["input"], final]:
@@ -290,7 +329,7 @@ async def test_im_main_real_strategy_preserves_recent_groups(baseline, monkeypat
     store = session.openai_session
     await store.add_items(original)
     await store.migrate_legacy_context(allow_history_only=True)
-    recent, to_summarize = TurnPruneSummaryCompaction()._split_recent_turns(original)
+    recent, to_summarize = TurnPruneSummaryCompaction().select_recent_history(original, cfg)
     assert shared.calculate_tokens(cfg.model_name, to_summarize) > int(cfg.context_window * 0.9)
     summary = "<context>Synthetic IM summary</context>"
     client = SimpleNamespace(completion=AsyncMock(return_value=ModelResponse(
@@ -309,11 +348,14 @@ async def test_im_main_real_strategy_preserves_recent_groups(baseline, monkeypat
             assert await store.get_history_items() == original
         await run_default(baseline, session, model, stream=stream, context=context, input=[])
     client.completion.assert_awaited_once()
-    prune.assert_called()
+    assert client.completion.await_args.args[0][:-1]
     first = model.requests[0]["effective_snapshot"]["items"]
-    expected = TurnPruneSummaryCompaction()._assemble_compacted(summary, recent)
-    assert first == expected
-    assert first[0] == {"role": "user", "content": summary}
+    expected = TurnPruneSummaryCompaction().create_compressed_message_history(summary, recent)
+    from siada.services.compaction_recovery import is_runtime_snapshot
+
+    assert [item for item in first if not is_runtime_snapshot(item)] == expected
+    assert shared.CompactionStrategy.checkpoint_text(first[0]) == summary
+    assert shared.CompactionStrategy.checkpoint_text(first[0]) == summary
     assert _paired_ids(first) == _paired_ids(recent)
     assert (await store.get_history_items())[:-1] == original
     assert (await store.get_items())[:-1] == first
@@ -325,14 +367,14 @@ async def test_im_main_real_strategy_preserves_recent_groups(baseline, monkeypat
 @pytest.mark.parametrize("manual", [False, True], ids=["automatic", "manual"])
 @pytest.mark.parametrize("failure", ["empty", "exception", "compaction-error"])
 async def test_main_compaction_failure_keeps_input_and_recovers(baseline, monkeypatch, stream, manual, failure):
-    """A failed summary leaves history and effective input intact; retry can compact."""
+    """Automatic errors may trim the working context without rewriting history."""
     monkeypatch.delenv("SIADA_COMPACT_MODEL", raising=False)
     monkeypatch.setattr(transfer.ApiMessageTransferFilter, "_try_compact_real_api_messages", _REAL_TRY_COMPACT)
     monkeypatch.setattr(transfer, "calculate_tokens", shared.calculate_tokens)
     monkeypatch.setattr(estimator, "calculate_tokens", shared.calculate_tokens)
     session = baseline.session()
     cfg = session.siada_config.llm_config
-    cfg.model_name, cfg.provider, cfg.context_window = "gpt-4o", "synthetic", 2000
+    cfg.model_name, cfg.provider, cfg.context_window = "gpt-4o", "synthetic", 6000
     session.siada_config.auto_compact = not manual
     session.siada_config.compaction_strategy = "header_summary"
     context = baseline.context(session)
@@ -356,14 +398,19 @@ async def test_main_compaction_failure_keeps_input_and_recovers(baseline, monkey
             assert await store.get_context_snapshot() == before
             assert io.print_error.called == (failure != "empty")
         await run_default(baseline, session, model, stream=stream, context=context, input=[])
-        assert model.requests[0]["effective_snapshot"]["items"] == original
+        first = model.requests[0]["effective_snapshot"]["items"]
+        if not manual:
+            assert "trimmed without a summary" in shared.CompactionStrategy.checkpoint_text(first[0])
+            assert _paired_ids(first) <= _paired_ids(original)
+        else:
+            assert first == original
         assert (await store.get_history_items())[:-1] == original
         if manual:
             SlashCommands(io=io).cmd_compact(session, "")
         await run_default(baseline, session, model, stream=stream, context=context, input=[])
     assert client.completion.await_count == 2
     retry = model.requests[1]["effective_snapshot"]["items"]
-    assert {"role": "user", "content": summary} in retry
+    assert shared.CompactionStrategy.checkpoint_text(retry[0]) == summary
     assert _paired_ids(retry) <= _paired_ids(original)
     assert (await store.get_history_items())[:len(original)] == original
     assert not (store.session_folder / "api_messages.json").exists()

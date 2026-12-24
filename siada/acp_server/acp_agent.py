@@ -23,6 +23,7 @@ from acp.helpers import (
     SessionUpdate,
     start_tool_call,
     update_agent_message_text,
+    update_agent_thought_text,
     update_available_commands,
     update_user_message_text,
 )
@@ -121,6 +122,28 @@ TurnRunner = Callable[
     Iterable[SessionUpdate] | AsyncIterable[SessionUpdate] | Awaitable[Iterable[SessionUpdate] | AsyncIterable[SessionUpdate]],
 ]
 
+# Slash-command runners also receive the client's request correlation id, which
+# `agent/execute` carries in `_meta.siadaLog.requestId`.
+CommandRunner = Callable[
+    [str, str, str | None],
+    Iterable[SessionUpdate] | AsyncIterable[SessionUpdate] | Awaitable[Iterable[SessionUpdate] | AsyncIterable[SessionUpdate]],
+]
+
+
+def _command_request_id(meta: dict[str, Any]) -> str | None:
+    """Return the client request id attached to an ACP request, if valid.
+
+    The SDK forwards ``_meta`` either flattened into the handler kwargs or
+    nested under ``_meta``/``meta`` depending on the transport, so accept both
+    shapes.
+    """
+    extra = meta.get("_meta") or meta.get("meta") or meta
+    log_meta = extra.get("siadaLog") if isinstance(extra, dict) else None
+    request_id = log_meta.get("requestId") if isinstance(log_meta, dict) else None
+    if not isinstance(request_id, str) or not request_id or len(request_id) > 128:
+        return None
+    return request_id
+
 
 class SiadaAcpAgent(Agent):
     """Expose a Siada turn runner through the official ACP Python SDK."""
@@ -132,9 +155,10 @@ class SiadaAcpAgent(Agent):
         model_lister: Callable[[], list[str]] | None = None,
         model_getter: Callable[[str], str] | None = None,
         model_setter: Callable[[str, str], None] | None = None,
+        model_refresher: Callable[[], None] | None = None,
         command_matcher: Callable[[str], bool] | None = None,
         command_lister: Callable[[str], list[tuple[str, str]]] | None = None,
-        command_runner: TurnRunner | None = None,
+        command_runner: CommandRunner | None = None,
         session_lister: Callable[[str | None], list[dict[str, Any]]] | None = None,
         session_restorer: Callable[[str, str, list[Any] | None], Any] | None = None,
         history_lister: Callable[[str], list[dict[str, Any]]] | None = None,
@@ -152,12 +176,14 @@ class SiadaAcpAgent(Agent):
         task_setter: Callable[[str, str, list[dict] | None], None] | None = None,
         canceller: Callable[[str], None] | None = None,
         steerer: Callable[..., None] | None = None,
+        agent_controller: Callable[..., Any] | None = None,
     ):
         self._turn_runner = turn_runner
         self._session_creator = session_creator
         self._model_lister = model_lister
         self._model_getter = model_getter
         self._model_setter = model_setter
+        self._model_refresher = model_refresher
         # Slash-command support is fully optional: `command_matcher` decides
         # whether prompt text is a command, `command_lister` builds the
         # menu advertised via available_commands_update, and `command_runner`
@@ -182,6 +208,7 @@ class SiadaAcpAgent(Agent):
         self._task_setter = task_setter
         self._canceller = canceller
         self._steerer = steerer
+        self._agent_controller = agent_controller
         self._conn: Client | None = None
         self._sessions: set[str] = set()
         self._session_cwd: dict[str, str] = {}
@@ -471,11 +498,12 @@ class SiadaAcpAgent(Agent):
                 )
                 await self._conn.session_update(session_id, update)
                 continue
-            update = (
-                update_user_message_text(text)
-                if message.get("role") == "user"
-                else update_agent_message_text(text)
-            )
+            if message.get("role") == "user":
+                update = update_user_message_text(text)
+            elif message.get("subtype") == "thinking":
+                update = update_agent_thought_text(text)
+            else:
+                update = update_agent_message_text(text)
             await self._conn.session_update(session_id, update)
         logger.info("[acp] Replayed %d history messages for session %s", len(messages), session_id)
 
@@ -520,7 +548,9 @@ class SiadaAcpAgent(Agent):
                 and self._command_runner is not None
                 and self._command_matcher(command_text)
             ):
-                updates = self._command_runner(session_id, command_text)
+                updates = self._command_runner(
+                    session_id, command_text, _command_request_id(_),
+                )
             else:
                 updates = self._turn_runner(session_id, text)
             if inspect.isawaitable(updates):
@@ -561,6 +591,21 @@ class SiadaAcpAgent(Agent):
                 self._active_prompts.pop(session_id, None)
 
     async def ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "session/model_options":
+            session_id = params.get("sessionId")
+            if not isinstance(session_id, str) or session_id not in self._sessions:
+                raise RequestError(-32602, "Unknown session")
+            if self._model_refresher is not None:
+                await asyncio.to_thread(self._model_refresher)
+            options = self._build_config_options(session_id) or []
+            return {"configOptions": [option.model_dump(by_alias=True, mode="json") for option in options]}
+        if method == "agent/control" and self._agent_controller is not None:
+            if params.get("rootId") not in self._sessions:
+                raise RequestError(-32602, "Unknown root session")
+            try:
+                return await self._agent_controller(params)
+            except (ValueError, RuntimeError) as error:
+                raise RequestError(-32000, str(error)) from None
         if method != "session/steer" or self._steerer is None:
             raise RequestError(-32601, f"Method not supported: {method}")
         session_id = params.get("sessionId")

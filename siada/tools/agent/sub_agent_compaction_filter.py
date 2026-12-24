@@ -59,6 +59,7 @@ when diagnosing problems.  Dumping is a no-op (and never raises) when disabled.
 from __future__ import annotations
 
 import copy
+import asyncio
 import json
 import os
 import uuid
@@ -69,18 +70,31 @@ from typing import TYPE_CHECKING, Any, List, Optional
 from agents.items import TResponseInputItem
 from agents.run_config import CallModelData, ModelInputData
 
-from siada.agent_hub.context_filter.compaction_strategy import CompactionError
+from siada.agent_hub.coder.prompt.compact_prompt import resolve_compaction_prompt
+from siada.agent_hub.context_filter.basic_compaction import recover_without_summary
+from siada.agent_hub.context_filter.compaction_strategy import (
+    CompactionError, CompactionResult, CompactionStrategy, raise_for_empty_summary, require_request_fits,
+    retry_compaction_on_budget,
+)
 from siada.agent_hub.context_filter.compaction_threshold import (
     get_compaction_token_threshold,
+    get_request_token_limit,
 )
 from siada.agent_hub.context_filter.header_summary_compaction_strategy import (
     SummarizeWithHeaderCompaction,
 )
+from siada.agent_hub.context_filter.malformed_tool_call_filter import (
+    sanitize_malformed_tool_calls,
+    should_repair_tool_call_arguments,
+)
+from siada.agent_hub.context_filter.request_token_estimator import _input_content_profile
 from siada.agent_hub.context_filter.utils import calculate_tokens
+from siada.foundation.log_context import log_fields
 from siada.foundation.logging import get_log_directory, logger
 from siada.provider.token_counting import token_counting_info_from_config
 
 if TYPE_CHECKING:
+    from siada.foundation.code_agent_context import CodeAgentContext
     from siada.models.model_run_config import ModelRunConfig
 
 
@@ -247,6 +261,10 @@ class InMemorySession:
     async def clear_session(self) -> None:
         """Reset context and input admissions; do not use this for compaction."""
         self._items.clear()
+        self._clear_input_admissions()
+
+    def _clear_input_admissions(self) -> None:
+        """Release deduplication records after their owning runs have ended."""
         self._admitted_inputs.clear()
         self._pending_input_admission_id = None
 
@@ -300,8 +318,8 @@ class InMemorySession:
 # Hook factories
 # ---------------------------------------------------------------------------
 
-# Singleton strategy instance - stateless, safe to share across all hook calls.
-_STRATEGY = SummarizeWithHeaderCompaction()
+# Shared default strategy; it holds only stable prompt configuration.
+_STRATEGY = SummarizeWithHeaderCompaction(compaction_prompt="generic")
 
 
 def make_sub_agent_session_input_callback(session: InMemorySession):
@@ -344,6 +362,10 @@ def make_sub_agent_session_input_callback(session: InMemorySession):
 def make_sub_agent_compaction_filter(
     model_run_config: "ModelRunConfig",
     session: InMemorySession,
+    *,
+    compaction_prompt: str | None = None,
+    recent_tokens: int | None = None,
+    notice_context: CodeAgentContext | None = None,
 ):
     """Return an async ``call_model_input_filter`` for sub-agent context compaction.
 
@@ -357,10 +379,28 @@ def make_sub_agent_compaction_filter(
     Args:
         model_run_config: Model run config (context window, model name, provider).
         session: The ``InMemorySession`` tied to this sub-agent run.
+        compaction_prompt: Internal checkpoint contract override for isolated callers.
+        recent_tokens: Internal retention target override for isolated callers.
+        notice_context: Parent IO for legacy child contexts without their own session.
 
     Returns:
         An async callable compatible with ``RunConfig.call_model_input_filter``.
     """
+
+    # Each closure owns its model-family selection; concurrent runs never change
+    # the shared strategy's prompt or store request-specific context on a strategy.
+    if not isinstance(compaction_prompt, str):
+        compaction_prompt = None
+    elif compaction_prompt not in ("generic", "gpt"):
+        logger.warning("Invalid compaction_prompt; selecting from the active model family")
+        compaction_prompt = None
+    prompt_variant = resolve_compaction_prompt(compaction_prompt, model_run_config.model_name)
+    if type(recent_tokens) is not int or recent_tokens <= 0:
+        recent_tokens = None
+    strategy = _STRATEGY if prompt_variant == "generic" and recent_tokens is None else SummarizeWithHeaderCompaction(
+        compaction_prompt=prompt_variant,
+        recent_tokens=recent_tokens,
+    )
 
     async def _compaction_filter(data: CallModelData) -> ModelInputData:
         # The session is the source of truth for the (possibly compacted)
@@ -369,6 +409,21 @@ def make_sub_agent_compaction_filter(
         effective_input: list = await session.get_items()
         if not effective_input:
             effective_input = list(data.model_data.input)
+
+        # Sub-agents bypass the main context filter chain. Repair replayed
+        # calls before counting/compaction and retain the repaired session so
+        # later SDK saves cannot replay the same invalid arguments.
+        if should_repair_tool_call_arguments(model_run_config.model_name):
+            offload_dir = Path(get_log_directory()) / "tool_call_args" / session.session_id
+            effective_input, repaired_ids = sanitize_malformed_tool_calls(
+                effective_input, offload_dir
+            )
+            if repaired_ids:
+                await session.replace_context_items(effective_input)
+                logger.warning(
+                    "[sub_agent_compaction_filter] session=%s repaired %d malformed tool call(s)",
+                    session.session_id, len(repaired_ids),
+                )
 
         # Snapshot the context the filter is about to evaluate.  This runs before
         # every model call, so only metadata is recorded (no full item payload)
@@ -379,8 +434,27 @@ def make_sub_agent_compaction_filter(
         )
 
         counting_info = token_counting_info_from_config(model_run_config)
-        token_count = calculate_tokens(counting_info.model_name, effective_input, counting_info=counting_info)
+        original_instructions = data.model_data.instructions
+        tools = getattr(getattr(data, "agent", None), "tools", None)
+        context = getattr(data, "context", None)
+
+        def fixed_overhead(instructions: str | None) -> int:
+            return CompactionStrategy.calculate_fixed_overhead(context, instructions, tools, counting_info=counting_info)
+
+        def count_instructions(instructions: str | None) -> int:
+            return calculate_tokens(counting_info.model_name, instructions or "", counting_info=counting_info)
+
+        def count_request(items: list, instruction_tokens: int, diagnostics: dict[str, Any] | None = None) -> int:
+            return instruction_tokens + calculate_tokens(
+                counting_info.model_name, items, tools=tools, counting_info=counting_info,
+                **({"diagnostics": diagnostics} if diagnostics is not None else {}),
+            )
+
+        original_instruction_tokens = count_instructions(original_instructions)
+        diagnostics: dict[str, Any] = {}
+        token_count = count_request(effective_input, original_instruction_tokens, diagnostics)
         threshold = get_compaction_token_threshold(model_run_config.context_window)
+        request_limit = get_request_token_limit(model_run_config.context_window)
 
         logger.info(
             "[sub_agent_compaction_filter] tokens=%d  threshold=%.0f  "
@@ -390,8 +464,21 @@ def make_sub_agent_compaction_filter(
             model_run_config.context_window,
             len(effective_input),
         )
+        if diagnostics.get("image_estimator"):
+            profile = _input_content_profile(effective_input)
+            attribution = log_fields()
+            logger.info(
+                "[CTX-BUILD][subagent] session=%s request=%s child_session=%s protocol=%s budget_tokens=%d request_limit=%d "
+                "tokenizer_source=%s user_images=%d tool_images=%d inline_image_chars=%d referenced_images=%d "
+                "image_tokens=%s native_media_tokens=%d image_estimator=%s",
+                attribution["sessionId"], attribution["requestId"], session.session_id, counting_info.protocol, token_count, request_limit,
+                diagnostics["tokenizer_source"], profile["user_images"], profile["tool_images"],
+                profile["inline_image_chars"], profile["referenced_images"], diagnostics.get("image_tokens", "unavailable"),
+                diagnostics.get("native_media_tokens", 0), diagnostics["image_estimator"],
+            )
 
-        if not _STRATEGY.should_compact(token_count, model_run_config):
+        should_compact = strategy.should_compact(token_count, model_run_config)
+        if not should_compact and token_count <= request_limit:
             return ModelInputData(
                 input=effective_input,
                 instructions=data.model_data.instructions,
@@ -410,33 +497,104 @@ def make_sub_agent_compaction_filter(
         # for diagnosing what got summarised away.
         _dump_session_items(session.session_id, effective_input, "before-compaction")
 
-        try:
-            result = await _STRATEGY.compact(model_run_config, effective_input)
-        except CompactionError as exc:
-            logger.warning(
-                "[sub_agent_compaction_filter] CompactionError: %s -- skipping compaction",
-                exc,
-            )
-            return ModelInputData(
-                input=effective_input,
-                instructions=data.model_data.instructions,
-            )
-        except Exception as exc:
-            logger.warning(
-                "[sub_agent_compaction_filter] unexpected error during compaction: %s "
-                "-- skipping compaction",
-                exc,
-            )
-            return ModelInputData(
-                input=effective_input,
-                instructions=data.model_data.instructions,
-            )
+        from siada.services.compaction_recovery import append_runtime_snapshot, log_recovery_event, refresh_current_instructions
 
-        compacted = result.messages
+        overhead = fixed_overhead(original_instructions)
+        stage = "strategy"
+        log_recovery_event(context, "reconstruction_start", path="subagent", input_items=len(effective_input))
+
+        async def attempt(mandatory_only: bool):
+            nonlocal stage
+            stage = "strategy"
+            result = await strategy.compact(
+                model_run_config, effective_input,
+                current_instructions=original_instructions,
+                fixed_overhead_tokens=overhead,
+                counting_info=counting_info,
+                **({"mandatory_only": True} if mandatory_only else {}),
+            )
+            raise_for_empty_summary(result)
+            compacted = result.messages
+            instructions, status = original_instructions, None
+            if result.compacted:
+                stage = "instructions"
+                instructions, status = await refresh_current_instructions(
+                    context, getattr(data, "agent", None), original_instructions,
+                    refresh_memory=False, path="subagent",
+                )
+                stage = "snapshot"
+                compacted = append_runtime_snapshot(
+                    compacted, context, instructions=instructions, instruction_status=status, path="subagent",
+                )
+                stage = "budget"
+                if tools:
+                    require_request_fits(
+                        count_request(compacted, count_instructions(instructions)),
+                        model_run_config, subject="Restored checkpoint",
+                    )
+                strategy.validate_compacted_request(
+                    compacted, model_run_config, fixed_overhead_tokens=fixed_overhead(instructions), counting_info=counting_info,
+                    original_request_tokens=token_count, context=context, path="subagent",
+                )
+            return result, compacted, instructions, status
+
+        failed = False
+        basic_stats = None
+        try:
+            if should_compact:
+                result, compacted, instructions, status = await retry_compaction_on_budget(
+                    attempt, context=context, path="subagent",
+                )
+            else:
+                result = CompactionResult(messages=effective_input, reason="request_over_budget")
+        except asyncio.CancelledError:
+            log_recovery_event(
+                context, "reconstruction_aborted", path="subagent", status="cancelled", failed_stage=stage,
+                published=False,
+            )
+            raise
+        except Exception as exc:
+            failed = True
+            log_recovery_event(
+                context, "reconstruction_aborted", path="subagent", status="failed", failed_stage=stage,
+                error_type=type(exc).__name__, action="try_basic_compaction", published=False,
+            )
+            if not isinstance(exc, CompactionError):
+                logger.warning("Unexpected sub-agent compaction failure: %s", type(exc).__name__)
+            result = CompactionResult(messages=effective_input, reason="compaction_failed")
+
+        if not result.compacted:
+            fallback = recover_without_summary(
+                effective_input, model_run_config, counting_info, tokens_before=token_count,
+                fixed_overhead=overhead, instructions=original_instructions, context=context,
+                path="subagent", compaction_failed=failed,
+                count_request=(lambda items: count_request(items, original_instruction_tokens)) if tools else None,
+            )
+            if fallback is None:
+                log_recovery_event(
+                    context, "reconstruction_skipped", path="subagent", reason=result.reason or "unspecified_noop",
+                )
+                return ModelInputData(input=effective_input, instructions=original_instructions)
+            compacted, basic_stats = fallback
+            instructions, status = original_instructions, None
 
         # Preserve input admission records so a later SDK save cannot resurrect
         # original input that this compaction removed or summarized.
-        await session.replace_context_items(compacted)
+        log_recovery_event(
+            context, "context_commit_start", path="subagent", output_items=len(compacted), instruction_status=status,
+        )
+        try:
+            await session.replace_context_items(compacted)
+        except BaseException as error:
+            log_recovery_event(
+                context, "context_commit_aborted", path="subagent",
+                status="cancelled" if isinstance(error, asyncio.CancelledError) else "failed",
+                error_type=type(error).__name__, publication="unconfirmed",
+            )
+            raise
+        log_recovery_event(context, "context_committed", path="subagent", status="committed", output_items=len(compacted))
+        if basic_stats is not None:
+            basic_stats.notify_committed(context, path="subagent", notice_context=notice_context)
 
         # Snapshot the compacted session state.
         await session.dump_items("after-compaction")
@@ -449,7 +607,7 @@ def make_sub_agent_compaction_filter(
 
         return ModelInputData(
             input=compacted,
-            instructions=data.model_data.instructions,
+            instructions=instructions,
         )
 
     return _compaction_filter

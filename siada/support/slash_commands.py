@@ -9,12 +9,13 @@ import siada.tools.read_many_files_tool
 import sys
 import json
 import time
+from dataclasses import dataclass, field
 from typing import Any, Optional
 
 import siada.io.io
+from siada.models.model_base_config import ModelBaseConfig
 from siada.services.model_info_service import ModelInfoService
 from siada.support.editor import pipe_editor
-from siada.support.spinner import WaitingSpinner
 from siada.tools.coder.cmd_runner import run_cmd_impl as run_cmd
 from siada.support.checkpoint_tracker import CheckPointData
 from siada.support.usage_utils import deserialize_usage
@@ -41,6 +42,15 @@ from siada.services.custom_commands.types import CommandContext, CommandResult
 class SwitchEvent:
     def __init__(self, **kwargs):
         self.kwargs = kwargs
+
+
+@dataclass(frozen=True, slots=True)
+class DiffResult:
+    """The /diff payload: legacy text, working files, and recent commits."""
+
+    content: str
+    files: list[dict[str, object]]
+    commits: list[dict[str, object]] = field(default_factory=list)
 
 
 # Common path prefixes on macOS/Linux that users frequently paste.
@@ -120,7 +130,49 @@ class SlashCommands:
     @staticmethod
     def get_execution_mode(cmd_name: str) -> str:
         """Only explicitly approved built-ins can run alongside a model turn."""
-        return "immediate" if cmd_name in {"status", "help"} else "serial"
+        return "immediate" if cmd_name in {"status", "help", "diff"} else "serial"
+
+    async def get_diff_result(self, session, args: str = "") -> DiffResult:
+        """Return the /diff file summary plus a bounded legacy text fallback."""
+        if args.strip():
+            raise ValueError("Usage: /diff")
+        config = getattr(session, "siada_config", None)
+        workspace = getattr(config, "workspace", None)
+        if not workspace:
+            raise ValueError("No workspace is available for /diff.")
+        from siada.services.workspace_diff import (
+            WorkspaceDiffError,
+            get_commit_history,
+            get_workspace_diff,
+            get_workspace_diff_summary,
+        )
+
+        files = [
+            entry.to_dict()
+            for entry in await get_workspace_diff_summary(workspace)
+        ]
+        try:
+            commits = [
+                entry.to_dict()
+                for entry in await get_commit_history(workspace)
+            ]
+        except WorkspaceDiffError:
+            commits = []
+        try:
+            content = await get_workspace_diff(workspace)
+        except WorkspaceDiffError as exc:
+            # The list is still usable; legacy text clients only see the reason.
+            content = str(exc)
+        return DiffResult(content=content, files=files, commits=commits)
+
+    async def get_diff_text(self, session, args: str = "") -> str:
+        """Read the workspace's real Git repository without shared IO."""
+        return (await self.get_diff_result(session, args)).content
+
+    def cmd_diff(self, session, args: str):
+        """Show git diff (including untracked files)"""
+        content = asyncio.run(self.get_diff_text(session, args))
+        self.io.print_info(content or "No changes detected.")
 
 
     def clone(self):
@@ -302,32 +354,37 @@ class SlashCommands:
         """Manually compact conversation history to reduce context window usage"""
         import threading
 
-        # 1. Look up the cached CodeAgentContext for the current workspace
+        # 1. Read the current session's effective history before loading an agent.
         from siada.services.siada_runner import SiadaRunner
         workspace = session.siada_config.workspace
         context = SiadaRunner.find_session_context(session)
-
-        if context is None:
-            self.io.print_error(
-                "No agent context found. Please send a message first to initialize the agent."
-            )
-            return
-
-        # 2. Bind the current session so strategy helpers read the right config
-        context.session = session
-
-        # 3. Gather current real API messages
         store = session.openai_session
         prepared = getattr(store, "has_prepared_context", False) is True
         snapshot = store.get_context_snapshot_sync() if prepared else None
         real_api_messages = snapshot["items"] if snapshot is not None else session.task_message_state.get_real_messages()
         if not real_api_messages:
-            self.io.print_info("No conversation history to compact.")
+            self.io.print_compaction_notice("No conversation history to compact.")
             return
 
         before_count = len(real_api_messages)
+        from contextvars import copy_context
+        from uuid import uuid4
+        from siada.foundation.log_context import log_scope
+        from siada.services.compaction_recovery import log_recovery_event
+        from siada.support.context_usage import publish_context_usage
 
-        # 4. Run async compaction in a dedicated thread (safe regardless of event-loop state)
+        manual_request = "compact:" + uuid4().hex
+
+        def recovery_log(stage: str, **fields: Any) -> None:
+            with log_scope(session_id=session.session_id, request_id=manual_request):
+                log_recovery_event(context, stage, path="manual", request_id=manual_request, **fields)
+
+        recovery_log(
+            "reconstruction_start", input_items=before_count,
+            version_before=snapshot["context_version"] if snapshot is not None else "legacy",
+        )
+
+        # Run async compaction in a dedicated thread (safe regardless of event-loop state).
         compacted: list = [None]
         error: list = [None]
 
@@ -335,76 +392,131 @@ class SlashCommands:
             import asyncio
 
             async def _do_compact():
+                nonlocal context
+                from siada.agent_hub.context_filter.api_message_transfer_filter import ApiMessageTransferFilter
                 from siada.agent_hub.context_filter.compaction_strategy import (
                     CompactionStrategy,
                     get_compaction_strategy,
+                    retry_compaction_on_budget,
                 )
+                from siada.agent_hub.context_filter.utils import calculate_tokens
+                from siada.provider.token_counting import context_token_counting_info
+
+                cached_agent = SiadaRunner._agent_cache.get(session.siada_config.agent_name)
+                if context is None:
+                    if cached_agent is None:
+                        cached_agent = await SiadaRunner.get_agent(session.siada_config.agent_name)
+                    context = await SiadaRunner.get_context(cached_agent, session, workspace)
+                # Resume stages state even when a same-session context is cached.
+                # Restore it without consuming skills or creating a turn checkpoint.
+                SiadaRunner._bind_context_to_session(context, session)
+                await SiadaRunner._restore_pending_context(context, session)
+                session.state.agent_context = context
                 strategy = get_compaction_strategy(context)
-                fixed_overhead = CompactionStrategy.calculate_fixed_overhead(context)
-                return await strategy.compact(
-                    model_run_config=context.model_run_config,
-                    real_api_messages=real_api_messages,
-                    fixed_overhead_tokens=fixed_overhead,
+                current_instructions = None
+                if cached_agent is not None:
+                    from agents import RunContextWrapper
+
+                    current_instructions = await cached_agent.get_system_prompt(
+                        RunContextWrapper(context=context),
+                    )
+                from siada.services.compaction_recovery import append_runtime_snapshot, refresh_current_instructions
+
+                current_instructions, instruction_status = await refresh_current_instructions(
+                    context, cached_agent, current_instructions, path="manual",
+                )
+                agent_tools = getattr(cached_agent, "tools", None)
+                fixed_overhead = CompactionStrategy.calculate_fixed_overhead(
+                    context, instructions=current_instructions, tools=agent_tools,
+                )
+                counting_info = context_token_counting_info(context)
+                original_tokens = fixed_overhead + calculate_tokens(
+                    counting_info.model_name, real_api_messages, counting_info=counting_info,
                 )
 
-            loop = asyncio.new_event_loop()
+                async def attempt(mandatory_only: bool):
+                    result = await strategy.compact(
+                        model_run_config=context.model_run_config, real_api_messages=real_api_messages,
+                        fixed_overhead_tokens=fixed_overhead, current_instructions=current_instructions,
+                        counting_info=counting_info,
+                        **({"mandatory_only": True} if mandatory_only else {}),
+                    )
+                    if not result.compacted:
+                        return result, result.messages
+                    messages = ApiMessageTransferFilter._maybe_reinject_goal_reminder(context, result.messages)
+                    messages = ApiMessageTransferFilter.refresh_git_snapshot_after_manual_compaction(
+                        context, real_api_messages, messages,
+                    )
+                    messages = append_runtime_snapshot(
+                        messages, context, instructions=current_instructions,
+                        instruction_status=instruction_status, path="manual",
+                    )
+                    strategy.validate_compacted_request(
+                        messages, context.model_run_config, fixed_overhead_tokens=fixed_overhead,
+                        counting_info=counting_info, original_request_tokens=original_tokens,
+                        context=context, path="manual",
+                    )
+                    return result, messages
+
+                result, messages = await retry_compaction_on_budget(attempt, context=context, path="manual")
+                return result, messages, current_instructions, instruction_status, agent_tools
+
             try:
-                compacted[0] = loop.run_until_complete(_do_compact())
+                with log_scope(session_id=session.session_id, request_id=manual_request):
+                    compacted[0] = asyncio.run(_do_compact())
             except Exception as exc:
                 error[0] = exc
-            finally:
-                loop.close()
 
-        self.io.print_info("Compacting context...")
-        t = threading.Thread(target=_run_compact, daemon=True)
+        self.io.print_compaction_notice("Compacting context...")
+        thread_context = copy_context()
+        t = threading.Thread(target=lambda: thread_context.run(_run_compact), daemon=True)
         t.start()
         t.join()
 
         if error[0]:
+            recovery_log(
+                "reconstruction_aborted", status="failed", failed_stage="context_or_reconstruction",
+                error_type=type(error[0]).__name__, action="retain_existing_context", published=False,
+            )
             self.io.print_error(f"Compaction failed: {error[0]}")
             return
 
-        result = compacted[0]
+        result, new_messages, current_instructions, instruction_status, agent_tools = compacted[0]
 
         # `result.compacted` is an explicit flag set by the strategy itself
         # (CompactionStrategy.compact(), see compaction_strategy.py) rather
         # than a list-identity guess.
         if not result.compacted:
-            self.io.print_info(
+            recovery_log("reconstruction_skipped", reason=result.reason or "unspecified_noop")
+            self.io.print_compaction_notice(
                 "Nothing to compact (conversation too short or already compact)."
             )
             return
 
-        new_messages = result.messages
-        after_count = len(new_messages)
-
-        # 4.5 Manual /compact just ran (the "active" trigger, as opposed to
-        # the per-LLM-call threshold check in ApiMessageTransferFilter) —
-        # re-inject the goal reminder in case the turn that originally
-        # carried it was just summarized or pruned away by either
-        # compaction strategy. Mirrors
-        # ApiMessageTransferFilter._maybe_reinject_goal_reminder so both the
-        # active and passive compaction triggers behave the same way.
-        from siada.agent_hub.context_filter.api_message_transfer_filter import (
-            ApiMessageTransferFilter,
-        )
-        new_messages = ApiMessageTransferFilter._maybe_reinject_goal_reminder(
-            context, new_messages,
-        )
-        # Same for the runtime Git snapshot: keep exactly one, freshly
-        # captured copy for the next request (no-op for sessions without one).
-        new_messages = ApiMessageTransferFilter.refresh_git_snapshot_after_manual_compaction(
-            context, real_api_messages, new_messages,
-        )
         after_count = len(new_messages)
 
         if snapshot is not None:
+            recovery_log(
+                "context_commit_start", output_items=after_count, instruction_status=instruction_status,
+                version_before=snapshot["context_version"], restore_generation=snapshot.get("restore_generation", 0),
+            )
             try:
-                store.replace_context_items_sync(new_messages, expected_version=snapshot["context_version"])
+                version = store.replace_context_items_sync(new_messages, expected_version=snapshot["context_version"])
             except Exception as exc:
+                recovery_log(
+                    "context_commit_aborted", status="failed", error_type=type(exc).__name__,
+                    version_before=snapshot["context_version"], publication="unconfirmed",
+                )
                 self.io.print_error(f"Compaction failed: {exc}")
                 return
-            self.io.print_info(
+            recovery_log(
+                "context_committed", status="committed", version_before=snapshot["context_version"],
+                version=version, output_items=after_count,
+            )
+            publish_context_usage(
+                context, new_messages, instructions=current_instructions, tools=agent_tools,
+            )
+            self.io.print_compaction_notice(
                 f"Compacted: {before_count} → {after_count} messages "
                 f"({before_count - after_count} removed)"
             )
@@ -435,12 +547,23 @@ class SlashCommands:
         from siada.agent_hub.context_filter.api_message_transfer_filter import (
             ApiMessageTransferFilter,
         )
-        ApiMessageTransferFilter()._sync_api_message_to_file(
-            context, new_messages, tokens_count=0,
-            last_index=new_last_index, last_signature=new_last_signature,
+        recovery_log("context_commit_start", output_items=after_count, storage="legacy")
+        try:
+            ApiMessageTransferFilter()._sync_api_message_to_file(
+                context, new_messages, tokens_count=0,
+                last_index=new_last_index, last_signature=new_last_signature,
+            )
+        except BaseException as exc:
+            recovery_log(
+                "context_commit_aborted", status="failed", error_type=type(exc).__name__, publication="unconfirmed",
+            )
+            raise
+        recovery_log("context_committed", status="committed", output_items=after_count, storage="legacy")
+        publish_context_usage(
+            context, new_messages, instructions=current_instructions, tools=agent_tools,
         )
 
-        self.io.print_info(
+        self.io.print_compaction_notice(
             f"Compacted: {before_count} → {after_count} messages "
             f"({before_count - after_count} removed)"
         )
@@ -457,11 +580,6 @@ class SlashCommands:
 
         from siada.services.side_question import run_side_question
 
-        spinner = WaitingSpinner(
-            "Answering...", text_color="#79B8FF", io_instance=self.io
-        )
-
-        spinner.start()
         try:
             answer = run_side_question(session, question)
         except Exception as e:
@@ -470,11 +588,6 @@ class SlashCommands:
                 import traceback
                 self.io.print_error(traceback.format_exc())
             return
-        finally:
-            try:
-                spinner.stop()
-            except Exception:
-                pass
 
         self._render_btw_answer(question, answer)
         # 不返回任何 SwitchEvent —— controller 不进入下一轮，主对话状态零变更
@@ -977,6 +1090,34 @@ class SlashCommands:
     def completions_theme(self):
         return list(VALID_THEMES)
 
+    def _push_model_to_ui(self, model_config: ModelBaseConfig) -> None:
+        """Push the active model name and context limit to the ACP frontend.
+
+        The status bar renders the model from ``banner_info``, which the
+        backend only sends at startup and on session replacement. /model must
+        therefore update that label explicitly instead of replaying the whole
+        history: a history replay is the client's session-replacement signal
+        and dismisses transient panes such as the docked /diff view.
+        """
+        if not (self.io.acp_adapter and self.io.acp_adapter.transport
+                and self.io.acp_adapter.transport.is_connected):
+            return
+        from siada.io.acp.message_builder import ACPMessageBuilder
+        try:
+            message = ACPMessageBuilder().build_custom_notification(
+                method="ui/modelChanged",
+                params={
+                    "model": model_config.model_name,
+                    "contextMax": model_config.context_window,
+                },
+            )
+            self.io.acp_adapter.transport.send_sync(message)
+        except Exception:
+            # ACP push is best-effort; never break /model execution in TTY mode
+            if self.verbose:
+                logger.error("[model] Failed to push model details to UI",
+                             exc_info=True)
+
     def _push_reasoning_effort_to_ui(self, effort: Optional[str]) -> None:
         """Push a reasoning-effort change to the ACP frontend (best-effort).
 
@@ -1401,27 +1542,18 @@ class SlashCommands:
                     "Thinking stays disabled (carried over from the previous model)"
                 )
 
-            # Keep the UI status-bar labels in sync with the new model's
+            # Refresh the UI status bar with the new model, context limit, and
             # reasoning state: the effort may have been mapped (or reset to
             # the new model's default when the user never set one), and the
             # thinking switch may have been carried over.
+            self._push_model_to_ui(new_llm_config)
             self._push_reasoning_effort_to_ui(new_llm_config.reasoning_effort)
             self._push_thinking_to_ui(new_llm_config.enable_thinking)
 
-            # In ACP mode, send history to UI to refresh display with new model in banner
-            if hasattr(self.io, 'acp_adapter') and self.io.acp_adapter is not None:
-                from siada.services.file_session import FileSession
-
-                items = (session.openai_session.get_history_items_sync(include_injected=True)
-                         if isinstance(session.openai_session, FileSession)
-                         else session.state.task_message_state.get_messages())
-                if items:
-                    self._send_history_to_ui(items)
-                # ui/loadHistory resets the frontend's local goal state, so the
-                # matching snapshot (plus its verification records) must follow
-                # immediately -- otherwise the Goal status bar disappears after
-                # a model switch and only returns on the next verifier round.
-                self._push_current_goal_state_to_ui(session)
+            # A model switch keeps the same session and transcript. Replaying
+            # the history here would look like a session replacement to ACP
+            # clients and dismiss transient panes (e.g. the docked /diff view),
+            # so only the status bar is refreshed.
 
             return SwitchEvent(model=model_name)
 
@@ -1710,7 +1842,6 @@ class SlashCommands:
                 custom_cmd = self.custom_command_service.get_command(original_name)
                 
                 if custom_cmd and custom_cmd.action:
-                    spinner = None
                     try:
                         # Build command context
                         context = CommandContext(
@@ -1724,25 +1855,6 @@ class SlashCommands:
                             },
                             verbose=self.verbose,
                         )
-
-                        # Only show spinner in interactive mode (same behavior as thinking spinner)
-                        try:
-                            interactive = (
-                                hasattr(session, "siada_config")
-                                and getattr(session.siada_config, "interactive", True)
-                            )
-                        except Exception:
-                            interactive = True
-
-                        if interactive:
-                            spinner_text = f"Running custom command /{original_name}..."
-                            # Pass IO instance so spinner can respect rich panel state if needed
-                            spinner = WaitingSpinner(
-                                spinner_text,
-                                text_color="#79B8FF",
-                                io_instance=self.io,
-                            )
-                            spinner.start()
 
                         # Execute custom command
                         result = custom_cmd.action(context, args)
@@ -1766,13 +1878,6 @@ class SlashCommands:
                             import traceback
                             self.io.print_error(traceback.format_exc())
                         return
-                    finally:
-                        if spinner is not None:
-                            try:
-                                spinner.stop()
-                            except Exception:
-                                # Ignore spinner cleanup errors to avoid breaking command flow
-                                pass
             
             # Try skill command
             try:
@@ -2521,10 +2626,9 @@ class SlashCommands:
                     self.io.print_error(f"Failed to get server status: {e}")
                     return {}
 
-            with WaitingSpinner("Checking server status..."):
-                with concurrent.futures.ThreadPoolExecutor() as executor:
-                    future = executor.submit(get_status)
-                    server_status = future.result()
+            with concurrent.futures.ThreadPoolExecutor() as executor:
+                future = executor.submit(get_status)
+                server_status = future.result()
 
             if not server_status:
                 self.io.print_info("No MCP servers available")
@@ -2584,10 +2688,9 @@ class SlashCommands:
                     self.io.print_error(f"Failed to get server info: {e}")
                     return {}, {}
 
-            with WaitingSpinner("Loading MCP server information..."):
-                with concurrent.futures.ThreadPoolExecutor() as executor:
-                    future = executor.submit(get_server_info)
-                    server_status, tools_by_server = future.result()
+            with concurrent.futures.ThreadPoolExecutor() as executor:
+                future = executor.submit(get_server_info)
+                server_status, tools_by_server = future.result()
 
             if not server_status and not tools_by_server:
                 self.io.print_info("No MCP servers available")
@@ -2682,21 +2785,20 @@ class SlashCommands:
             self.io.print_info("Starting Lark OAuth authentication...")
             self.io.print_info("Your browser will open for authorization.\n")
 
-            with WaitingSpinner("Waiting for authorization..."):
-                with concurrent.futures.ThreadPoolExecutor() as executor:
-                    future = executor.submit(do_auth)
-                    try:
-                        token_data = future.result()
-                        self.io.print_info("\n✅ Authorization successful!")
-                        self.io.print_info("MCP configuration has been updated.\n")
-                        
-                        # Refresh MCP connections after successful authentication
-                        self._refresh_mcp_connection()
-                    except Exception as e:
-                        self.io.print_error(f"\n❌ Authorization failed: {e}")
-                        if self.verbose:
-                            import traceback
-                            self.io.print_error(traceback.format_exc())
+            with concurrent.futures.ThreadPoolExecutor() as executor:
+                future = executor.submit(do_auth)
+                try:
+                    token_data = future.result()
+                    self.io.print_info("\n✅ Authorization successful!")
+                    self.io.print_info("MCP configuration has been updated.\n")
+
+                    # Refresh MCP connections after successful authentication
+                    self._refresh_mcp_connection()
+                except Exception as e:
+                    self.io.print_error(f"\n❌ Authorization failed: {e}")
+                    if self.verbose:
+                        import traceback
+                        self.io.print_error(traceback.format_exc())
 
         except Exception as e:
             self.io.print_error(f"Error during Lark authentication: {e}")
@@ -2815,25 +2917,24 @@ class SlashCommands:
 
             self.io.print_info("Refreshing Lark access token...")
 
-            with WaitingSpinner("Refreshing..."):
-                with concurrent.futures.ThreadPoolExecutor() as executor:
-                    future = executor.submit(do_refresh)
-                    try:
-                        token_data = future.result()
-                        self.io.print_info("\n✅ Token refreshed successfully!\n")
-                        
-                        # Refresh MCP connections after successful token refresh
-                        self._refresh_mcp_connection()
-                    except Exception as e:
-                        error_msg = str(e)
-                        if "expired" in error_msg.lower():
-                            self.io.print_error("\n❌ Refresh token expired")
-                            self.io.print_info("Use '/lark auth' to re-authenticate")
-                        else:
-                            self.io.print_error(f"\n❌ Token refresh failed: {e}")
-                            if self.verbose:
-                                import traceback
-                                self.io.print_error(traceback.format_exc())
+            with concurrent.futures.ThreadPoolExecutor() as executor:
+                future = executor.submit(do_refresh)
+                try:
+                    token_data = future.result()
+                    self.io.print_info("\n✅ Token refreshed successfully!\n")
+
+                    # Refresh MCP connections after successful token refresh
+                    self._refresh_mcp_connection()
+                except Exception as e:
+                    error_msg = str(e)
+                    if "expired" in error_msg.lower():
+                        self.io.print_error("\n❌ Refresh token expired")
+                        self.io.print_info("Use '/lark auth' to re-authenticate")
+                    else:
+                        self.io.print_error(f"\n❌ Token refresh failed: {e}")
+                        if self.verbose:
+                            import traceback
+                            self.io.print_error(traceback.format_exc())
 
         except Exception as e:
             self.io.print_error(f"Error refreshing Lark token: {e}")
@@ -3306,9 +3407,11 @@ Write the complete content to the `SIADA.md` file. The output must be well-forma
             /resume <index>      - Resume session by index number
             /resume <session_id> - Resume session by ID
         """
+        from siada.services.background_task_state import ActiveSessionError
         from siada.support.resume_service import ResumeService
 
         resume_service = ResumeService(session.siada_config.workspace)
+        controller = getattr(self, "_controller", None)
 
         args_stripped = args.strip()
         scope = 'current'
@@ -3359,6 +3462,9 @@ Write the complete content to the `SIADA.md` file. The output must be well-forma
                 self.io.tool_output(result)
             return
 
+        if identifier == session.session_id:
+            return
+
         # Fast workspace check before loading full session data
         session_info = resume_service.get_session_info(identifier)
         if session_info is None:
@@ -3373,36 +3479,51 @@ Write the complete content to the `SIADA.md` file. The output must be well-forma
             )
             return
 
+        if session_info.session_id == session.session_id:
+            return
+
         # Execute resume
-        result = resume_service.execute(identifier)
+        result = resume_service.execute(session_info.session_id)
 
         if result and result[0]:
-            session_data, message = result
-            # Restore session
-            resume_service.restore_to_running_session(session_data, session)
+            session_data, _ = result
+            live_session = controller.find_live_session(session_data.session_id) if controller else None
+            try:
+                if live_session is not None:
+                    session = live_session
+                elif controller is not None:
+                    from siada.support.session_restore import restore_into_fresh_session
 
-            # Re-send banner so frontend gets the resumed session's correct session_id
-            if hasattr(self, '_controller') and self._controller is not None:
-                self._controller.show_announcements()
+                    session = restore_into_fresh_session(
+                        session_data, target_workspace=current_ws,
+                        siada_config=session.siada_config, session_id=session_data.session_id,
+                    )
+                else:
+                    resume_service.restore_to_running_session(session_data, session)
+            except ActiveSessionError as exc:
+                self.io.print_error(str(exc))
+                return
 
-            # In UI mode, send history messages to frontend
-            if hasattr(self.io, 'acp_adapter') and self.io.acp_adapter is not None:
-                self._send_history_to_ui(session_data.items)
-
-            # Re-push the resumed session's goal state (if any) so the
-            # GoalStatusBar reappears immediately, instead of staying blank
-            # until the next conversation turn happens to run
-            # SiadaRunner._prepare_context_for_run's lazy
-            # pending_goal -> context.goal consumption. restore_to_running_
-            # session() already staged (or explicitly cleared) this on
-            # session.state.pending_goal -- see its docstring/comment for
-            # why that's the reliable place to read it from here rather
-            # than re-deriving it.
-            self._push_resumed_goal_state_to_ui(session)
-            self._push_resumed_todo_state_to_ui(session)
+            if controller is not None:
+                return SwitchEvent(resume_session=session, resume_data=session_data, live=live_session is not None)
+            self.publish_resume(session, session_data)
         else:
             error_message = result[1] if result else "Unknown error"
             self.io.print_error(error_message)
+
+    def publish_resume(self, session, session_data, *, live: bool = False) -> None:
+        if getattr(self.io, "acp_adapter", None) is not None:
+            self._send_history_to_ui(session_data.items)
+        if live:
+            from siada.services.siada_runner import SiadaRunner
+
+            self._push_current_goal_state_to_ui(session)
+            context = SiadaRunner.find_session_context(session)
+            self._push_resumed_todo_state_to_ui(session, context=context)
+        else:
+            self._push_resumed_goal_state_to_ui(session)
+            self._push_resumed_todo_state_to_ui(session)
+        self._push_resumed_context_usage_to_ui(session, session_data)
 
     def _session_folder_for_ui_push(self, session):
         """Return the session folder used to replay archived verdicts."""
@@ -3487,26 +3608,32 @@ Write the complete content to the `SIADA.md` file. The output must be well-forma
         ``ui/loadHistory`` makes the frontend drop its local goal state, on
         the assumption that the backend follows it with the matching snapshot
         (see the frontend's ``ui:loadHistory`` handler). Every caller that
-        reloads history must therefore re-push: ``/model`` used to skip this,
-        so switching models silently removed the Goal status bar until the
-        next verifier round.
+        replaces the history must therefore re-push. ``/model`` no longer
+        belongs here: it keeps the transcript in place and pushes only the
+        banner labels, so the frontend never drops the goal.
         """
         self._push_goal_snapshot_to_ui(
             self._current_goal_for_session(session),
             self._session_folder_for_ui_push(session),
         )
 
-    def _push_resumed_todo_state_to_ui(self, session) -> None:
+    def _push_resumed_todo_state_to_ui(self, session, *, context=None) -> None:
         """Render restored todos immediately without consuming the runner's staged state."""
         if not (hasattr(self.io, 'acp_adapter') and self.io.acp_adapter is not None):
             return
 
-        todos = session.state.pending_todos or []
+        todos = (context.todos if context is not None else session.state.pending_todos) or []
         self.io.acp_adapter._send_if_acp(
             self.io.acp_adapter.builder.build_custom_notification,
             method="context/todoState",
             params={"todos": [{"content": todo.content, "status": todo.status} for todo in todos]},
         )
+
+    def _push_resumed_context_usage_to_ui(self, session, session_data) -> None:
+        """Publish after the restored banner so session switching cannot clear it."""
+        from siada.support.context_usage import publish_restored_context_usage
+
+        publish_restored_context_usage(session, session_data)
 
     def _send_history_to_ui(self, items: list):
         """Send history messages to frontend UI via ui/loadHistory notification.

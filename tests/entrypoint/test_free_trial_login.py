@@ -161,7 +161,7 @@ async def test_anonymous_transport_omits_auth_and_keeps_request_scopes_isolated(
     def make_client(**kwargs):
         return AsyncOpenAI(**kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)))
 
-    monkeypatch.setattr("siada.provider.default.chat_completions.AsyncOpenAI", make_client)
+    monkeypatch.setattr("siada.provider.default.chat_completions.ChatCompletionsClient", make_client)
     from siada.provider.default.chat_completions import AnonymousTrialOpenAI
 
     def make_anonymous_client(**kwargs):

@@ -104,12 +104,40 @@ def test_native_estimation_requires_explicit_gemini_protocol(monkeypatch, protoc
     tokens = utils.calculate_tokens("google/gemini-3.5-flash", items, counting_info=info)
     if protocol == "gemini":
         assert tokens == 220
-        native_counter.assert_called_once_with(items, None)
+        native_counter.assert_called_once_with(items, None, diagnostics=None)
         chat_counter.assert_not_called()
     else:
         assert tokens == 110
         chat_counter.assert_called_once_with(info.model_name if info else "google/gemini-3.5-flash", items, tools=None)
         native_counter.assert_not_called()
+
+
+@pytest.mark.parametrize("projection", ["siada_responses", "standard"])
+def test_responses_budget_projects_gemini_history_only_on_our_responses_route(monkeypatch, projection):
+    from siada.agent_hub.context_filter import utils
+
+    counter = Mock(return_value=100)
+    monkeypatch.setattr(utils, "_calculate_tokens", counter)
+    info = TokenCountingInfo("gpt-6.2-sol", "responses", projection)
+    history = [
+        {"type": "reasoning", "id": "rs_gemini",
+         "summary": [{"type": "summary_text", "text": "Gemini thought"}],
+         "provider_data": {"gemini": {"version": 2}}},
+        {"type": "message", "role": "assistant", "id": "msg_gemini", "status": "completed",
+         "content": [{"type": "output_text", "text": "Gemini answer"}],
+         "provider_data": {"gemini": {"version": 2}}},
+        {"type": "reasoning", "id": "rs_native", "summary": [], "encrypted_content": "x" * 16},
+    ]
+    diagnostics = {}
+    utils.calculate_tokens(info.model_name, history, counting_info=info, diagnostics=diagnostics)
+
+    expected = (
+        [{"type": "message", "role": "assistant", "content": "Gemini answer"}]
+        if projection == "siada_responses"
+        else [{"role": "assistant", "content": "Gemini thought"}, history[1]]
+    )
+    counter.assert_called_once_with(info.model_name, expected, tools=None)
+    assert diagnostics["opaque_tokens"] == 3
 
 
 def test_counting_retains_configured_name_when_model_has_no_name(monkeypatch):
@@ -164,3 +192,16 @@ def test_gemini_estimate_input_tokens_uses_litellm_token_counter(monkeypatch):
 
     monkeypatch.setattr(litellm, "token_counter", Mock(side_effect=RuntimeError("unavailable")))
     assert estimate_input_tokens(text) == max(1, len(text) // 4)
+
+
+def test_native_gemini_budget_counts_only_new_history_reminder_markup(monkeypatch):
+    import litellm
+    from siada.provider.gemini.counting import estimate_input_tokens
+
+    monkeypatch.setattr(litellm, "token_counter", lambda *, model, text: len(text))
+    notice = "Task completed"
+    wrapped = f'<system-reminder source="siada.runtime.developer">\n{notice}\n</system-reminder>'
+    expected = estimate_input_tokens([{"role": "user", "content": wrapped}])
+    assert estimate_input_tokens([{"role": "developer", "content": notice}]) == expected
+    assert estimate_input_tokens([{"role": "developer", "content": wrapped}]) == expected
+    assert estimate_input_tokens([{"role": "user", "content": notice}]) < expected

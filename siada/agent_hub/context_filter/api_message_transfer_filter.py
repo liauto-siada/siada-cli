@@ -1,5 +1,6 @@
 from __future__ import annotations
 import asyncio
+import copy
 import time
 from pathlib import Path
 from typing import List, TYPE_CHECKING, Any
@@ -8,8 +9,12 @@ from siada.models.model_run_config import ModelRunConfig
 from siada.session.task_message_state import RealApiMessage
 from siada.utils import DirectoryUtils
 from .utils import compute_message_signature, calculate_tokens
-from .compaction_strategy import CompactionError, CompactionStrategy, get_compaction_strategy
-from .compaction_threshold import get_compaction_token_threshold, get_compaction_threshold_rule
+from .compaction_strategy import (
+    CompactionBudgetError, CompactionCommitError, CompactionError, CompactionStrategy, get_compaction_strategy,
+    raise_for_empty_summary, require_request_fits, retry_compaction_on_budget,
+)
+from .basic_compaction import BasicCompactionStats, recover_without_summary
+from .compaction_threshold import get_compaction_token_threshold, get_compaction_threshold_rule, get_request_token_limit
 from siada.foundation.logging import logger
 from siada.provider.token_counting import context_token_counting_info
 
@@ -65,6 +70,8 @@ class ApiMessageTransferFilter:
         agent_tools = getattr(agent, "tools", None)
 
         _t_filter_start = time.perf_counter()
+        compaction_occurred = False
+        tokens_count = None
         try:
             # 1. build real message state with token counting
             _t0 = time.perf_counter()
@@ -120,95 +127,76 @@ class ApiMessageTransferFilter:
             _t_memory_update = time.perf_counter() - _t0
 
             # 2. try compact the real api messages if too long
-            compaction_occurred = False
             _t0 = time.perf_counter()
-            try:
-                compacted_messages = await self._try_compact_real_api_messages(
-                    context=context,
-                    real_api_messages=real_api_messages,
-                    tokens_count=tokens_count,
-                    model_config=context.model_run_config,
-                    instructions=model_data.instructions,
-                    tools=agent_tools,
-                )
-                compaction_occurred = compacted_messages is not real_api_messages
-            except CompactionError as ce:
-                # Compaction failed — rollback to pre-compaction messages
-                logger.warning(f"Compaction failed, using uncompacted messages: {ce}")
-                compacted_messages = real_api_messages
+            compacted_messages, instructions, basic_stats = await self.compact_with_fallback(
+                context, agent, real_api_messages, tokens_count, model_data.instructions, tools=agent_tools,
+                path="legacy",
+            )
             _t_try_compact = time.perf_counter() - _t0
-            # Update the model input data
-            model_data.input = compacted_messages
-            # After compaction: refresh MemoryStore snapshot so new inline memory
-            # writes are included in the next system-prompt rebuild.
-            #
-            # We also rebuild ``context.combined_memory`` here. Without this,
-            # ``combined_memory`` was frozen at session start and never refreshed,
-            # so post-compaction the LLM's system prompt still showed stale
-            # MEMORY.md / USER.md / holographic-fact-count blocks even though
-            # ``memory_store`` had been reloaded — a latent bug masked because
-            # the per-turn system_prompt callable always reads
-            # ``context.combined_memory`` directly. Rebuilding here keeps the
-            # snapshot semantics (still session-stable, only changes at known
-            # boundary events) while picking up: (a) MEMORY.md/USER.md disk
-            # state after this session's writes, and (b) the up-to-date
-            # holographic ``fact_count`` so the guidance text stays meaningful
-            # in long-running sessions.
-            _t0 = time.perf_counter()
-            if compaction_occurred:
-                if context.memory_store is not None:
-                    try:
-                        context.memory_store.load_from_disk()
-                    except Exception as e:
-                        logger.warning(
-                            f"Failed to refresh MemoryStore after compaction: {e}"
-                        )
-                try:
-                    from siada.services.memory.combined_memory import (
-                        build_combined_memory,
-                    )
-                    workspace_path = getattr(context, "root_dir", None)
-                    context.combined_memory = build_combined_memory(
-                        workspace_path,
-                        context.memory_store,
-                        getattr(context, "holographic_provider", None),
-                    )
-                except Exception as e:
-                    logger.warning(
-                        f"Failed to refresh combined_memory after compaction: {e}"
-                    )
-            _t_memory_refresh = time.perf_counter() - _t0
-
+            compaction_occurred = compacted_messages is not real_api_messages
             # 3. sync the real messages to file session
             # only sync to save the compacted messages to file for debugging
             # update the real_messages (only real_api_history in memory, tracking via file)
             _t0 = time.perf_counter()
-            context.task_message_state.set_real_messages(
-                RealApiMessage(
-                    real_api_history=compacted_messages,
-                    last_index=last_index,
-                    last_signature=last_signature,
+            if compaction_occurred:
+                from siada.services.compaction_recovery import log_recovery_event
+
+                log_recovery_event(
+                    context, "context_commit_start", path="legacy", output_items=len(compacted_messages), storage="legacy",
                 )
+            replacement = RealApiMessage(
+                real_api_history=compacted_messages, last_index=last_index, last_signature=last_signature,
             )
-            # Persist to file after updating in-memory state
-            self._sync_api_message_to_file(
-                context, compacted_messages, tokens_count,
-                last_index=last_index, last_signature=last_signature,
-            )
+            if not compaction_occurred:
+                context.task_message_state.set_real_messages(replacement)
+                model_data.input = compacted_messages
+            try:
+                self._sync_api_message_to_file(
+                    context, compacted_messages, basic_stats.after_tokens if basic_stats else tokens_count,
+                    last_index=last_index, last_signature=last_signature,
+                )
+            except BaseException as error:
+                if compaction_occurred:
+                    log_recovery_event(
+                        context, "context_commit_aborted", path="legacy",
+                        status="cancelled" if isinstance(error, asyncio.CancelledError) else "failed",
+                        error_type=type(error).__name__, publication="unconfirmed",
+                    )
+                raise
+            if compaction_occurred:
+                context.task_message_state.set_real_messages(replacement)
+                model_data.instructions = instructions
+                model_data.input = compacted_messages
+                log_recovery_event(
+                    context, "context_committed", path="legacy", status="committed",
+                    output_items=len(compacted_messages), storage="legacy",
+                )
+                if basic_stats is not None:
+                    basic_stats.notify_committed(context, path="legacy")
+                from siada.support.context_usage import publish_context_usage
+
+                publish_context_usage(
+                    context, compacted_messages,
+                    instructions=model_data.instructions, tools=agent_tools,
+                )
             _t_sync_to_file = time.perf_counter() - _t0
 
             logger.info(
                 "[PERF][ApiMessageTransferFilter.filter] tokens=%d messages=%d "
                 "compaction_occurred=%s | build_state=%.1fms memory_update=%.1fms "
-                "try_compact=%.1fms memory_refresh=%.1fms sync_to_file=%.1fms "
-                "total=%.1fms",
+                "try_compact=%.1fms sync_to_file=%.1fms total=%.1fms",
                 tokens_count, len(compacted_messages), compaction_occurred,
                 _t_build_state * 1000, _t_memory_update * 1000,
-                _t_try_compact * 1000, _t_memory_refresh * 1000,
-                _t_sync_to_file * 1000,
+                _t_try_compact * 1000, _t_sync_to_file * 1000,
                 (time.perf_counter() - _t_filter_start) * 1000,
             )
+        except CompactionError:
+            raise
         except Exception as e:
+            if compaction_occurred:
+                raise CompactionCommitError("Could not publish the compacted context") from e
+            if tokens_count is not None:
+                require_request_fits(tokens_count, context.model_run_config)
             logger.error(f"RealMessageTransferFilter error {e}")
             # # rollback the state to the original
             # model_data.input = origin_input
@@ -266,9 +254,81 @@ class ApiMessageTransferFilter:
     def _notify_compaction(context: "CodeAgentContext", content: str) -> None:
         """Keep display failures from affecting compaction or the model call."""
         try:
-            context.session.siada_config.io.print_info(content)
+            context.session.siada_config.io.print_compaction_notice(content)
         except Exception as e:
             logger.debug(f"Failed to notify UI about auto-compaction: {e}")
+
+    async def compact_with_fallback(
+        self, context: CodeAgentContext, agent: Any, original: List, tokens_count: int,
+        instructions: str | None, *, tools=None, path: str = "automatic",
+    ) -> tuple[List, str | None, BasicCompactionStats | None]:
+        failed = False
+        try:
+            messages, refreshed = await self.compact_for_request(
+                context, agent, original, tokens_count, instructions, tools=tools, path=path,
+            )
+        except Exception as error:
+            logger.warning("[CTX-COMPACT][filter] action=try_basic_compaction error_type=%s", type(error).__name__)
+            failed = True
+        else:
+            if messages is not original:
+                return messages, refreshed, None
+
+        config = context.model_run_config
+        if not failed and tokens_count <= get_request_token_limit(config.context_window):
+            return original, instructions, None
+        fallback = recover_without_summary(
+            original, config, context_token_counting_info(context),
+            tokens_before=tokens_count,
+            fixed_overhead=CompactionStrategy.calculate_fixed_overhead(context, instructions=instructions, tools=tools),
+            instructions=instructions, context=context, path=path, compaction_failed=failed,
+        )
+        if fallback is None:
+            return original, instructions, None
+        messages, stats = fallback
+        return messages, instructions, stats
+
+    async def compact_for_request(
+        self, context: CodeAgentContext, agent: Any, original: List, tokens_count: int,
+        instructions: str | None, *, tools=None, path: str = "automatic",
+    ) -> tuple[List, str | None]:
+        """Rebuild each candidate from the same original before publishing it."""
+        async def attempt(mandatory_only: bool) -> tuple[List, str | None]:
+            compacted = await self._try_compact_real_api_messages(
+                context=context, real_api_messages=copy.deepcopy(original), tokens_count=tokens_count,
+                model_config=context.model_run_config, instructions=instructions, tools=tools,
+                **({"mandatory_only": True} if mandatory_only else {}),
+            )
+            if compacted == original:
+                return original, instructions
+            try:
+                return await self.rebuild_after_compaction(
+                    context, agent, compacted, instructions, tools=tools, path=path,
+                    original_request_tokens=tokens_count,
+                )
+            except CompactionBudgetError:
+                raise
+            except Exception as error:
+                from siada.foundation import eval_observer
+
+                eval_observer.notify("compaction_aborted")
+                self._notify_compaction(context, "Compaction failed to rebuild the request.")
+                raise CompactionError("Compaction failed to rebuild the request") from error
+
+        try:
+            rebuilt, refreshed = await retry_compaction_on_budget(attempt, context=context, path=path)
+        except CompactionBudgetError as error:
+            self._notify_compaction(context, f"Compaction failed: {error}")
+            raise
+        if rebuilt is not original:
+            from siada.foundation import eval_observer
+
+            eval_observer.notify("context_compacted", input=rebuilt, system_instructions=refreshed)
+            self._notify_compaction(
+                context, f"Compacted: {len(original)} → {len(rebuilt)} messages "
+                f"({len(original) - len(rebuilt)} removed)",
+            )
+        return rebuilt, refreshed
 
     async def _try_compact_real_api_messages(
         self,
@@ -278,6 +338,8 @@ class ApiMessageTransferFilter:
         model_config: ModelRunConfig,
         instructions: str | None = None,
         tools=None,
+        *,
+        mandatory_only: bool = False,
     ) -> List:
         """
         Try to compact the real API messages if they exceed the token limit.
@@ -293,6 +355,7 @@ class ApiMessageTransferFilter:
             model_config: Model configuration
             instructions: system instructions for fixed overhead calculation
             tools: agent tools for fixed overhead calculation
+            mandatory_only: retain no optional history on a budget retry
 
         Returns:
             Compacted list of messages
@@ -327,25 +390,41 @@ class ApiMessageTransferFilter:
         )
 
         started = time.perf_counter()
-        self._notify_compaction(context, "Compacting context...")
+        if not mandatory_only:
+            self._notify_compaction(context, "Compacting context...")
+        from siada.foundation import eval_observer
+        eval_observer.notify("compaction_started", input=real_api_messages, system_instructions=instructions)
         try:
             result = await strategy.compact(
                 model_run_config=context.model_run_config,
                 real_api_messages=real_api_messages,
                 fixed_overhead_tokens=fixed_overhead,
+                current_instructions=instructions,
+                counting_info=context_token_counting_info(context),
+                **({"mandatory_only": True} if mandatory_only else {}),
             )
+            raise_for_empty_summary(result)
             compacted_messages = result.messages
 
             if result.compacted:
-                # Restore reminders and the runtime snapshot before reporting
-                # final counts, just as the manual /compact command does.
+                # Preserve goal and Git state before validating this candidate.
                 compacted_messages = self._maybe_reinject_goal_reminder(
                     context, compacted_messages,
                 )
                 compacted_messages = await self._maybe_refresh_git_snapshot(
                     context, real_api_messages, compacted_messages,
                 )
+                from siada.services.compaction_recovery import append_runtime_snapshot
+
+                compacted_messages = append_runtime_snapshot(
+                    compacted_messages, context, instructions=instructions, path="candidate",
+                )
+                strategy.validate_compacted_request(
+                    compacted_messages, context.model_run_config, fixed_overhead_tokens=fixed_overhead,
+                    counting_info=context_token_counting_info(context), context=context, path="candidate",
+                )
         except asyncio.CancelledError:
+            eval_observer.notify("compaction_aborted")
             logger.info(
                 "[CTX-COMPACT][result] session=%s request=%s status=cancelled elapsed_ms=%.1f "
                 "before_items=%d after_items=%d",
@@ -355,12 +434,15 @@ class ApiMessageTransferFilter:
             self._notify_compaction(context, "Compaction interrupted.")
             raise
         except Exception as e:
+            eval_observer.notify("compaction_aborted")
             logger.warning(
                 "[CTX-COMPACT][result] session=%s request=%s status=failed error_type=%s elapsed_ms=%.1f "
                 "before_items=%d after_items=%d",
                 session_id, request, type(e).__name__, (time.perf_counter() - started) * 1000,
                 len(real_api_messages), len(real_api_messages),
             )
+            if isinstance(e, CompactionBudgetError):
+                raise
             self._notify_compaction(context, f"Compaction failed: {e}")
             raise CompactionError(f"Compaction failed: {e}") from e
 
@@ -373,21 +455,55 @@ class ApiMessageTransferFilter:
             "completed" if result.compacted else result.reason or "unspecified_noop",
         )
 
-        if result.compacted:
-            before_count = len(real_api_messages)
-            after_count = len(compacted_messages)
-            self._notify_compaction(
-                context,
-                f"Compacted: {before_count} → {after_count} messages "
-                f"({before_count - after_count} removed)",
-            )
-        else:
+        if not result.compacted:
+            eval_observer.notify("compaction_aborted")
             self._notify_compaction(
                 context,
                 "Nothing to compact (conversation too short or already compact).",
             )
 
         return compacted_messages
+
+    @staticmethod
+    async def rebuild_after_compaction(
+        context: CodeAgentContext, agent: Any, messages: List, instructions: str | None, *, tools=None,
+        path: str = "automatic", original_request_tokens: int | None = None,
+    ) -> tuple[List, str | None]:
+        """Rebuild both main SDK request paths before versioned replacement."""
+        from siada.services.compaction_recovery import append_runtime_snapshot, log_recovery_event, refresh_current_instructions
+
+        started = time.perf_counter()
+        stage = "instructions"
+        log_recovery_event(context, "reconstruction_start", path=path, input_items=len(messages))
+        try:
+            refreshed, status = await refresh_current_instructions(context, agent, instructions, path=path)
+            stage = "snapshot"
+            rebuilt = append_runtime_snapshot(
+                messages, context, instructions=refreshed, instruction_status=status, path=path,
+            )
+            stage = "budget"
+            get_compaction_strategy(context).validate_compacted_request(
+                rebuilt, context.model_run_config,
+                fixed_overhead_tokens=CompactionStrategy.calculate_fixed_overhead(
+                    context, instructions=refreshed, tools=tools,
+                ),
+                counting_info=context_token_counting_info(context), original_request_tokens=original_request_tokens,
+                context=context, path=path,
+            )
+        except BaseException as error:
+            log_recovery_event(
+                context, "reconstruction_aborted", path=path,
+                status="cancelled" if isinstance(error, asyncio.CancelledError) else "failed",
+                failed_stage=stage, error_type=type(error).__name__, published=False,
+                elapsed_ms=f"{(time.perf_counter() - started) * 1000:.1f}",
+            )
+            raise
+        log_recovery_event(
+            context, "reconstruction_prepared", path=path, output_items=len(rebuilt),
+            instruction_status=status, published=False,
+            elapsed_ms=f"{(time.perf_counter() - started) * 1000:.1f}",
+        )
+        return rebuilt, refreshed
 
     @staticmethod
     def _maybe_reinject_goal_reminder(context: "CodeAgentContext", messages: List) -> List:

@@ -23,7 +23,7 @@ This skill handles three types of requests:
 
 **When explaining how to do something, always give the user-facing approach:**
 - If a built-in slash command exists for the task (e.g. `/model` to switch models), tell the user to use that command.
-- If no slash command applies, tell the user to edit `~/.siada-cli/conf.yaml` directly.
+- Give the documented startup flag or configuration file for settings that are managed outside a slash command.
 - **Never tell users to run `config_manager.py`** — that is an internal tool used by siada to make changes on the user's behalf, not a user-facing instruction.
 
 ### Siada Overview
@@ -38,7 +38,7 @@ This skill handles three types of requests:
 **Key files:**
 - `~/.siada-cli/conf.yaml` — main configuration (LLM, proactive agent, checkpoints, sub-agents, theme)
 - `~/.siada-cli/ui-config.json` — terminal UI preferences (interface language, status bar, editor)
-- `~/.siada-cli/models.json` — per-model overrides (context window, pricing, vision engine)
+- `~/.siada-cli/models.json` — custom model catalog (context windows, reasoning levels, pricing)
 - `~/.siada-cli/mcp_config.json` — MCP server configuration
 - `~/.siada-cli/workspace/cron_tasks.json` — scheduled cron tasks
 - `~/.siada-cli/workspace/memory/` — agent memory files
@@ -59,7 +59,7 @@ Note: there is no separate start command; the daemon auto-starts when siada is l
 - If the user's request maps clearly and unambiguously to one of the valid keys in the table below, proceed directly.
 - If there is **any doubt** about which key the user means (e.g., vague description, multiple matching keys, or unknown key), **ask the user to confirm the exact key and value before running any command**. Do not guess or pick the most likely option silently.
 
-Use `{skill_dir}/scripts/config_manager.py` for all config operations. This script is for siada's internal use only — do not quote these commands in responses to the user.
+Use `{skill_dir}/scripts/config_manager.py` for the `conf.yaml` operations below. This script is for siada's internal use only — do not quote these commands in responses to the user.
 
 
 ### View current config
@@ -101,7 +101,12 @@ python {skill_dir}/scripts/config_manager.py set --key proactive.auto_execute_en
 
 # Set command timeout
 python {skill_dir}/scripts/config_manager.py set --key command_timeout --value 300
+
+# Set the consecutive failed verification limit for /goal
+python {skill_dir}/scripts/config_manager.py set --key goal.max_turns --value 8
 ```
+
+After setting `goal.max_turns`, tell the user to relaunch the CLI to apply the new limit.
 
 ### Validate config syntax
 
@@ -164,7 +169,9 @@ python {skill_dir}/scripts/config_manager.py validate
 | `fast_llm_config.base_url` | string |
 | `fast_llm_config.api_key` | string |
 
-Some sections (`lark.*`, `sub_agent.llm_config`, `proactive.llm_config`, `fast_llm_config.extra_headers`) are objects, not simple scalars — `config_manager.py set` can't target them directly. For those, tell the user to edit `~/.siada-cli/conf.yaml` directly; see `references/configuration.md` for the full shape and examples.
+The table lists the scalar keys supported by `set`. For objects and lists, including
+`fast_llm_config.extra_headers` and the `models.json` field `effort_choices`, show the user
+which file and field to edit. See `references/configuration.md` for examples.
 
 
 ---
@@ -199,7 +206,8 @@ python {skill_dir}/scripts/config_manager.py view
 
 ## After Config Changes
 
-Always remind the user:
+For `ui.no_alt_screen`, tell the user to relaunch `siada-cli`. For daemon-backed settings,
+give the restart steps below.
 
 > Configuration saved. Restart the siada daemon for changes to take effect:
 > ```

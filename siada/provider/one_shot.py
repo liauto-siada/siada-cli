@@ -16,7 +16,7 @@ from openai.types.chat import ChatCompletionMessageParam
 from openai.types.shared import Reasoning
 
 from siada.foundation.context import agent_name_scope
-from siada.provider.chat_completions import reorder_tool_call_output_items
+from siada.provider.chat_completions import is_kimi_chat_model, reorder_tool_call_output_items
 from siada.provider.provider_factory import get_provider, resolve_provider_by_model
 from siada.provider.retry import model_retry_scope
 from siada.services.input_processor import process_input
@@ -205,9 +205,11 @@ async def one_shot_completion(
                     settings = settings.resolve({"extra_args": extra_args})
             if (isinstance(input_items, list) and not selected_model.supports_native_responses_items
                     and getattr(selected_model, "request_protocol", None) != "gemini"):
-                # Compaction can replay interleaved completed tool pairs into any
-                # Chat adapter, not only Kimi. Repair item order before conversion.
-                input_items = reorder_tool_call_output_items(to_chat_compatible_items(input_items))
+                input_items = to_chat_compatible_items(input_items)
+                # Kimi repairs the converted assistant groups at the request boundary.
+                wire_model = getattr(selected_model.wrapped_model, "model", model)
+                if not is_kimi_chat_model(wire_model):
+                    input_items = reorder_tool_call_output_items(input_items)
             request_args = {
                 "system_instructions": system_instructions,
                 "input": input_items,

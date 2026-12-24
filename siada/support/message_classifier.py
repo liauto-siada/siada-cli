@@ -163,6 +163,29 @@ def get_role_and_type_from_item(item: Any) -> Tuple[Optional[str], Optional[str]
     return None, item_type
 
 
+def _reasoning_text_for_display(item: dict) -> str:
+    """Prefer readable reasoning content, falling back to its saved summary."""
+    for field, part_types in (
+        ("content", ("reasoning_text", "text", "input_text", "output_text")),
+        ("summary", ("summary_text",)),
+    ):
+        content = item.get(field)
+        if isinstance(content, str):
+            text = "" if is_hidden_runtime_text(content) else content
+        elif isinstance(content, list):
+            text = "\n\n".join(
+                part["text"] for part in content
+                if isinstance(part, dict) and part.get("type") in part_types
+                and isinstance(part.get("text"), str) and part["text"].strip()
+                and not is_hidden_runtime_text(part["text"])
+            )
+        else:
+            text = ""
+        if text.strip():
+            return text
+    return ""
+
+
 def format_native_items_for_display(
     items: list, *, include_tool_metadata: bool = False,
 ) -> List[Dict[str, Any]]:
@@ -179,6 +202,10 @@ def format_native_items_for_display(
     - User messages have <task>...</task> wrappers stripped, as well as
       the <user_input>...</user_input> tag added at every input entry
       point (TUI, Feishu) — see ``marker.wrap_user_input``
+    - System and developer messages are model context, not conversation
+      rows; omit them without changing stored history or model input.
+    - Reasoning items become thinking rows using readable content or summary;
+      opaque encrypted content and provider metadata are never displayed.
     - Sentinel-wrapped injection blocks (holographic prefetch from
       ``CodeGenAgent`` and IM context blocks from ``LarkAgentExecutor``)
       are stripped from any role's text — these are internal LLM-priming
@@ -274,6 +301,10 @@ def format_native_items_for_display(
         if item_type in ("function_call_output", "apply_patch_call_output"):
             continue
 
+        # Model-context roles must not become assistant bubbles on history replay.
+        if role in ("system", "developer"):
+            continue
+
         # Extract text content (supports str and list formats). A whole
         # reminder-only string content drops the message entirely; a
         # whole reminder-only content *part* within a list is skipped
@@ -282,7 +313,10 @@ def format_native_items_for_display(
         # whole-match check rather than a substring strip.
         content = item.get("content", "")
         text = ""
-        if isinstance(content, str):
+        if item_type == "reasoning":
+            role = "assistant"
+            text = _reasoning_text_for_display(item)
+        elif isinstance(content, str):
             text = "" if is_hidden_runtime_text(content) else content
         elif isinstance(content, list):
             for part in content:
@@ -326,6 +360,9 @@ def format_native_items_for_display(
         if not text:
             continue
 
-        messages.append({"role": role, "content": text})
+        message = {"role": role, "content": text}
+        if item_type == "reasoning":
+            message["subtype"] = "thinking"
+        messages.append(message)
 
     return messages

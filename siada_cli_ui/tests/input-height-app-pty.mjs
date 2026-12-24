@@ -15,7 +15,8 @@ import os,pty,fcntl,termios,struct,select,subprocess,signal,sys
 m,s=pty.openpty()
 fcntl.ioctl(s,termios.TIOCSWINSZ,struct.pack('HHHH',int(os.environ['INPUT_ROWS']),int(os.environ['INPUT_COLUMNS']),0,0))
 preload="data:text/javascript,import os from 'node:os';import{syncBuiltinESMExports}from'node:module';os.homedir=()=>process.env.INPUT_TEST_HOME;syncBuiltinESMExports();"
-p=subprocess.Popen(['node','--import',preload,'bundle/siada-ui.js',
+p=subprocess.Popen(['node','--import',preload,os.environ.get('SIADA_TEST_UI_BUNDLE','bundle/siada-ui.js'),
+ *(['--no-alt-screen'] if os.environ.get('INPUT_NO_ALT_SCREEN')=='1' else []),
  '--siada-path',os.environ['INPUT_NODE'],'--siada-args','tests/fixtures/three-pane-acp-server.mjs',
  '--log-level','debug','.'],stdin=s,stdout=s,stderr=s,start_new_session=True)
 os.close(s);pending=b''

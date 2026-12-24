@@ -233,4 +233,6 @@ def build_mention_system_hint(msg) -> str | None:
             f"your reply is delivered: {names_str}. Do not @ them again.]"
         )
 
-    return "\n".join(hints) if hints else None
+    if not hints:
+        return None
+    return "<system-reminder>\n" + "\n".join(hints) + "\n</system-reminder>"

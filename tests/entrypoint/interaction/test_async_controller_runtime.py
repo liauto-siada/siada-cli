@@ -26,6 +26,50 @@ from tests.entrypoint.interaction.test_nointeractive_controller import (
 )
 
 
+@pytest.mark.asyncio
+async def test_resume_switches_back_to_live_session_and_running_child(monkeypatch):
+    from siada.services.agent_control import AgentControl
+    from siada.support.resume_service import ResumeService
+    from siada.support.slash_commands import SlashCommands
+
+    config, _ = _make_config()
+    io = Mock(acp_adapter=None)
+    root = SimpleNamespace(session_id="live-root", siada_config=config)
+    other = SimpleNamespace(session_id="other-root", siada_config=config)
+    commands = SlashCommands(io=io)
+    ctrl, _, _, _ = _make_controller(config, commands, session=root)
+    commands._controller = ctrl
+    service = Mock(spec=ResumeService)
+    service.get_session_info.return_value = SimpleNamespace(session_id=root.session_id, project_root=config.workspace)
+    service.execute.return_value = (SimpleNamespace(session_id=root.session_id, items=[]), "")
+    monkeypatch.setattr("siada.support.resume_service.ResumeService", Mock(return_value=service))
+    monkeypatch.setattr(commands, "_push_current_goal_state_to_ui", Mock())
+    monkeypatch.setattr(commands, "_push_resumed_context_usage_to_ui", Mock())
+    child_release = asyncio.Event()
+    control = AgentControl(root.session_id)
+    control.sender = lambda *_: None
+    control.register("child", root.session_id, lambda _: child_release.wait())
+    task = control.start("child", "work")
+    try:
+        commands.cmd_resume(root, root.session_id)
+        service.execute.assert_not_called()
+        ctrl.activate_session(other)
+        event = await asyncio.to_thread(commands.cmd_resume, other, root.session_id)
+        assert ctrl.session is other
+        ctrl._handle_switch_event(event)
+        service.restore_to_running_session.assert_not_called()
+        assert ctrl.session is root
+        assert other.session_id == "other-root"
+        assert ctrl._bg_wakeup_event.is_set()
+        assert control.snapshot("child").status == "running"
+        assert not task.done()
+    finally:
+        ctrl._unregister_background_wakeups()
+        child_release.set()
+        await task
+        await control.shutdown()
+
+
 def test_multiple_turns_and_background_work_share_entrypoint_loop():
     config, _ = _make_config(inputs=["first", "second"])
     ctrl, _, policy, _ = _make_controller(
@@ -235,7 +279,7 @@ async def test_nested_prompt_notification_is_processed_as_input(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cleanup_error", [False, True])
-async def test_stream_cancellation_drains_result_and_background_sibling(headless, monkeypatch, cleanup_error):
+async def test_stream_cancellation_drains_result_but_preserves_background_child(headless, monkeypatch, cleanup_error):
     config, session = headless
     entered, cleaned = asyncio.Event(), asyncio.Event()
     child_started, child_cleaned = asyncio.Event(), asyncio.Event()
@@ -279,10 +323,18 @@ async def test_stream_cancellation_drains_result_and_background_sibling(headless
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert cleaned.is_set() and child_cleaned.is_set()
-    assert not has_pending_background_subtasks(session.session_id)
+    assert cleaned.is_set() and not child_cleaned.is_set()
+    assert has_pending_background_subtasks(session.session_id)
     assert turn.current_result is None
     turn.handle_interrupt.assert_awaited_once()
+    from siada.tools.agent.subagent_async import (
+        cancel_session_background_subtasks, shutdown_session_background_subtasks,
+    )
+    from siada.services.agent_control import close_agent_control
+    cancel_session_background_subtasks(session.session_id)
+    await shutdown_session_background_subtasks(session.session_id)
+    await close_agent_control(session.session_id)
+    assert child_cleaned.is_set()
 
 
 @pytest.mark.asyncio

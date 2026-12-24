@@ -11,14 +11,19 @@ from siada.agent_hub.hooks.processors.cache_status_processor import CacheStatusP
 from siada.foundation.logging import logger
 from siada.foundation.code_agent_context import CodeAgentContext
 from siada.models.model_pricing import calculate_token_cost_breakdown, get_model_pricing
+from siada.services.cache_usage import CacheUsage
 
 
 class SubAgentUsageHooks(RunHooks):
     """Keep accounting independent of tracing and the parent session's usage."""
 
-    def __init__(self, model_name: str, append: Callable[[str, str], None]) -> None:
+    def __init__(
+        self, model_name: str, append: Callable[[str, str], None],
+        *, record_cache_usage: Callable[[CacheUsage], None] | None = None,
+    ) -> None:
         self.model_name = model_name
         self.append = append
+        self.record_cache_usage = record_cache_usage
         self.started_at = time.perf_counter()
         self.pending_start: float | None = None
         self.request_count = 0
@@ -65,6 +70,10 @@ class SubAgentUsageHooks(RunHooks):
             self.sdk_request_count += sdk_requests
             for key, value in data.items():
                 self.tokens[key] += value
+            if self.record_cache_usage is not None:
+                sample = CacheUsage.from_tokens(data["input"], data["cache_read"])
+                if sample.prompt_total:
+                    self.record_cache_usage(sample)
             output_details = getattr(usage, "output_tokens_details", None)
             reasoning_tokens = getattr(output_details, "reasoning_tokens", None)
             if reasoning_tokens is not None:

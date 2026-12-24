@@ -42,3 +42,21 @@ async def test_blocked_tool_displays_hook_reason_without_staging(monkeypatch):
     result = await pre._plugin_hook_input_fn(SimpleNamespace(context=context))
     io.print_hook.assert_called_once_with("Synthetic block", "PreToolUse", status="blocked")
     assert result.behavior["type"] == "reject_content"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("module", [pre, post])
+async def test_ui_only_notice_does_not_stage_context(module, monkeypatch):
+    runner = SimpleNamespace(run_with_result=AsyncMock(
+        return_value=[HookResponse(message="UI only")],
+    ))
+    io = Mock()
+    monkeypatch.setattr(module, "get_active", lambda: runner)
+    monkeypatch.setattr(module.InputOutput, "get_instance", lambda: io)
+    stage = Mock()
+    monkeypatch.setattr("siada.services.session_runtime_state.stage_notification", stage)
+    data = SimpleNamespace(context=SimpleNamespace(tool_name="run_cmd", tool_arguments="{}"), output="done")
+    fn = pre._plugin_hook_input_fn if module is pre else post._plugin_hook_output_fn
+    await fn(data)
+    io.print_hook.assert_called_once()
+    stage.assert_not_called()

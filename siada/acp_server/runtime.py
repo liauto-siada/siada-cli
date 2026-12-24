@@ -614,6 +614,31 @@ class SiadaTurnRunner:
             raise RuntimeError("Failed to save selected model to conf.yaml")
         self._sessions[session_id].session.siada_config.llm_config = new_config
 
+    async def control_agent(self, params: dict) -> dict:
+        """Expose the same user control plane as the terminal transport."""
+        from siada.services.agent_protocol import dispatch_agent_request
+        from siada.services.agent_control import get_agent_control
+        from siada.services.siada_runner import SiadaRunner
+
+        root_id = params.get("rootId")
+        if self._closing or root_id not in self._sessions:
+            raise ValueError("Agent control root session is unavailable")
+        session = self._sessions[root_id].session
+        context = SiadaRunner.find_session_context(session)
+        if context is None:
+            agent = await SiadaRunner.get_agent(session.siada_config.agent_name)
+            context = await SiadaRunner.get_context(agent, session, session.siada_config.workspace)
+        context.root_session_id = root_id
+        control = get_agent_control(root_id)
+        if self._conn is not None:
+            def notify(method, data):
+                task = asyncio.create_task(self._conn.ext_notification(method, data))
+                self._trajectory_tasks.add(task)
+                task.add_done_callback(self._trajectory_tasks.discard)
+                task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+            control.sender = notify
+        return await dispatch_agent_request(context, params)
+
     def _get_slash_commands(self, session_id: str):
         """Lazily create the per-session SlashCommands instance, bound to
         this session's own IO (so print_info/print_error capture below only
@@ -645,7 +670,9 @@ class SiadaTurnRunner:
             commands.append((name, description))
         return commands
 
-    async def run_slash_command(self, session_id: str, text: str):
+    async def run_slash_command(
+        self, session_id: str, text: str, request_id: str | None = None,
+    ):
         """Execute a slash command and yield ACP updates.
 
         Mirrors LarkSlashCommandHandler.handle(): temporarily redirect
@@ -655,6 +682,12 @@ class SiadaTurnRunner:
         SwitchEvent carrying `ai_analysis_prompt` (e.g. from /goal, /btw's
         cousins) is hand off to a normal agent turn via __call__ so it still
         streams like any other prompt.
+
+        ``/diff`` is the exception: when the caller supplies the request id it
+        delivered through ``_meta.siadaLog``, the result is sent out of band as
+        a ``ui/commandResult`` notification so the terminal's diff view can
+        consume it without appending an agent message. Clients that send no
+        request id keep the plain agent-message reply.
         """
         if text.strip().split(maxsplit=1)[:1] == ["/fork"]:
             yield update_agent_message_text(
@@ -668,6 +701,28 @@ class SiadaTurnRunner:
         session = runtime_session.session
         slash_cmds = self._get_slash_commands(session_id)
         session_io = session.siada_config.io
+
+        parts = text.strip().split(maxsplit=1)
+        if parts[:1] == ["/diff"]:
+            failed = False
+            files = None
+            commits = None
+            try:
+                result = await slash_cmds.get_diff_result(
+                    session, parts[1] if len(parts) > 1 else "",
+                )
+                content, files, commits = result.content, result.files, result.commits
+            except Exception as exc:
+                content, failed = str(exc), True
+            if await self._send_command_result(
+                request_id, "diff", content, error=failed,
+                files=files, commits=commits,
+            ):
+                return
+            yield update_agent_message_text(
+                f"Error: {content}" if failed else content or "No changes detected."
+            )
+            return
 
         output_lines: list[str] = []
         original_print_info = session_io.print_info
@@ -716,6 +771,43 @@ class SiadaTurnRunner:
                     prompt = format_ai_analysis_followup(prompt, goal_command=True)
                 async for update in self(session_id, prompt):
                     yield update
+
+    async def _send_command_result(
+        self, request_id: str | None, command: str, content: str, *,
+        error: bool = False, files: list[dict[str, object]] | None = None,
+        commits: list[dict[str, object]] | None = None,
+    ) -> bool:
+        """Deliver an immediate command result out of band, if correlated.
+
+        Returns whether the result was delivered. ACP extension notifications
+        are ``_``-prefixed on the wire by the SDK; the terminal adapter maps
+        the resulting ``ui/commandResult`` method back to its own event.
+        """
+        conn = self._conn
+        if not request_id or conn is None:
+            return False
+        payload = {
+            "commandId": uuid4().hex,
+            "requestId": request_id,
+            "command": command,
+            "content": content,
+            "error": error,
+            "queueId": None,
+        }
+        if files is not None:
+            payload["files"] = files
+        if commits is not None:
+            payload["commits"] = commits
+        try:
+            await conn.ext_notification("ui/commandResult", payload)
+        except Exception:
+            # A closed connection has no reader left; let the caller fall back
+            # to the agent-message reply instead of swallowing the failure.
+            logger.exception(
+                "[acp] failed to deliver ui/commandResult for %s", command,
+            )
+            return False
+        return True
 
     async def __call__(self, session_id: str, prompt: str):
         """Yield standard ACP session updates, mirroring the event types that

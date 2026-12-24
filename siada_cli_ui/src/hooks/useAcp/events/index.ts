@@ -1,4 +1,4 @@
-import { useEffect, MutableRefObject, Dispatch, SetStateAction } from 'react';
+import { useEffect, useRef, MutableRefObject, Dispatch, SetStateAction } from 'react';
 import { SiadaACPClient } from '../../../acp/client.js';
 import { ClientConfig, Message, ConnectionStatus, type AgentMessageSubtype, type ACPStreamEnd } from '../../../types/index.js';
 import { logger } from '../../../utils/logger.js';
@@ -8,11 +8,21 @@ import { mergeSubAgentEntry } from '../../../utils/subAgentMessages.js';
 import { promptQueueStore } from '../../../store/promptQueueStore.js';
 import { inputRestoreStore } from '../../../store/inputRestoreStore.js';
 import { removeLastUserMessage } from './messageRemoval.js';
-import { appendCommandResult, type CommandResult } from './commandResult.js';
+import { appendCommandResult, resolveCommitFilesResult, resolveDiffFileResult, resolveDiffRefreshResult, resolveDiffResult, type CommandResult, type CommitFilesResult, type DiffFileResult, type DiffRefreshResult } from './commandResult.js';
+import { updateContextWindow } from './contextWindow.js';
+import type { DiffViewState } from '../types.js';
 import { setTerminalTitle } from '../../../utils/terminalTitle.js';
 import { isThemeName, setActiveTheme } from '../../../themes/index.js';
 import type { ThinkingStep } from '../../../constants/phrases.js';
 import { isRenderableToolDiff } from '../../../utils/diff.js';
+import {
+  beginProgramStatusTurn, finishProgramStatusTurn, interruptProgramStatusTurn,
+  reportProgramStatus, resetProgramStatusSession, resumeProgramStatusInput,
+  setProgramStatusSubAgents,
+} from '../../../utils/programStatus.js';
+import { writeToStdout } from '../../../utils/stdio.js';
+import { parseTokenSpeed, type TokenSpeed } from '../../../utils/tokenSpeed.js';
+import { mergeCacheUsage, type AgentCacheUsage } from '../../../utils/cacheUsage.js';
 
 interface EventHandlers {
   setClient: Dispatch<SetStateAction<SiadaACPClient | null>>;
@@ -24,6 +34,7 @@ interface EventHandlers {
   setInteractiveInput: Dispatch<SetStateAction<InteractiveInputRequest | null>>;
   setLoginState: Dispatch<SetStateAction<LoginState>>;
   setMessages: Dispatch<SetStateAction<Message[]>>;
+  setDiffView: Dispatch<SetStateAction<DiffViewState | null>>;
   setTodoItems: Dispatch<SetStateAction<TodoItem[]>>;
   setTodoMessageRanges: Dispatch<SetStateAction<Map<string, TodoMessageRange>>>;
   setGoalState: Dispatch<SetStateAction<GoalState | null>>;
@@ -38,6 +49,8 @@ interface EventHandlers {
   pullHistoryTimeoutRef: MutableRefObject<NodeJS.Timeout | null>;
   setBannerInfo: Dispatch<SetStateAction<BannerInfo | null>>;
   setCacheStatus: Dispatch<SetStateAction<CacheStatusData | null>>;
+  setCacheUsageByAgent?: Dispatch<SetStateAction<Map<string, AgentCacheUsage>>>;
+  setTokenSpeed?: Dispatch<SetStateAction<TokenSpeed | null>>;
   handleAgentMessage: (message: Message) => void;
   handleToolUse: (toolData: any) => void;
   handleStreamAborted: (data: { streamStartId?: string; reason?: string }) => void;
@@ -47,14 +60,15 @@ interface EventHandlers {
 }
 
 export function useClientEvents(config: ClientConfig, handlers: EventHandlers): void {
+  const pendingTokenSpeed = useRef<TokenSpeed | null>(null);
   const {
     setClient, setConnectionStatus, setLoading, setStartupComplete, setActiveStep, setTokenUsage,
-    setInteractiveInput, setLoginState, setMessages,
+    setInteractiveInput, setLoginState, setMessages, setDiffView,
     setTodoItems, setTodoMessageRanges, setGoalState, setSubAgentItems, setSubAgentMessages, messagesRef,
     clientRef, currentSessionIdRef,
     pendingHistoryRef, historyBufferRef, pendingUserMessageIdRef, pullHistoryTimeoutRef,
     setBannerInfo,
-    setCacheStatus,
+    setCacheStatus, setCacheUsageByAgent,
     handleAgentMessage, handleToolUse, handleStreamAborted, handleStreamEnd, flushStreamingNow, resetStreaming,
   } = handlers;
 
@@ -93,6 +107,9 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
 
         acpClient.on('agentMessage', (message: Message) => {
           if (mounted) {
+            if (message.type === 'error' || message.metadata?.subtype === 'error') {
+              reportProgramStatus({ state: 'error', msg: 'Agent execution failed' });
+            }
             logger.debug('Received agent message', message);
             handleAgentMessage(message);
           }
@@ -101,7 +118,26 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
         acpClient.adapter.on('ui:commandResult', (result: CommandResult) => {
           if (!mounted) return;
           if (typeof result?.queueId === 'string') promptQueueStore.removeById(result.queueId);
+          if (result?.command === 'diff') {
+            setDiffView(previous => resolveDiffResult(previous, result));
+            return;
+          }
           setMessages(previous => appendCommandResult(previous, result));
+        });
+
+        acpClient.adapter.on('ui:diffFileResult', (result: DiffFileResult) => {
+          if (!mounted) return;
+          setDiffView(previous => resolveDiffFileResult(previous, result));
+        });
+
+        acpClient.adapter.on('ui:commitFilesResult', (result: CommitFilesResult) => {
+          if (!mounted) return;
+          setDiffView(previous => resolveCommitFilesResult(previous, result));
+        });
+
+        acpClient.adapter.on('ui:diffRefreshResult', (result: DiffRefreshResult) => {
+          if (!mounted) return;
+          setDiffView(previous => resolveDiffRefreshResult(previous, result));
         });
 
         // Register before connect: startup replay can finish in its stdout chunk.
@@ -120,6 +156,7 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
           recordFlicker('clearMessages', `ui:loadHistory — replacing messages with ${rawMessages?.length ?? 0} history items`);
           // The backend follows restored history with the matching Goal snapshot.
           setGoalState(null);
+          setDiffView(null);
           const historyMessages: Message[] = Array.isArray(rawMessages) ? rawMessages.filter(msg => msg.role && msg.content).map(msg => ({
             id: `history-${Date.now()}-${Math.random()}`,
             type: msg.role === 'user' ? 'user' : 'agent',
@@ -177,6 +214,8 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
             const isSessionChange = previousSessionId !== null && previousSessionId !== sessionId;
 
             if (isSessionChange) {
+              resetProgramStatusSession();
+              setDiffView(null);
               setMessages([]);
               messagesRef.current = [];
               todoItemsLocal.current = [];
@@ -187,6 +226,8 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
               setSubAgentItems([]);
               setSubAgentMessages(new Map());
               setTokenUsage(null);
+              setCacheStatus(null);
+              setCacheUsageByAgent?.(new Map());
               resetStreaming();
               // Reset the queue de-dup table alongside the message history.
               // Otherwise it grows monotonically across a long-lived session
@@ -205,6 +246,11 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
             }
 
             currentSessionIdRef.current = sessionId;
+            const restored = pendingTokenSpeed.current;
+            pendingTokenSpeed.current = null;
+            handlers.setTokenSpeed?.(previous => {
+              return restored?.session_id === sessionId ? restored : previous?.session_id === sessionId ? previous : null;
+            });
             import('../../../services/checkpointService.js').then(({ checkpointService }) => {
               checkpointService.setSessionId(sessionId);
             });
@@ -232,7 +278,7 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
         });
 
         acpClient.on('cacheStatus', (data: CacheStatusData) => {
-          if (mounted) {
+          if (mounted && (!data.session_id || data.session_id === currentSessionIdRef.current)) {
             logger.debug('[CacheStatus] received', {
               component: 'useClientEvents',
               totalCost: data.accumulated_total_cost,
@@ -242,10 +288,30 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
           }
         });
 
+        acpClient.adapter.on('context/cacheUsage', (value: unknown) => {
+          if (mounted) {
+            const sessionId = currentSessionIdRef.current;
+            setCacheUsageByAgent?.(previous => mergeCacheUsage(previous, sessionId, value));
+          }
+        });
+
+        acpClient.on('tokenSpeed', (value: unknown) => {
+          if (!mounted) return;
+          const data = parseTokenSpeed(value);
+          if (!data) return;
+          const current = currentSessionIdRef.current;
+          if (current === null || current === data.session_id) {
+            handlers.setTokenSpeed?.(data);
+          } else if (data.restored === true) {
+            // Restore publication may precede the session:id notification.
+            pendingTokenSpeed.current = data;
+          }
+        });
+
         acpClient.on('animation:stop', () => {
           if (mounted) {
             setLoading(false);
-            // Turn finished — clear the step label along with the spinner.
+            // Animation may stop for a prompt as well as a finished turn.
             setActiveStep?.(null);
           }
         });
@@ -253,7 +319,17 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
           if (mounted) {
             setActiveStep?.('reasoning');
             setLoading(true);
+            beginProgramStatusTurn();
           }
+        });
+        acpClient.on('turn:end', () => {
+          if (mounted) {
+            flushStreamingNow();
+            finishProgramStatusTurn();
+          }
+        });
+        acpClient.on('turn:cancelled', () => {
+          if (mounted) interruptProgramStatusTurn();
         });
         acpClient.on('stream:start', (data: { messageType: string }) => {
           if (!mounted) return;
@@ -332,12 +408,23 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
             });
             setLoading(false);
             setActiveStep?.(null);
+            // OSC 7501: the turn is parked until the human answers. A masked
+            // prompt never carries its text into the terminal status line.
+            reportProgramStatus({
+              state: 'blocked',
+              kind: data.isPassword
+                ? 'auth'
+                : data.inputType === 'confirmation' ? 'permission' : 'question',
+              msg: data.isPassword ? 'Waiting for credentials' : data.prompt,
+            });
           }
         });
 
         acpClient.on('interactive:cancel', (data: { reason: string }) => {
           if (mounted) {
             setInteractiveInput(null);
+            // OSC 7501: the wait is over, the turn is running again.
+            resumeProgramStatusInput();
             if (data.reason === 'timeout') {
               setMessages(prev => [...prev, {
                 id: `system_${Date.now()}`,
@@ -352,7 +439,9 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
 
         acpClient.on('error', (error: Error) => {
           if (mounted) {
+            setDiffView(null);
             logger.error('Client error', error);
+            reportProgramStatus({ state: 'error', msg: error.message });
             setConnectionStatus({ connected: false, connecting: false, ready: false, error: error.message });
             setMessages(prev => [...prev, {
               id: `error_${Date.now()}`,
@@ -368,7 +457,11 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
 
         acpClient.on('disconnected', () => {
           if (mounted) {
+            setDiffView(null);
+            setCacheStatus(null);
+            setCacheUsageByAgent?.(new Map());
             setConnectionStatus({ connected: false, connecting: false, ready: false });
+            reportProgramStatus({ state: 'error', msg: 'Disconnected from siada-cli' });
             setMessages(prev => [...prev, {
               id: `system_${Date.now()}`,
               type: 'system',
@@ -387,6 +480,7 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
           if (!mounted) return;
           const errMsg = params?.content || 'Unknown startup error';
           logger.error('Startup error from backend', new Error(errMsg));
+          reportProgramStatus({ state: 'error', msg: `Startup failed: ${errMsg}` });
           // 1) Stop the spinner / loading state
           setLoading(false);
           // 2) Mark connection as failed so App can render an error state
@@ -416,7 +510,7 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
             // Clear the terminal BEFORE the state update so Ink renders the login
             // view onto a clean screen (not appended below the main view content).
             embeddedLogin = !!params?.cancelable;
-            if (!embeddedLogin) process.stdout?.write('\x1b[2J\x1b[H');
+            if (!embeddedLogin) writeToStdout('\x1b[2J\x1b[H');
             setLoginState({
               phase: 'selecting',
               requestId: typeof params?.requestId === 'string' ? params.requestId : undefined,
@@ -425,28 +519,33 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
               cancelable: params?.cancelable ?? false,
               liidDisabled: params?.liidDisabled !== false,
             });
+            // OSC 7501: sign-in is the one wait that is not an agent prompt.
+            reportProgramStatus({ state: 'blocked', kind: 'auth', msg: 'Sign in to continue' });
           }
         });
         acpClient.adapter.on('ui:loginDeviceUrl', (params: any) => {
           if (mounted) {
             embeddedLogin = false;
-            process.stdout?.write('\x1b[2J\x1b[H');
+            writeToStdout('\x1b[2J\x1b[H');
             setLoginState({ phase: 'waiting', url: params?.url || '', openBrowser: !!params?.openBrowser });
+            reportProgramStatus({ state: 'blocked', kind: 'auth', msg: 'Waiting for sign-in to finish' });
           }
         });
         acpClient.adapter.on('ui:loginSuccess', () => {
           if (mounted) {
             // Clear login UI before switching back to main view
-            if (!embeddedLogin) process.stdout?.write('\x1b[2J\x1b[H');
+            if (!embeddedLogin) writeToStdout('\x1b[2J\x1b[H');
             embeddedLogin = false;
             setLoginState(null);
+            reportProgramStatus({ state: 'idle' });
           }
         });
         acpClient.adapter.on('ui:loginDismiss', () => {
           if (mounted) {
-            if (!embeddedLogin) process.stdout?.write('\x1b[2J\x1b[H');
+            if (!embeddedLogin) writeToStdout('\x1b[2J\x1b[H');
             embeddedLogin = false;
             setLoginState(null);
+            reportProgramStatus({ state: 'idle' });
           }
         });
 
@@ -587,6 +686,7 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
         const handleSubAgentState = (params: { items?: SubAgentItem[] }) => {
           if (!mounted) return;
           setSubAgentItems(params?.items ?? []);
+          setProgramStatusSubAgents(params?.items ?? []);
           logger.debug('[SubAgentState] updated', { count: params?.items?.length ?? 0 });
         };
 
@@ -632,6 +732,15 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
           if (mounted) {
             logger.info('Memory status changed', { component: 'useClientEvents', enabled: params?.enabled });
             setBannerInfo(prev => prev ? { ...prev, memoryEnabled: params.enabled } : prev);
+          }
+        });
+
+        // Update the model label and context limit without replacing the session.
+        acpClient.adapter.on('ui:modelChanged', (params: { model?: string; contextMax?: number }) => {
+          if (mounted && params?.model) {
+            logger.info('Model changed', { component: 'useClientEvents', model: params.model });
+            setBannerInfo(prev => prev ? { ...prev, model: params.model } : prev);
+            setTokenUsage(prev => updateContextWindow(prev, params.contextMax));
           }
         });
 

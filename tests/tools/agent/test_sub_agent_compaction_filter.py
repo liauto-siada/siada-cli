@@ -68,15 +68,19 @@ async def test_filter_counts_configured_protocol_without_resolving_model(monkeyp
 
     assert result.input == items == await session.get_items()
     assert result.instructions == data.model_data.instructions
-    should_compact.assert_called_once_with(220 if protocol == "gemini" else 110, config)
+    expected = {"gemini": 440, "responses": 220, "chat": 220}[protocol]
+    should_compact.assert_called_once_with(expected, config)
     resolve.assert_called_once_with("synthetic")
     provider.get_token_counting_info.assert_called_once_with(config.model_name)
     provider.get_model.assert_not_called()
     if protocol == "gemini":
-        native_counter.assert_called_once_with(items, None)
+        assert native_counter.call_count == 2
+        assert native_counter.call_args.args == (items, None)
         chat_counter.assert_not_called()
     else:
-        chat_counter.assert_called_once_with(info.model_name, items, tools=None)
+        assert chat_counter.call_count == 2
+        assert chat_counter.call_args.args == (info.model_name, items)
+        assert chat_counter.call_args.kwargs == {"tools": None}
         native_counter.assert_not_called()
 
 
@@ -102,9 +106,48 @@ def _make_call_model_data(input_items: list, instructions: str | None) -> CallMo
     """Build a CallModelData wrapping the given model input."""
     return CallModelData(
         model_data=ModelInputData(input=list(input_items), instructions=instructions),
-        agent=MagicMock(),
+        agent=MagicMock(tools=None),
         context=MagicMock(),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_name", [
+    "lpai-glm-5.3", "baidu-deepseek-v4.1-flash", "claude-sonnet-4.6",
+])
+@pytest.mark.parametrize("seed_session", [False, True])
+async def test_argument_repair_uses_same_model_scope_as_main(
+    monkeypatch, tmp_path, model_name, seed_session,
+):
+    call = {
+        "type": "function_call", "name": "synthetic_tool",
+        "call_id": "synthetic-call", "arguments": "not json",
+    }
+    session = InMemorySession()
+    if seed_session:
+        await session.add_items([call])
+    data = _make_call_model_data([call], "# Synthetic instructions")
+    counter = MagicMock(return_value=100)
+    monkeypatch.setattr(mod, "calculate_tokens", counter)
+    monkeypatch.setattr(mod, "get_log_directory", lambda: str(tmp_path))
+    monkeypatch.setattr(mod._STRATEGY, "should_compact", lambda *args: False)
+
+    result = await make_sub_agent_compaction_filter(
+        _make_model_run_config(model_name), session
+    )(data)
+
+    if model_name == "claude-sonnet-4.6":
+        assert result.input == [call]
+        assert not list(tmp_path.rglob("*.txt"))
+    else:
+        assert result.input[0]["arguments"] == "{}"
+        assert result.input[1]["type"] == "function_call_output"
+        assert result.input == await session.get_items()
+        assert counter.call_args.args[1] == result.input
+        assert len(list(tmp_path.rglob("*.txt"))) == 1
+    assert call["arguments"] == "not json"
+    assert data.model_data.input == [call]
+    assert result.instructions == "# Synthetic instructions"
 
 
 # ---------------------------------------------------------------------------
@@ -386,7 +429,7 @@ class TestCompactionFilter(unittest.TestCase):
         cfg = _make_model_run_config()
         data = _make_call_model_data(input_items=items, instructions="sys")
 
-        with patch.object(mod, "calculate_tokens", return_value=999_999), \
+        with patch.object(mod, "calculate_tokens", return_value=100), \
              patch.object(mod._STRATEGY, "should_compact", return_value=True), \
              patch.object(
                  mod._STRATEGY, "compact",
@@ -404,10 +447,11 @@ class TestCompactionFilter(unittest.TestCase):
         self.assertEqual(args[1], items)
 
         # Returned input is the compacted list; instructions preserved.
-        self.assertEqual(result.input, compacted)
+        self.assertEqual(result.input[:len(compacted)], compacted)
+        self.assertEqual(result.input[-1]["provider_data"]["siada_compaction"]["kind"], "runtime_snapshot")
         self.assertEqual(result.instructions, "sys")
         # Session now holds the compacted baseline.
-        self.assertEqual(self._run(session.get_items()), compacted)
+        self.assertEqual(self._run(session.get_items()), result.input)
 
     def test_empty_session_falls_back_to_model_data_input(self):
         session = InMemorySession()  # empty
@@ -432,7 +476,7 @@ class TestCompactionFilter(unittest.TestCase):
         cfg = _make_model_run_config()
         data = _make_call_model_data(input_items=items, instructions="sys")
 
-        with patch.object(mod, "calculate_tokens", return_value=999_999), \
+        with patch.object(mod, "calculate_tokens", return_value=100), \
              patch.object(mod._STRATEGY, "should_compact", return_value=True), \
              patch.object(mod._STRATEGY, "compact",
                           new=AsyncMock(side_effect=CompactionError("boom"))):
@@ -453,7 +497,7 @@ class TestCompactionFilter(unittest.TestCase):
         cfg = _make_model_run_config()
         data = _make_call_model_data(input_items=items, instructions=None)
 
-        with patch.object(mod, "calculate_tokens", return_value=999_999), \
+        with patch.object(mod, "calculate_tokens", return_value=100), \
              patch.object(mod._STRATEGY, "should_compact", return_value=True), \
              patch.object(mod._STRATEGY, "compact",
                           new=AsyncMock(side_effect=RuntimeError("unexpected"))):
@@ -504,14 +548,16 @@ class TestHooksCooperation(unittest.TestCase):
         self._run(callback([], new))
         cfg = _make_model_run_config()
         data = _make_call_model_data(new, "sys")
-        with patch.object(mod, "calculate_tokens", return_value=999_999), \
+        with patch.object(mod, "calculate_tokens", return_value=100), \
              patch.object(mod._STRATEGY, "should_compact", return_value=True), \
              patch.object(mod._STRATEGY, "compact", new=AsyncMock(
                  return_value=CompactionResult(messages=new, compacted=True)
              )):
-            self._run(make_sub_agent_compaction_filter(cfg, session)(data))
+            result = self._run(make_sub_agent_compaction_filter(cfg, session)(data))
         self._run(session.add_items(new))
-        self.assertEqual(self._run(session.get_items()), new)
+        self.assertEqual(self._run(session.get_items()), result.input)
+        self.assertEqual(result.input.count(new[0]), 1)
+        self.assertGreater(len(result.input), len(new))
 
 
 # ---------------------------------------------------------------------------
@@ -626,7 +672,7 @@ class TestDebugDump(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with patch.dict(os.environ, {mod._DUMP_ENV: "1"}, clear=False), \
                  patch.object(mod, "get_log_directory", return_value=tmp), \
-                 patch.object(mod, "calculate_tokens", return_value=999_999), \
+                 patch.object(mod, "calculate_tokens", return_value=100), \
                  patch.object(mod._STRATEGY, "should_compact", return_value=True), \
                  patch.object(
                      mod._STRATEGY, "compact",
@@ -657,7 +703,8 @@ class TestDebugDump(unittest.TestCase):
 
             # The after-compaction snapshot reflects the compacted session state.
             after = [r for r in records if r["label"] == "after-compaction"][0]
-            self.assertEqual(after["items"], compacted)
+            self.assertEqual(after["items"][:len(compacted)], compacted)
+            self.assertEqual(after["items"][-1]["provider_data"]["siada_compaction"]["kind"], "runtime_snapshot")
 
     def test_filter_does_not_dump_when_disabled(self):
         session = InMemorySession()

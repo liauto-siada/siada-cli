@@ -59,7 +59,7 @@
     ]
   },
   "content_security_policy": {
-    "extension_pages": "script-src 'self' 'wasm-unsafe-eval' http://localhost:*; object-src 'self'; connect-src 'self' http://*:* https://*:* ws://*:* wss://*:* file: blob: data:;"
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'; connect-src 'self' http://*:* https://*:* ws://*:* wss://*:* file: blob: data:;"
   },
   "action": {
     "default_title": "Open Siada Chat",

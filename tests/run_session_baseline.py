@@ -30,7 +30,11 @@ REGRESSION_TESTS = (
     "tests/agent_hub/hooks/test_todo_reminder_processor.py",
     "tests/agent_hub/hooks/test_todo_reminder_injection.py",
     "tests/agent_hub/hooks/test_repeated_tool_reminder_processor.py",
+    "tests/agent_hub/hooks/test_reminder_persistence_utils.py",
     "tests/agent_hub/context_filter/test_compaction_strategy_base.py",
+    "tests/agent_hub/context_filter/test_compaction_task_continuity.py",
+    "tests/agent_hub/context_filter/test_unified_recent_checkpoint.py",
+    "tests/config/test_compaction_defaults.py",
     "tests/agent_hub/context_filter/test_compaction_notifications.py",
     "tests/agent_hub/context_filter/test_compaction_native_patch.py",
     "tests/agent_hub/context_filter/test_turn_prune_compaction_strategy.py",
@@ -63,14 +67,13 @@ class OfflineGuard:
         import pytest
 
         self.patch = pytest.MonkeyPatch()
+        from tests.session.baseline.network_guard import install_network_guard
 
         def deny(*args, **kwargs):
             self.attempts += 1
             raise RuntimeError("Network connections are prohibited in the session baseline")
 
-        self.patch.setattr(socket.socket, "connect", deny)
-        self.patch.setattr(socket.socket, "connect_ex", deny)
-        self.patch.setattr(socket, "create_connection", deny)
+        install_network_guard(self.patch, on_reject=deny)
 
     def pytest_sessionfinish(self, session, exitstatus):
         if self.patch is not None:

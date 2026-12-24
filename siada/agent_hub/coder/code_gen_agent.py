@@ -101,6 +101,8 @@ class CodeGenAgent(SiadaAgent[CodeAgentContext]):
         ]
         if include_run_subtask:
             base_tools.append(create_run_subtask_tool(model_name))
+            from siada.tools.agent.manage_agent import manage_agent
+            base_tools.append(manage_agent)
         base_tools.append(todo_write)
 
         pwsh = get_run_powershell_tool_if_available()
@@ -288,21 +290,11 @@ class CodeGenAgent(SiadaAgent[CodeAgentContext]):
 
             # Create configuration object for at command processing
             class AtCommandConfig:
-                def __init__(self, root_dir: str, interactive: bool = False, io=None):
+                def __init__(self, root_dir: str):
                     # Root directory used for resolving @ paths
                     self.root_dir = root_dir
-                    # Whether we are in interactive mode (controls spinner behavior)
-                    self.interactive = interactive
-                    # Optional IO instance, if available (for rich panel-aware spinner)
-                    self.io = io
 
-            # Determine interactive flag and IO from context if available
-            interactive = getattr(context, "interactive_mode", False)
-            io_instance = None
-            if getattr(context, "session", None) and getattr(context.session, "siada_config", None):
-                io_instance = context.session.siada_config.io
-
-            config = AtCommandConfig(context.root_dir, interactive=interactive, io=io_instance)
+            config = AtCommandConfig(context.root_dir)
 
             # Create callback functions
             def add_item(item, message_id):

@@ -127,6 +127,81 @@ def test_k3_prompt_preserves_tool_permission_safety_and_delivery_rules(render_pr
     assert "Compaction does not end the task" in prompt
 
 
+@pytest.mark.parametrize("model_name", ["kimi-k3", "kimi-k3.5", "kimi-k4"])
+@pytest.mark.parametrize("interactive_mode", [True, False])
+def test_k3_delivery_requires_relevant_checks_and_reports_unrelated_failures(
+    render_prompt, model_name, interactive_mode,
+):
+    prompt = render_prompt(model_name, interactive_mode=interactive_mode)
+    delivery = prompt.split("# Delivering work\n", 1)[1].split("# Context management\n", 1)[0]
+    assert "standard build and test commands that cover the change must pass" in delivery
+    assert "Do not mark work complete while tests that cover the change are red" in delivery
+    reminder = (
+        "Do not attempt to fix unrelated bugs or broken tests; "
+        "briefly mention them in your final message instead."
+    )
+    assert delivery.count(reminder) == 1
+    assert "Do not mark work complete while tests are red" not in prompt
+    assert "never present unverified work as done" in delivery
+
+
+@pytest.mark.parametrize("model_name", ["kimi-k3", "kimi-k3.5", "kimi-k4"])
+@pytest.mark.parametrize("interactive_mode", [True, False])
+def test_k3_tool_guidance_omits_workspace_policy_and_output_cap_claims(
+    render_prompt, model_name, interactive_mode,
+):
+    prompt = render_prompt(model_name, interactive_mode=interactive_mode)
+    tool_use = prompt.split("# Tool use\n", 1)[1].split("# Coding\n", 1)[0]
+    assert "When a dedicated tool fits the job, use it before raw shell." in tool_use
+    assert "The dedicated tools resolve paths through the workspace access policy" not in prompt
+    assert "cap their output, keeping large raw dumps out of the conversation" not in prompt
+    assert "Never retry the same call unchanged or route around a denial" in tool_use
+    assert "never use them to read, copy, or transmit protected files or secrets" in prompt
+
+
+@pytest.mark.parametrize("model_name", ["kimi-k3", "kimi-k3.5", "kimi-k4"])
+@pytest.mark.parametrize("interactive_mode", [True, False])
+@pytest.mark.parametrize("guidance", [
+    (
+        "and the kind of request sets the deliverable",
+        "leave the project as you found it unless the user also asks for a change",
+        "find the cause before you name it",
+        "fix it only if the user asked for a fix",
+    ),
+    (
+        "Once those checks pass, repeat or broaden them only when a new change, "
+        "a failure, or an unresolved concern calls for it.",
+    ),
+    (
+        "After you run tests or builds in the project, check for new files before you reply",
+        "delete the ones your runs created that the task does not need",
+        "Leave files you did not create alone",
+        "if you cannot tell whether your run created a file, keep it and say so",
+    ),
+], ids=["request-scope", "bounded-verification", "owned-artifact-cleanup"])
+def test_k3_delivery_preserves_request_scope_verification_and_cleanup_rules(
+    render_prompt, model_name, interactive_mode, guidance,
+):
+    prompt = render_prompt(model_name, interactive_mode=interactive_mode)
+    delivery = prompt.split("# Delivering work\n", 1)[1].split("# Context management\n", 1)[0]
+    for rule in guidance:
+        assert delivery.count(rule) == 1
+
+
+@pytest.mark.parametrize("model_name", [
+    "kimi-k2.6", "claude-sonnet-5", "gpt-6-astra", "glm-5.3", "deepseek-v4-flash",
+])
+def test_k3_delivery_rules_do_not_leak_to_other_prompt_families(render_prompt, model_name):
+    prompt = render_prompt(model_name)
+    for rule in (
+        "Do not attempt to fix unrelated bugs or broken tests",
+        "and the kind of request sets the deliverable",
+        "Once those checks pass, repeat or broaden them only",
+        "delete the ones your runs created that the task does not need",
+    ):
+        assert rule not in prompt
+
+
 def test_k3_skills_catalog_keeps_aliases_without_the_old_usage_block(render_prompt):
     prompt = render_prompt()
     assert "Identify the skills relevant to your current task and read the skill file" in prompt

@@ -22,7 +22,7 @@ def cache(request, monkeypatch):
     monkeypatch.setenv("BASE_URL", "https://synthetic.test/v1")
     monkeypatch.setenv("API_KEY", "synthetic-key")
     if request.param == "default-chat":
-        monkeypatch.setattr(default_chat, "AsyncOpenAI", make_client)
+        monkeypatch.setattr(default_chat, "ChatCompletionsClient", make_client)
         factory = default_chat.DefaultChatClientFactory()
         get_client = factory.get_client
     else:

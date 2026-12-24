@@ -189,7 +189,7 @@ def test_unused_gemini_does_not_block_owner_loop_shutdown_retry(monkeypatch, act
 
     monkeypatch.setenv("BASE_URL", "https://synthetic.test/v1")
     monkeypatch.setenv("API_KEY", "synthetic-key")
-    monkeypatch.setattr(chat_module, "AsyncOpenAI", create_client)
+    monkeypatch.setattr(chat_module, "ChatCompletionsClient", create_client)
     monkeypatch.setattr(responses_module, "AsyncOpenAI", create_client)
     provider = DefaultProvider()
     provider.get_model("gemini-3.5-flash")

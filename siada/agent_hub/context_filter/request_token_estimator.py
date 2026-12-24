@@ -15,11 +15,13 @@ from agents.tool import ComputerTool
 from siada.foundation.logging import logger
 from siada.provider.token_counting import TokenCountingInfo, project_request_schemas, replay_counting_domain, token_counting_info_from_model
 
+from .compaction_threshold import get_request_token_limit
+from .image_budget import IMAGE_PART_TYPES, inline_image_payload
 from .utils import calculate_tokens, compute_message_signature
 
 
 # Bump when local input projection or reasoning replay semantics change.
-_REQUEST_TOKEN_DOMAIN_VERSION = 1
+_REQUEST_TOKEN_DOMAIN_VERSION = 2
 _SIGNATURE_COMPONENTS = frozenset({
     "domain", "instructions", "tools", "output", "instructions_core",
     "instructions_skills", "instructions_agents", "instructions_memory",
@@ -287,34 +289,39 @@ def _input_content_profile(items: list[dict]) -> dict[str, int]:
     tags. Incremental callers pass the delta, not the anchored history prefix.
     """
     profile = dict(image_blocks=0, inline_image_chars=0, referenced_images=0, text_chars=0, max_text_chars=0,
-                   reasoning_items=0, encrypted_content_chars=0)
+                   reasoning_items=0, encrypted_content_chars=0, user_images=0, tool_images=0)
 
-    def visit(value: Any) -> None:
+    def visit(value: Any, source: str = "") -> None:
         if isinstance(value, str):
             profile["text_chars"] += len(value)
             profile["max_text_chars"] = max(profile["max_text_chars"], len(value))
         elif isinstance(value, list):
             for part in value:
-                visit(part)
+                visit(part, source)
         elif isinstance(value, dict):
-            if value.get("type") == "reasoning":
+            kind = value.get("type")
+            if kind in ("function_call_output", "custom_tool_call_output", "tool_result") or value.get("role") == "tool":
+                source = "tool_images"
+            elif value.get("role") == "user":
+                source = "user_images"
+            if kind == "reasoning":
                 profile["reasoning_items"] += 1
                 encrypted = value.get("encrypted_content")
                 if isinstance(encrypted, str):
                     profile["encrypted_content_chars"] += len(encrypted)
-            if value.get("type") in {"input_image", "image_url", "image"}:
+            if kind in IMAGE_PART_TYPES:
                 profile["image_blocks"] += 1
-                url = value.get("image_url")
-                if isinstance(url, dict):
-                    url = url.get("url")
-                if isinstance(url, str) and url.startswith("data:"):
-                    profile["inline_image_chars"] += len(url)
+                if source:
+                    profile[source] += 1
+                inline, _ = inline_image_payload(value)
+                if inline is not None:
+                    profile["inline_image_chars"] += len(inline)
                 else:
                     profile["referenced_images"] += 1
                 return
             for key in ("text", "content", "output", "summary", "arguments"):
                 if key in value:
-                    visit(value[key])
+                    visit(value[key], source)
 
     visit(items)
     return profile
@@ -324,7 +331,7 @@ def estimate_request_tokens(
     context: Any, agent: Any, items: list[dict], instructions: str | None,
     *, diagnostics: dict[str, Any] | None = None,
 ) -> int:
-    """Count additions after a durable response; buffer full Responses recounts."""
+    """Count additions after a durable response or re-estimate a changed request."""
     state = context.session.state
     baseline = getattr(state, "context_token_baseline", None)
     components: dict[str, str] = {}
@@ -332,6 +339,8 @@ def estimate_request_tokens(
     info = _request_counting_info(context, agent)
     model_name = info.model_name or context.model_run_config.model_name
     protocol = info.protocol
+    window = getattr(context.model_run_config, "context_window", None)
+    request_limit = get_request_token_limit(window) if type(window) is int else "unavailable"
     runtime = getattr(context, "runtime_session", None)
     session_id = context.session_id
     storage_id = getattr(state.openai_session, "session_id", session_id)
@@ -388,16 +397,19 @@ def estimate_request_tokens(
                 "raw_tokens=%s safety_tokens=%s budget_tokens=%d tokenizer_source=%s "
                 "input_scope=delta image_blocks=%d inline_image_chars=%d referenced_images=%d "
                 "text_chars=%d max_text_chars=%d protocol=%s "
-                "pre_buffer_tokens=%d buffer_tokens=0 buffer_factor=1.0 buffer_reason=none "
-                "reasoning_items=%d encrypted_content_chars=%d",
+                "opaque_tokens=%d "
+                "reasoning_items=%d encrypted_content_chars=%d "
+                "user_images=%d tool_images=%d image_tokens=%s native_media_tokens=%d image_estimator=%s request_limit=%s",
                 session_id, request, model_name, generation, size, baseline.input_tokens,
                 baseline.response_tokens, baseline.context_tokens, len(delta), delta_tokens, tokens,
                 raw_tokens,
                 delta_count.get("safety_tokens", 0 if not delta else "unavailable"), tokens,
                 "server_usage+" + delta_count.get("tokenizer_source", "none" if not delta else "unavailable"),
                 profile["image_blocks"], profile["inline_image_chars"], profile["referenced_images"],
-                profile["text_chars"], profile["max_text_chars"], protocol, tokens,
+                profile["text_chars"], profile["max_text_chars"], protocol, delta_count.get("opaque_tokens", 0),
                 profile["reasoning_items"], profile["encrypted_content_chars"],
+                profile["user_images"], profile["tool_images"], delta_count.get("image_tokens", "unavailable" if profile["image_blocks"] else 0),
+                delta_count.get("native_media_tokens", 0), delta_count.get("image_estimator", "none"), request_limit,
             )
             if diagnostics is not None:
                 diagnostics.update(tokens=tokens, token_mode="delta_only", protocol=protocol)
@@ -408,12 +420,6 @@ def estimate_request_tokens(
     instruction_count: dict[str, Any] = {}
     tokens = calculate_tokens(model_name, items, tools=getattr(agent, "tools", None), diagnostics=message_count, counting_info=info)
     tokens += calculate_tokens(model_name, instructions or "", diagnostics=instruction_count, counting_info=info)
-    pre_buffer_tokens = tokens
-    # This is a conservative allowance for reasoning/encrypted carriers that
-    # the existing local Responses projection cannot count precisely. Keep the
-    # counter's safety margin and fallback intact; never scale usage or delta.
-    if protocol == "responses":
-        tokens = tokens * 3 // 2
     counts = (message_count, instruction_count)
     profile = _input_content_profile(items)
     logger.info(
@@ -422,17 +428,19 @@ def estimate_request_tokens(
         "raw_tokens=%s safety_tokens=%s budget_tokens=%d tokenizer_source=%s "
         "input_scope=all_items image_blocks=%d inline_image_chars=%d referenced_images=%d "
         "text_chars=%d max_text_chars=%d instructions_chars=%d protocol=%s "
-        "pre_buffer_tokens=%d buffer_tokens=%d buffer_factor=%.1f buffer_reason=%s "
-        "reasoning_items=%d encrypted_content_chars=%d",
+        "opaque_tokens=%d "
+        "reasoning_items=%d encrypted_content_chars=%d "
+        "user_images=%d tool_images=%d image_tokens=%s native_media_tokens=%d image_estimator=%s request_limit=%s",
         session_id, request, model_name, reason, generation, len(items), tokens,
         sum(count["raw_tokens"] for count in counts) if all(counts) else "unavailable",
         sum(count["safety_tokens"] for count in counts) if all(counts) else "unavailable", tokens,
         "+".join(count.get("tokenizer_source", "unavailable") for count in counts),
         profile["image_blocks"], profile["inline_image_chars"], profile["referenced_images"],
         profile["text_chars"], profile["max_text_chars"], len(instructions or ""), protocol,
-        pre_buffer_tokens, tokens - pre_buffer_tokens, 1.5 if protocol == "responses" else 1.0,
-        "conservative_responses_reasoning_buffer" if protocol == "responses" else "none",
+        message_count.get("opaque_tokens", 0),
         profile["reasoning_items"], profile["encrypted_content_chars"],
+        profile["user_images"], profile["tool_images"], message_count.get("image_tokens", "unavailable" if profile["image_blocks"] else 0),
+        message_count.get("native_media_tokens", 0), message_count.get("image_estimator", "none"), request_limit,
     )
     if diagnostics is not None:
         diagnostics.update(tokens=tokens, token_mode="recount_all", protocol=protocol)

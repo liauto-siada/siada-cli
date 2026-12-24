@@ -11,7 +11,7 @@ export function DemoPickerCard({ title, items, current, onSelect, onClose, pageH
 }) {
   const [index, setIndex] = useState(Math.max(0, items.indexOf(current ?? '')));
   const refs = useRef(new Map<number, DOMElement>());
-  const pressed = useRef<number | null>(null);
+  const pressed = useRef<{ index: number; select: () => void; x: number; y: number; moved: boolean } | null>(null);
   useKeypress(key => {
     const point = /^\x1b\[<\d+;(\d+);(\d+)[Mm]$/.exec(key.sequence);
     if (point && ['mousemove', 'mouseclick', 'mouserelease'].includes(key.name)) {
@@ -20,9 +20,20 @@ export function DemoPickerCard({ title, items, current, onSelect, onClose, pageH
         const box = getBoundingBox(node);
         return x >= box.x && x < box.x + box.width && y >= box.y && y < box.y + box.height;
       })?.[0];
-      if (key.name === 'mousemove') { if (hit !== undefined) setIndex(hit); }
-      else if (key.name === 'mouseclick') { pressed.current = hit ?? null; if (hit !== undefined) setIndex(hit); }
-      else if (hit !== undefined && hit === pressed.current) { pressed.current = null; if (!inspectOnly) onSelect(items[hit], hit); }
+      if (key.name === 'mousemove') {
+        if (pressed.current) pressed.current.moved ||= x !== pressed.current.x || y !== pressed.current.y;
+        else if (hit !== undefined) setIndex(hit);
+      }
+      else if (key.name === 'mouseclick') {
+        pressed.current = hit === undefined ? null : { index: hit, select: () => onSelect(items[hit], hit), x, y, moved: false };
+        if (hit !== undefined) setIndex(hit);
+      }
+      else if (key.name === 'mouserelease') {
+        const action = pressed.current;
+        pressed.current = null;
+        if (action && !action.moved && x === action.x && y === action.y &&
+          hit === action.index && !inspectOnly) action.select();
+      }
       return;
     }
     if (key.name === 'escape' || key.ctrl && key.name === 'c') onClose();
@@ -47,7 +58,7 @@ export function DemoPickerCard({ title, items, current, onSelect, onClose, pageH
     backgroundColor={colors.content.surface}>
     <Box height={2} flexShrink={0}><Text bold>{title}</Text></Box>
     <Box flexGrow={pageHeight ? 1 : 0} flexDirection="column">
-    {items.slice(start, start + visibleCount).map((item, offset) => <Box key={start + offset} height={1}
+    {items.slice(start, start + visibleCount).map((item, offset) => <Box key={`${start + offset}:${item}`} height={1}
       backgroundColor={index === start + offset && pageHeight ? '#8aa8c8' : undefined}
       ref={node => { if (node) refs.current.set(start + offset, node); else refs.current.delete(start + offset); }}>
       <Text wrap="truncate-end"

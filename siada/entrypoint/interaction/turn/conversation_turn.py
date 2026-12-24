@@ -5,6 +5,7 @@ Handles AI conversation turns including streaming responses and tool calls.
 """
 
 from siada.foundation.logging import logger
+from siada.foundation.log_context import logged_request
 import re
 import asyncio
 import time
@@ -12,7 +13,6 @@ import siada.io.components.mdstream
 from typing import AsyncIterator, List, Optional, Dict, Any, Tuple
 
 from agents import (
-    RawResponsesStreamEvent,
     ReasoningItem,
     RunItemStreamEvent,
     RunResultStreaming,
@@ -33,6 +33,7 @@ from siada.tools.coder.file_edit_presentation import (
 )
 from siada.tools.tool_call_format.formatter_factory import ToolCallFormatterFactory
 from siada.models.model_base_config import supports_image_input
+from siada.services.agent_runtime import AgentRuntime
 # BrowserOperateResult is lazy-imported inside _display_browser_operate_result()
 # to avoid pulling in gymnasium/numpy at module load time (very slow on Windows).
 
@@ -52,10 +53,10 @@ def _build_multimodal_input(text: str, image_paths: list) -> list:
     if text:
         content.append({"type": "input_text", "text": text})
 
-    for path in image_paths:
+    for index, path in enumerate(image_paths, start=1):
         try:
             if not os.path.exists(path):
-                logger.warning(f"[multimodal] Image path not found, skipping: {path}")
+                logger.warning("[multimodal] status=file_not_found image_index=%d", index)
                 continue
             mime_type, _ = mimetypes.guess_type(path)
             if not mime_type:
@@ -66,9 +67,9 @@ def _build_multimodal_input(text: str, image_paths: list) -> list:
                 "type": "input_image",
                 "image_url": f"data:{mime_type};base64,{data}",
             })
-            logger.info(f"[multimodal] Attached image: {path} ({mime_type})")
+            logger.info("[multimodal] status=attached image_index=%d base64_chars=%d", index, len(data))
         except Exception as exc:
-            logger.warning(f"[multimodal] Failed to read image {path}: {exc}")
+            logger.warning("[multimodal] status=attach_failed image_index=%d error_type=%s", index, type(exc).__name__)
 
     return [{"role": "user", "content": content}]
 
@@ -110,7 +111,7 @@ MESSAGE_START_MARKER = "__SIADA_MSG_START__"
 MESSAGE_END_MARKER = "__SIADA_MSG_END__"
 
 
-class ConversationTurn(RunTurn):
+class ConversationTurn(RunTurn, AgentRuntime):
     """Handles regular AI conversation turns"""
 
     mdstream: siada.io.components.mdstream.MarkdownRender = None
@@ -125,111 +126,62 @@ class ConversationTurn(RunTurn):
         "</system-reminder>"
     )
 
+    @logged_request
     async def _run_stream_with_recovery(self, user_input: str | list) -> RunResultStreaming:
-        """Continue durable history after EOF or a transport interruption."""
-        import asyncio
-        from siada.provider.retry import MissingFinalResponseError, is_retryable_transport_error
+        """Run the root through the same lifecycle owner as its children."""
+        from siada.services.agent_control import get_agent_control
+
+        session_id = getattr(self.session, "session_id", None)
+        if not session_id:
+            return await self._consume_stream_with_recovery(user_input)
+        control = get_agent_control(session_id)
+        self._agent_control = control
+        async with control.turn(session_id) as state:
+            result = await self._consume_stream_with_recovery(user_input)
+            state.result = str(result.final_output or "")
+            return result
+
+    async def _consume_stream_with_recovery(self, user_input: str | list) -> RunResultStreaming:
+        """Adapt shared turn execution to terminal stream presentation."""
         from siada.services.siada_runner import SiadaRunner
+        from siada.services.agent_turn_runner import AgentTurnRunner
 
-        store = self.session.openai_session
-        read_history = getattr(store, "get_history_items", store.get_items)
-        initial_history = await read_history()
-        original_items = (
-            [{"role": "user", "content": user_input}]
-            if isinstance(user_input, str) else user_input
+        def ready(result):
+            self.current_result = result
+
+        def retry(attempt, error, delay):
+            if self._current_message_id is not None:
+                message_type = (
+                    "tool_call" if self.got_function_call_part
+                    else "answer" if self.got_content_part else "thinking"
+                )
+                self._emit_message_end(message_type)
+            self._stream_start_id = None
+            self.current_active_call_id = None
+            self.current_result = None
+            logger.warning(
+                "[ConversationTurn] Recovering interrupted response: "
+                "attempt=%s/%s error=%s delay=%ss",
+                attempt, self._MAX_STREAM_RECOVERIES, type(error).__name__, delay,
+            )
+            self.config.io.print_warning(
+                f"Model response interrupted. Resuming from saved progress "
+                f"({attempt}/{self._MAX_STREAM_RECOVERIES})."
+            )
+
+        return await AgentTurnRunner.recover(
+            user_input=user_input,
+            store=self.session.openai_session,
+            start=lambda next_input: SiadaRunner.run_agent(
+                agent_name=self.config.agent_name, user_input=next_input,
+                workspace=self.config.workspace, session=self.session, stream=True,
+            ),
+            consume=self.output_stream_content,
+            ready=ready,
+            retry=retry,
+            continuation=self._STREAM_RECOVERY_INPUT,
+            max_recoveries=self._MAX_STREAM_RECOVERIES,
         )
-        next_input = user_input
-        for attempt in range(self._MAX_STREAM_RECOVERIES + 1):
-            try:
-                result = await SiadaRunner.run_agent(
-                    agent_name=self.config.agent_name,
-                    user_input=next_input,
-                    workspace=self.config.workspace,
-                    session=self.session,
-                    stream=True,
-                )
-                self.current_result = result
-                await self.output_stream_content(result)
-                return result
-            except Exception as error:
-                if (
-                    attempt == self._MAX_STREAM_RECOVERIES
-                    or not (
-                        isinstance(error, MissingFinalResponseError)
-                        or is_retryable_transport_error(error)
-                    )
-                ):
-                    raise
-                # Read failures must propagate: recovery requires durable state.
-                history = await read_history()
-                # A rewrite makes admission uncertain; never replay on a guess.
-                if history[:len(initial_history)] != initial_history:
-                    raise
-                additions = history[len(initial_history):]
-
-                def content_parts(item):
-                    if not isinstance(item, dict):
-                        return None
-                    content = item.get("content")
-                    if isinstance(content, str):
-                        return [{"type": "input_text", "text": content}]
-                    if not isinstance(content, list):
-                        return None
-                    parts = []
-                    for part in content:
-                        if not isinstance(part, dict):
-                            return None
-                        if part.get("type") in {"input_text", "text"}:
-                            parts.append({"type": "input_text", "text": part.get("text")})
-                        else:
-                            parts.append(part)
-                    return parts
-
-                # Unsupported input/history shapes cannot establish admission.
-                if any(not isinstance(item, dict) for item in additions) or any(
-                    content_parts(item) is None for item in original_items
-                ):
-                    raise
-
-                def contains_input(original):
-                    if original in additions:
-                        return True
-                    parts = content_parts(original)
-                    return bool(parts) and any(
-                        item.get("role") == original.get("role")
-                        and content_parts(item) is not None
-                        and all(part in content_parts(item) for part in parts)
-                        for item in additions
-                    )
-
-                input_admitted = bool(original_items) and all(
-                    contains_input(item) for item in original_items
-                )
-                next_input = (
-                    self._STREAM_RECOVERY_INPUT if input_admitted
-                    else user_input
-                )
-                if self._current_message_id is not None:
-                    message_type = (
-                        "tool_call" if self.got_function_call_part
-                        else "answer" if self.got_content_part else "thinking"
-                    )
-                    self._emit_message_end(message_type)
-                self._stream_start_id = None
-                self.current_active_call_id = None
-                self.current_result = None
-                delay = 2 ** attempt
-                logger.warning(
-                    "[ConversationTurn] Recovering interrupted response: "
-                    "attempt=%s/%s error=%s delay=%ss",
-                    attempt + 1, self._MAX_STREAM_RECOVERIES, type(error).__name__, delay,
-                )
-                self.config.io.print_warning(
-                    f"模型响应中断，正在从已保存的进度继续"
-                    f"（{attempt + 1}/{self._MAX_STREAM_RECOVERIES}）。"
-                )
-                await asyncio.sleep(delay)
-        raise AssertionError("Unreachable stream recovery state")
 
     def _process_thinking_tags(self, text: str) -> Tuple[str, bool]:
         """
@@ -473,9 +425,11 @@ class ConversationTurn(RunTurn):
             # Send message
             adapter = self.config.io.acp_adapter
             if adapter.transport and adapter.transport.is_connected:
-                # Use send_sync() directly, no event loop needed
-                # transport.send() internally calls send_sync(), no need to wrap in async
-                adapter.transport.send_sync(message)
+                from siada.io.acp.transport.stdio import StdioTransport
+                if isinstance(adapter.transport, StdioTransport):
+                    adapter.transport.enqueue(message)
+                else:
+                    adapter.transport.send_sync(message)
                 # logger.info(f"✅ [DEBUG] Lifecycle message sent successfully")
             else:
                 logger.warn(f"[DEBUG] Transport not available or not connected", extra={
@@ -603,8 +557,6 @@ class ConversationTurn(RunTurn):
             async for event in stream_iterator:
                 if not getattr(self, "render_stream", True):
                     continue
-                if isinstance(event, RawResponsesStreamEvent):
-                    self._stop_waiting_spinner()
 
                 te = classify_stream_event(event)
                 if te is None:
@@ -1322,27 +1274,25 @@ class ConversationTurn(RunTurn):
                     except Exception:
                         pass
                     raise
-                finally:
-                    self._stop_waiting_spinner()
-                    # Cancellation cleanup still needs the active stream handle.
-
             try:
                 result = await _async_execute()
             except asyncio.CancelledError:
                 try:
                     from siada.tools.coder.cmd_runner import cancel_current_command
-                    cancel_current_command()
+                    owner = getattr(self, "_agent_control", None)
+                    if owner is not None:
+                        cancel_current_command(owner._agents[owner.root_id].command_scope)
                 except Exception as e:
                     logger.error(f"[ConversationTurn] Error calling cancel_current_command: {e}")
-                try:
+                # Children own their turns. Only host session shutdown drains
+                # the entire tree; stopping this root preserves child work.
+                if getattr(self, "_agent_control", None) is None:
                     from siada.tools.agent.subagent_async import (
                         cancel_session_background_subtasks,
                         shutdown_session_background_subtasks,
                     )
                     cancel_session_background_subtasks(self.session.session_id)
                     await shutdown_session_background_subtasks(self.session.session_id)
-                except Exception as e:
-                    logger.error(f"[ConversationTurn] Error cancelling background sub-agent tasks: {e}")
                 try:
                     if self.current_result:
                         self.current_result.cancel()
@@ -1458,16 +1408,6 @@ class ConversationTurn(RunTurn):
         )
         mdStream = siada.io.components.mdstream.MarkdownRender(mdargs=mdargs)
         return mdStream
-
-    def _stop_waiting_spinner(self):
-        """Stop and clear the waiting spinner if it is running."""
-        if not getattr(self, "render_stream", True):
-            return
-        if self.session.spinner:
-            try:
-                self.session.spinner.stop()
-            finally:
-                self.session.state.spinner = None
 
     def _is_memory_enabled(self) -> bool:
         """Resolve the live memory master-switch state.
@@ -1647,7 +1587,11 @@ class ConversationTurn(RunTurn):
         last_item = history[-1]
         interrupt_note = {
             "role": "user",
-            "content": "Note: This Conversation Was Interrupted By User",
+            "content": (
+                "<system-reminder>\n"
+                "Note: This Conversation Was Interrupted By User\n"
+                "</system-reminder>"
+            ),
         }
 
         # Check if we need to add interrupt note based on last item type

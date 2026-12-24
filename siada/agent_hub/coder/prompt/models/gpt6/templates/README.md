@@ -13,6 +13,14 @@ preference comes from `model_messages.collaboration_modes.default`.
 Terra selection accepts provider-qualified names, case differences, and dotted
 or underscore minor versions, including `azure-gpt-6_1-terra`.
 
+GPT-6.2 Astra and Sol come from models catalog commit
+`6c0cee502d215e5df2dd9a303cf2e252229c9e12` (2026-11-17). Their upstream
+instruction templates are identical. Both use the shared `gpt62` group while
+the five earlier profiles retain their reviewed instruction bytes. Selection
+accepts provider-qualified names, case differences, dotted or underscore minor
+versions, and preview/date suffixes. Similar names such as `gpt-6.20-astra`
+and `gpt-6.2-solar` do not select the 6.2 templates.
+
 OpenAI Codex, Copyright 2025 OpenAI. The Apache-2.0 license and attribution
 are reproduced in the repository's `docs/CREDITS.md` and packaged with Siada.
 
@@ -26,8 +34,10 @@ actual capabilities and explicit user/repository verification requirements.
 ## Composition and model differences
 
 `composition.toml` replaces the four former `gpt-*.md` skeletons. Its
-`composition.sections` list defines the section order once. Settings are merged
-in this order: `defaults`, the model's optional `group`, then the model itself.
+`composition.sections` list defines the default section order. A group or model
+may provide its own `sections` list; the model takes precedence over its group.
+Settings are merged in this order: `defaults`, the model's optional `group`,
+then the model itself.
 There are no recursive profile inheritance chains. All parsing and expansion use
 Python's standard library; no template engine or new dependency is used.
 
@@ -38,10 +48,11 @@ Python's standard library; no template engine or new dependency is used.
 | GPT-6 Luna | Uses the `scannable` group, the shorter initial permission paragraph, and testing only on user request. |
 | GPT-6.1 Sol | Adds its contrastive-writing wording and apology paragraph. |
 | GPT-6.1 Terra | Uses the Astra defaults and adds the Default-mode preference for making reasonable assumptions and executing the user's request. |
+| GPT-6.2 Astra / Sol | Share the newer personality, communication, task-ownership and authorization rules, frontend design, coding style, and revised section order. |
 
 The `scannable` group moves personality before permissions, changes writing
 style, omits technical/PR communication, and selects its distinct authorization,
-progress-update and skill-pause wording. The other profiles retain
+progress-update and skill-pause wording. The older prose profiles retain
 personality after autonomy and keep the technical/PR guidance.
 
 `shared/` owns the common section bodies: identity, personality structure,
@@ -109,3 +120,8 @@ and readable snapshots track intentional content changes.
   Remove unavailable automatic approval-review rejection mechanics.
 - Formatting: strip trailing whitespace; do not summarize or shorten other
   corresponding sections.
+- GPT-6.2: adapt ImageGen/image-search wording to available image search or
+  existing project assets. Keep coding and frontend guidance, task-completion
+  rules, and final-answer disclosures. Siada's existing runtime permission,
+  verification, file-tool, and explicit-request delegation rules remain active;
+  this migration does not enable Codex code mode or Responses Lite.

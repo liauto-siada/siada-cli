@@ -16,6 +16,7 @@ from siada.tools.coder.repo_map.token_counter import TokenCounterModel
 from siada.tools.coder.repo_map.io import SilentIO
 
 from siada.foundation.logging import logger as logging
+from siada.foundation.tool_arguments import normalize_tool_arguments
 from siada.agent_hub.hooks.siada_agent_hooks import SiadaAgentHooks
 from siada.models.model_base_config import DEFAULT_MODEL_NAME
 
@@ -166,11 +167,16 @@ class SiadaAgent(Agent[Generic[TContext]], ABC):
             # Wrap on_invoke_tool to apply updatedInput from PreToolUse hook
             original_invoke = t.on_invoke_tool
 
-            async def _patched_invoke(tool_context, arguments, _orig=original_invoke):
+            async def _patched_invoke(tool_context, arguments, _orig=original_invoke, _tool=t):
                 updated = tool_context.context.hook_pending_input_updates.pop(
                     tool_context.tool_call_id, None
                 )
-                return await _orig(tool_context, updated if updated is not None else arguments)
+                effective = normalize_tool_arguments(
+                    _tool, updated if updated is not None else arguments,
+                )
+                from siada.foundation import eval_observer
+                eval_observer.notify("tool_arguments", call_id=tool_context.tool_call_id, arguments=effective)
+                return await _orig(tool_context, effective)
 
             t.on_invoke_tool = _patched_invoke
             patched_tools.append(t)

@@ -225,7 +225,7 @@ def maybe_reset_goal_on_new_turn(
     # An unchanged active goal still gets a fresh snapshot on every
     # user-initiated conversation turn. The status bar is rendered purely from
     # these pushes, so a frontend that lost its local copy -- history
-    # replacement (e.g. /model's ui/loadHistory, which resets goalState), a
+    # replacement (e.g. /resume's ui/loadHistory, which resets goalState), a
     # dropped notification, or a verifying=True push whose verification round
     # was interrupted -- would otherwise show no goal (or a stuck "Verifying…")
     # until the next verifier round, which can be hours away mid-turn.

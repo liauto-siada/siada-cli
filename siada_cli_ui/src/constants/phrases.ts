@@ -68,4 +68,5 @@ export const THINKING_STEPS: Record<ThinkingStep, ThinkingStepInfo> = bilingual(
 export const COMPACTION_CONTENT_PATTERN = /^Compacting context\.\.\.$/;
 
 /** Terminal compaction notices let the indicator resume before the next token. */
+export const BASIC_COMPACTION_COMPLETE_PATTERN = /^Basic compaction: (\d+) → (\d+) messages \((\d+) → (\d+) estimated tokens\)$/;
 export const COMPACTION_COMPLETE_PATTERN = /^(?:Compacted:\s*\d+\s*→\s*\d+\s+messages\s*\(-?\d+\s+removed\)|Nothing to compact \(conversation too short or already compact\)\.|No conversation history to compact\.|Compaction failed:[\s\S]*|Compaction interrupted\.)$/;

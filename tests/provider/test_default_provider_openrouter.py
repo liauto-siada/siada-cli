@@ -146,7 +146,7 @@ class TestOpenRouterEndToEnd:
         monkeypatch.setenv("BASE_URL", "https://openrouter.ai/api/v1")
         monkeypatch.setenv("API_KEY", "sk-or-test")
         monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
-        monkeypatch.setattr(chat_module, "AsyncOpenAI", create_client)
+        monkeypatch.setattr(chat_module, "ChatCompletionsClient", create_client)
         provider = DefaultProvider()
         model = provider.get_model(model_name)
         async def run():

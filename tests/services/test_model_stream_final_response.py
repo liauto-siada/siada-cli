@@ -11,7 +11,7 @@ import pytest
 from agents import Agent, ModelSettings, RunConfig, Runner
 from agents.exceptions import ModelBehaviorError
 from agents.models.interface import ModelTracing
-from openai import AsyncOpenAI
+from openai import APIError, AsyncOpenAI
 
 from siada.provider import retry
 from siada.provider.responses.responses_model import ResponsesModel
@@ -136,6 +136,91 @@ def test_generic_model_behavior_errors_are_not_retried():
     )
 
 
+def _stream_failure(body):
+    return APIError(
+        "Responses stream failed",
+        request=httpx.Request("POST", "https://model.test"), body=body,
+    )
+
+
+def test_unstructured_stream_failure_is_retryable_only_without_error_code():
+    assert retry.is_retryable_model_error(_stream_failure({}))
+    assert not retry.is_retryable_model_error(
+        _stream_failure({"code": "insufficient_quota"}),
+    )
+    assert not retry.is_retryable_model_error(
+        _stream_failure({"type": "invalid_request_error"}),
+    )
+    assert retry.is_retryable_model_error(
+        _stream_failure({"code": "server_error"}),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recover", [True, False])
+async def test_unstructured_failed_response_retries_before_output(recover, no_backoff):
+    calls = Mock()
+
+    async def stream():
+        attempt = calls.call_count
+        calls()
+        yield SimpleNamespace(
+            type="response.created", response=SimpleNamespace(id=f"resp-{attempt}"),
+        )
+        if recover and attempt == 1:
+            yield SimpleNamespace(type="response.completed")
+        else:
+            raise _stream_failure({})
+
+    events = []
+    if recover:
+        events = [event async for event in retry.retry_model_stream(stream)]
+        assert events[-1].type == "response.completed"
+        assert calls.call_count == 2
+    else:
+        with pytest.raises(APIError, match="Responses stream failed"):
+            async for event in retry.retry_model_stream(stream):
+                events.append(event)
+        assert calls.call_count == retry._MAX_RETRIES + 1
+    assert no_backoff.await_count == calls.call_count - 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exposed", [
+    "response.output_text.delta", "response.output_item.added",
+])
+async def test_unstructured_failed_response_never_replays_exposed_output(exposed, no_backoff):
+    calls = Mock()
+
+    async def stream():
+        calls()
+        yield SimpleNamespace(type=exposed)
+        raise _stream_failure({})
+
+    events = []
+    with pytest.raises(APIError, match="Responses stream failed"):
+        async for event in retry.retry_model_stream(stream):
+            events.append(event)
+    assert [event.type for event in events] == [exposed]
+    calls.assert_called_once()
+    no_backoff.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_structured_failed_response_is_not_retried(no_backoff):
+    calls = Mock()
+
+    async def stream():
+        calls()
+        yield SimpleNamespace(type="response.created")
+        raise _stream_failure({"code": "insufficient_quota"})
+
+    with pytest.raises(APIError, match="Responses stream failed"):
+        [event async for event in retry.retry_model_stream(stream)]
+    calls.assert_called_once()
+    no_backoff.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_eof_diagnostic_records_metadata_without_text(monkeypatch):
     log_error = Mock()
@@ -157,6 +242,103 @@ async def test_eof_diagnostic_records_metadata_without_text(monkeypatch):
     assert "last_event=response.output_text.delta" in message
     assert "output_exposed=True" in message
     assert "synthetic-private-text" not in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["failed_recover", "failed_exhaust", "failed_after_text"])
+async def test_real_responses_runner_retries_unstructured_failed(scenario, caplog, monkeypatch):
+    requests = []
+    bodies = []
+    app_logger = logging.getLogger("siada.app")
+    monkeypatch.setattr(app_logger, "handlers", [*app_logger.handlers, caplog.handler])
+    response = {
+        "id": "resp-failed", "created_at": 1, "model": "gpt-5", "object": "response",
+        "status": "completed", "output": [], "error": None, "incomplete_details": None,
+        "instructions": None, "metadata": {}, "parallel_tool_calls": True,
+        "temperature": 1, "tool_choice": "auto", "tools": [], "top_p": 1,
+    }
+
+    def sse(event):
+        return f"data: {json.dumps(event)}\n\n".encode()
+
+    class Body(httpx.AsyncByteStream):
+        closed = False
+
+        def __init__(self, prefix):
+            self.prefix = prefix
+
+        async def __aiter__(self):
+            yield self.prefix
+            # Let the Runner deliver exposed deltas before the failure aborts.
+            await asyncio.sleep(0.01)
+            yield b"data: [DONE]\n\n"
+
+        async def aclose(self):
+            self.closed = True
+
+    def handler(request):
+        requests.append(request)
+        if bodies:
+            assert bodies[-1].closed
+        content = sse({
+            "type": "response.created", "sequence_number": 0,
+            "response": {**response, "status": "in_progress"},
+        })
+        if scenario == "failed_recover" and len(requests) > 1:
+            content += sse({
+                "type": "response.completed", "sequence_number": 1, "response": response,
+            })
+        else:
+            if scenario == "failed_after_text":
+                content += sse({
+                    "type": "response.output_text.delta", "sequence_number": 1,
+                    "item_id": "msg-failed", "output_index": 0, "content_index": 0,
+                    "delta": "partial",
+                })
+            content += sse({
+                "type": "response.failed", "sequence_number": 2,
+                "response": {**response, "status": "failed", "error": None},
+            })
+        body = Body(content)
+        bodies.append(body)
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, stream=body,
+        )
+
+    events = []
+    with caplog.at_level("ERROR", logger="siada.app"):
+        async with AsyncOpenAI(
+            api_key="synthetic", base_url="https://model.test/v1", max_retries=0,
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        ) as client:
+            async def create_stream(**kwargs):
+                return await client.responses.create(**kwargs, stream=True), kwargs
+
+            model = ModelWrapper(ResponsesModel(
+                model="gpt-5", transport=SimpleNamespace(
+                    convert_model_name=lambda name: name, create_stream=create_stream,
+                ),
+            ))
+            result = Runner.run_streamed(
+                Agent(name="FailedResponseTest", model=model), input="hello",
+                run_config=RunConfig(tracing_disabled=True),
+            )
+
+            async def consume():
+                async for event in result.stream_events():
+                    if event.type == "raw_response_event":
+                        events.append(event.data)
+
+            if scenario == "failed_recover":
+                await consume()
+            else:
+                with pytest.raises(APIError, match="Responses stream failed"):
+                    await consume()
+    assert len(requests) == {"failed_recover": 2, "failed_exhaust": 3, "failed_after_text": 1}[scenario]
+    assert all(body.closed for body in bodies)
+    diagnostic = "\n".join(record.getMessage() for record in caplog.records)
+    assert "last_event=response.failed" in diagnostic
+    assert f"output_exposed={scenario == 'failed_after_text'}" in diagnostic
 
 
 @pytest.mark.asyncio

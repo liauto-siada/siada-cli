@@ -20,9 +20,11 @@ from siada.foundation.logging import logger
 from siada.provider.token_counting import TokenCountingInfo, provider_token_counting_info, token_counting_info_from_model
 from siada.services.file_session import FileSession
 from siada.services.model_wrapper import ModelProviderWrapper, ModelWrapper
+from siada.services.response_throughput import ResponseTimingSample
 from siada.services.session_storage import ContextVersionConflict, SessionStorageError
 
 if TYPE_CHECKING:
+    from siada.agent_hub.context_filter.basic_compaction import BasicCompactionStats
     from siada.agent_hub.context_filter.request_token_estimator import RequestTokenBaseline
 
 
@@ -88,6 +90,18 @@ class EffectiveContextSession(SessionABC):
         self._restore_generation: int | None = None
         self._response_index = 0
         self._pending_response: tuple[Any, RequestTokenBaseline | None, list[dict]] | None = None
+        self._response_timing: tuple[str | None, ResponseTimingSample] | None = None
+        self._throughput_run: Any = None
+
+    def observe_response_timing(self, response_id: str | None, tokens: int | None,
+                                request_seconds: float | None, ttft_seconds: float | None = None) -> None:
+        """Stage model request timing only; response persistence owns sample admission."""
+        self._response_timing = None
+        run = self._throughput_run
+        if run is not None and run.is_current():
+            sample = ResponseTimingSample.from_observation(tokens, request_seconds, ttft_seconds)
+            if sample is not None:
+                self._response_timing = (response_id, sample)
 
     @property
     def request_identity(self) -> str:
@@ -164,6 +178,13 @@ class EffectiveContextSession(SessionABC):
     async def response_received(self, response: Any) -> None:
         """Stage response metadata after usage commits, before SDK message saves."""
         self._log_response_budget(response)
+        timing = self._response_timing
+        self._response_timing = None
+        if timing is not None and self._throughput_run.is_current():
+            wire_id, sample = timing
+            if wire_id == getattr(response, "response_id", None):
+                response._siada_output_sample = sample
+                response._siada_output_sample_owner = self._throughput_run
         self._pending_response = (
             response, self.token_baseline_from_response(response),
             [_native_item(item) for item in response.to_input_items()],
@@ -283,11 +304,22 @@ class EffectiveContextSession(SessionABC):
                     snapshot = self.storage.get_context_snapshot_sync()
                     self._check_restore_generation(snapshot)
                     baseline = self._durable_response_baseline(snapshot)
-                    record_response(self._request_context, pending_response[0], baseline=baseline, publish=False)
-                return added, baseline
+                    timing = record_response(self._request_context, pending_response[0], baseline=baseline, publish=False)
+                return added, baseline, timing
 
+            # Cancellation cannot stop a worker thread. Join its transaction
+            # before terminating the SDK run, then publish only its committed data.
+            commit_task = asyncio.create_task(asyncio.to_thread(commit))
+            cancellation = None
             try:
-                added, baseline = await asyncio.to_thread(commit)
+                while True:
+                    try:
+                        added, baseline, timing = await asyncio.shield(commit_task)
+                        break
+                    except asyncio.CancelledError as error:
+                        if commit_task.cancelled():
+                            raise
+                        cancellation = error
             except Exception as error:
                 logger.info(
                     "[CTX-BUILD][anchor] session=%s request=%s admission_id=%s "
@@ -300,6 +332,8 @@ class EffectiveContextSession(SessionABC):
             state.usage = pending_response[0].usage
             state.context_token_baseline = baseline
             self._pending_response = None
+            if self._throughput_run is not None:
+                self._throughput_run.committed(timing)
             logger.info(
                 "[CTX-BUILD][anchor] session=%s request=%s admission_id=%s stage=response_committed "
                 "anchored=%s baseline_source=%s restore_generation=%d prefix_items=%d "
@@ -320,6 +354,8 @@ class EffectiveContextSession(SessionABC):
                     await self.storage.on_items_added(copy.deepcopy(added))
                 except Exception as error:
                     logger.debug("Error in on_items_added hook: %s", error)
+            if cancellation is not None:
+                raise cancellation
         if consumed_input:
             self._input_save_pending = False
         self._batch_index += 1
@@ -386,6 +422,7 @@ class EffectiveContextSession(SessionABC):
         size = len(self._request_input)
         if native[:size] != self._request_input:
             raise SessionStorageError("Post-filter hooks may append input but cannot rewrite admitted context")
+        # The filter's 10% reserve also covers typical hook additions; it does not bound their size.
         tail = native[size:]
         if self._pending_finalization is not None and self._pending_finalization[0] == tail:
             identities = self._pending_finalization[1]
@@ -524,9 +561,19 @@ class EffectiveContextSession(SessionABC):
                 # using the same message/runtime-state transaction as admission.
                 pending, _ = self._pending_finalization
                 await self.finalize_request_input([*(self._request_input or []), *pending])
+            if self._request_context is None:
+                run = getattr(data.context, "throughput_run", None)
+                self._throughput_run = run if (
+                    run is not None and run.context is data.context
+                    and not getattr(data.context, "is_subagent", False)
+                ) else None
             self._request_context = data.context
+            self._response_timing = None
             self._request_budget = None
             if data.context is not None:
+                from siada.services.background_task_state import consume_resume_event
+
+                await asyncio.to_thread(consume_resume_event, data.context)
                 data.context.runtime_session = self
                 self._pending_contexts = []
                 from siada.agent_hub.context_filter.pending_user_input_filter import PendingUserInputInjector
@@ -546,16 +593,61 @@ class EffectiveContextSession(SessionABC):
             input_items = len(snapshot["items"])
             model_data = copy.deepcopy(data.model_data)
             model_data.input = snapshot["items"]
-            if original_filter is not None:
+            basic_stats: BasicCompactionStats | None = None
+
+            def record_basic_compaction(stats: BasicCompactionStats) -> None:
+                nonlocal basic_stats
+                basic_stats = stats
+
+            if original_filter is effective_context_filter:
+                model_data = await effective_context_filter(
+                    replace(data, model_data=model_data), on_basic_compaction=record_basic_compaction,
+                )
+            elif original_filter is not None:
                 filtered = original_filter(replace(data, model_data=model_data))
                 model_data = await filtered if inspect.isawaitable(filtered) else filtered
-            version = await self.storage.replace_context_items(
-                model_data.input, expected_version=snapshot["context_version"],
-            )
+            from siada.services.compaction_recovery import log_recovery_event
+
+            changed = model_data.input != snapshot["items"]
+            if changed:
+                log_recovery_event(
+                    data.context, "context_commit_start", version_before=snapshot["context_version"],
+                    restore_generation=snapshot.get("restore_generation", 0), output_items=len(model_data.input),
+                )
+            try:
+                version = await self.storage.replace_context_items(
+                    model_data.input, expected_version=snapshot["context_version"],
+                )
+            except BaseException as error:
+                if changed:
+                    log_recovery_event(
+                        data.context, "context_commit_aborted",
+                        status="cancelled" if isinstance(error, asyncio.CancelledError) else "failed",
+                        error_type=type(error).__name__, version_before=snapshot["context_version"],
+                        publication="unconfirmed",
+                    )
+                raise
+            if changed:
+                log_recovery_event(
+                    data.context, "context_committed", status="committed", version_before=snapshot["context_version"],
+                    version=version, restore_generation=snapshot.get("restore_generation", 0),
+                    output_items=len(model_data.input),
+                )
+                if basic_stats is not None:
+                    basic_stats.notify_committed(data.context, path="automatic")
             self._request_input = [_native_item(item) for item in model_data.input]
             self._request_agent = data.agent
             self._request_instructions = model_data.instructions
             self._request_version = version
+            if changed:
+                # Compaction and other authoritative rewrites are already durable;
+                # update the status bar without waiting for the next response usage.
+                from siada.support.context_usage import publish_context_usage
+
+                publish_context_usage(
+                    data.context, model_data.input,
+                    instructions=model_data.instructions, tools=getattr(data.agent, "tools", None),
+                )
             logger.info(
                 "[effective-context][request] session=%s mode=prepared source=api_message.json "
                 "admission_id=%s request_index=%d version_before=%d version=%d input_items=%d items=%d "
@@ -569,10 +661,12 @@ class EffectiveContextSession(SessionABC):
         if isinstance(selected_model, Model):
             selected_model = ModelWrapper(
                 selected_model, before_request=self.finalize_request_input, verify_model=self.verify_request_model,
+                response_timing=self.observe_response_timing,
             )
         else:
             model_provider = ModelProviderWrapper(
                 model_provider, before_request=self.finalize_request_input, verify_model=self.verify_request_model,
+                response_timing=self.observe_response_timing,
             )
             # Count from pure route metadata: no preliminary model construction.
             # Retain the configured name to preserve SDK implicit setting precedence.

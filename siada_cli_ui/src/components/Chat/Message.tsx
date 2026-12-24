@@ -25,7 +25,7 @@ import { parseTodoWriteContent } from '../../utils/todoWrite.js';
 import { parseApplyPatchContent, parseFileCreateContent, parseFileEditContent, parseFileEditPresentation, getSimplePatch } from '../../utils/diff.js';
 import { FileEditStatusView } from './FileEditStatusView.js';
 import { formatElapsedShort } from '../../utils/formatter.js';
-import { THINKING_STEPS, COMPACTION_CONTENT_PATTERN } from '../../constants/phrases.js';
+import { BASIC_COMPACTION_COMPLETE_PATTERN, THINKING_STEPS, COMPACTION_CONTENT_PATTERN } from '../../constants/phrases.js';
 import { getActiveTheme, useThemeVersion } from '../../themes/index.js';
 import { colors } from '../../utils/colors.js';
 import { isErrorMessage } from '../../utils/errorMessage.js';
@@ -291,6 +291,17 @@ const MessageInternal: React.FC<MessageProps> = ({ message, isNewGroup = true, d
         <Box marginBottom={0}>
           {showToolHeading ? <ToolHeading parts={[THINKING_STEPS.compaction.phrase]} accent={colors.secondary} />
             : <Text>{THINKING_STEPS.compaction.phrase}</Text>}
+        </Box>
+      );
+    }
+    const basicCompaction = message.metadata?.eventType === 'info' && cleanContent.match(BASIC_COMPACTION_COMPLETE_PATTERN);
+    if (basicCompaction) {
+      const [, before, after, tokensBefore, tokensAfter] = basicCompaction;
+      return (
+        <Box flexDirection="column" marginBottom={blockGap} paddingLeft={2}>
+          <Text bold color={colors.secondary}>Basic compaction applied (no summary)</Text>
+          <Text color={colors.content.secondary}>{`├─ messages: ${before} → ${after}`}</Text>
+          <Text color={colors.content.secondary}>{`└─ estimated tokens: ${tokensBefore} → ${tokensAfter}`}</Text>
         </Box>
       );
     }

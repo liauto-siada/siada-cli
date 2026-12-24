@@ -175,11 +175,12 @@ class TestPushResumedTodoStateToUi:
             patch.object(sc, "_send_history_to_ui", side_effect=lambda _: calls.append("history")),
             patch.object(sc, "_push_resumed_goal_state_to_ui", side_effect=lambda _: calls.append("goal")),
             patch.object(sc, "_push_resumed_todo_state_to_ui", side_effect=lambda _: calls.append("todos")),
+            patch.object(sc, "_push_resumed_context_usage_to_ui", side_effect=lambda *_: calls.append("usage")),
         ):
             sc.cmd_resume(session, "resumed")
 
         service.restore_to_running_session.assert_called_once_with(data, session)
-        assert calls == ["history", "goal", "todos"]
+        assert calls == ["history", "goal", "todos", "usage"]
 
     def test_pushes_recovered_todos_without_consuming_pending_state(self):
         sc = SlashCommands(io=MagicMock())
@@ -251,11 +252,13 @@ def _make_push_session(session_dir=None, workspace="/sample/project", session_id
 
 
 class TestPushCurrentGoalState:
-    """``/model`` reloads history (ui/loadHistory) but must re-push the goal.
+    """The live goal snapshot must follow any history replacement.
 
     The frontend drops its local goal state whenever it replaces history, so
-    the live goal snapshot has to follow immediately; otherwise the Goal
-    status bar stays missing until the next verifier round.
+    a caller that reloads the transcript has to re-push the live goal
+    immediately; otherwise the Goal status bar stays missing until the next
+    verifier round. ``/model`` no longer replaces history, so it does not call
+    this helper.
     """
 
     def test_pushes_live_context_goal_and_replays_verdicts(self, tmp_path):

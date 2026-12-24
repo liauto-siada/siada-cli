@@ -2,6 +2,7 @@ import { MutableRefObject } from 'react';
 import { SiadaACPClient } from '../../acp/client.js';
 import { Message, ConnectionStatus } from '../../types/index.js';
 import type { ThinkingStep } from '../../constants/phrases.js';
+import type { TokenSpeed } from '../../utils/tokenSpeed.js';
 
 export interface BannerInfo {
   version: string;
@@ -25,6 +26,7 @@ export interface TokenUsage {
 }
 
 export interface CacheStatusData {
+  session_id?: string | null;
   model: string;
   input: number;
   output: number;
@@ -139,6 +141,50 @@ export type LoginState =
   | { phase: 'waiting'; url: string; openBrowser: boolean }
   | null;
 
+export interface DiffFileSummary {
+  path: string;
+  oldPath?: string;
+  status: 'M' | 'A' | 'D' | 'R';
+  additions: number;
+  deletions: number;
+  binary: boolean;
+}
+
+export interface DiffCommit {
+  hash: string;
+  shortHash: string;
+  parents: string[];
+  author: string;
+  authorTime: number;
+  subject: string;
+  refs: string;
+}
+
+export type DiffCommitFiles = 'loading' | { error: string } | DiffFileSummary[];
+
+export interface DiffFilePatch {
+  loading: boolean;
+  content: string;
+  error: boolean;
+}
+
+export interface DiffViewState {
+  requestId: string;
+  workingDir: string;
+  /** Legacy raw text from backends that predate the file summary. */
+  content: string | null;
+  /** Null while collecting; an array (possibly empty) is a completed list. */
+  files: DiffFileSummary[] | null;
+  patches: Record<string, DiffFilePatch>;
+  expanded: string[];
+  /** Recent commits; null means the backend did not provide history. */
+  commits: DiffCommit[] | null;
+  /** 'working' or the selected commit hash. */
+  scope: string;
+  commitFiles: Record<string, DiffCommitFiles>;
+  error: boolean;
+}
+
 export interface UseACPResult {
   client: SiadaACPClient | null;
   /** Ref to the ACP client — available even before connect() resolves (login window). */
@@ -155,6 +201,14 @@ export interface UseACPResult {
   tokenUsage: TokenUsage | null;
   interactiveInput: InteractiveInputRequest | null;
   loginState: LoginState;
+  diffView: DiffViewState | null;
+  closeDiffView: () => void;
+  /** Request the /diff pane outside the composer (right-edge pointer handle). */
+  openDiffView: () => void;
+  toggleDiffFile: (path: string) => void;
+  toggleAllDiffFiles: (expand: boolean) => void;
+  selectDiffCommit: (commit: string) => void;
+  showWorkingTree: () => void;
   sendMessage: (content: string, imagePaths?: string[], options?: { queueId?: string }) => Promise<void>;
   sendInteractiveInput: (input: string) => Promise<void>;
   stopExecution: (showInterruptMessage?: boolean) => Promise<void>;
@@ -168,6 +222,8 @@ export interface UseACPResult {
   todoItems: TodoItem[];
   todoMessageRanges: Map<string, TodoMessageRange>;
   cacheStatus: CacheStatusData | null;
+  cacheUsageByAgent: ReadonlyMap<string, import('../../utils/cacheUsage.js').AgentCacheUsage>;
+  tokenSpeed: TokenSpeed | null;
   goalState: GoalState | null;
   subAgentItems: SubAgentItem[];
   subAgentMessages: Map<string, SubAgentMessageEntry[]>;

@@ -19,6 +19,7 @@ from google import genai
 from google.genai import types
 
 from siada.provider.gemini import GeminiModel
+from siada.provider.gemini.converter import items_to_contents
 from siada.provider.gemini.replay import decode_replay
 from siada.provider.gemini.stream_handler import GeminiResponseAssembly
 from siada.provider.gemini.transport import GeminiRequestError
@@ -84,6 +85,28 @@ def request_args(input="hello", *, settings=None):
 
 def sse(*responses):
     return b"".join(b"data: " + json.dumps(response).encode() + b"\n\n" for response in responses)
+
+
+def test_history_reminder_preserves_existing_parts_and_media():
+    opening = '<system-reminder source="siada.runtime.system">\n'
+    closing = "\n</system-reminder>"
+    existing = '<system-reminder kind="task">existing</system-reminder>'
+    quoted = "Quoted example: <system-reminder>example</system-reminder>"
+    image = {"type": "input_image", "image_url": "data:image/png;base64,aQ=="}
+    content = [
+        {"type": "input_text", "text": quoted}, {"type": "input_text", "text": existing}, image,
+        {"type": "input_text", "text": "<system-reminder>"},
+        {"type": "input_text", "text": "spans parts</system-reminder>"}, image,
+        {"type": "input_text", "text": " "},
+    ]
+    history = [{"role": "system", "content": content}, {"role": "user", "content": quoted}]
+    reminder, user = items_to_contents(history, {})
+    assert reminder.role == user.role == "user"
+    assert [part.text for part in reminder.parts] == [
+        opening + quoted + closing, existing, None, "<system-reminder>", "spans parts</system-reminder>", None, " ",
+    ]
+    assert reminder.parts[2].inline_data.data == reminder.parts[5].inline_data.data == b"i"
+    assert user.parts[0].text == quoted
 
 
 def test_response_assembly_detaches_parts_and_keeps_empty_content_positions():

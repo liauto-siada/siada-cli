@@ -50,7 +50,7 @@ class LarkSlashCommandHandler:
     # is no good way to surface goal state in IM yet. Remove once IM-side
     # goal status rendering is designed.
     _IM_BLOCKED_COMMANDS = {
-        "agent", "compare", "configure",
+        "agent", "compare", "configure", "diff",
         "edit", "editor", "exit", "fork", "goal", "init", "issue-fix",
         "lark-auth", "logout",
         "map", "map-refresh",

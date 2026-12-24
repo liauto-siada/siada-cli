@@ -10,7 +10,6 @@ from siada.models.model_run_config import ModelRunConfig
 from siada.support.checkpoint_tracker import create_checkpoint_tracker
 from siada.support.message_classifier import get_role_and_type_from_item
 from siada.support.provider_metadata import without_provider_metadata
-from siada.support.spinner import WaitingSpinner
 from siada.foundation.telemetry import telemetry
 
 from .session_models import RunningSession

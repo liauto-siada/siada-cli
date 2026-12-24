@@ -203,8 +203,18 @@ def _install_compaction_overrides(monkeypatch, *, token_count, compact_model=Non
         monkeypatch.setenv("SIADA_COMPACT_MODEL", compact_model)
     else:
         monkeypatch.delenv("SIADA_COMPACT_MODEL", raising=False)
-    monkeypatch.setattr(compaction, "calculate_tokens", lambda *args, **kwargs: token_count)
-    monkeypatch.setattr(compaction_strategy, "calculate_tokens", lambda *args, **kwargs: 100)
+    # Charge historical items individually so the full input triggers
+    # compaction, the latest item fits, and older items must be summarized.
+    def count_tokens(_, value, **kwargs):
+        if isinstance(value, str):
+            return 100
+        return 100 + sum(
+            token_count // 8 for item in value
+            if isinstance(item, dict) and str(item.get("content", "")).startswith("synthetic message ")
+        )
+
+    monkeypatch.setattr(compaction, "calculate_tokens", count_tokens)
+    monkeypatch.setattr(compaction_strategy, "calculate_tokens", count_tokens)
     completion = AsyncMock(return_value=object())
     monkeypatch.setattr(compaction_strategy, "one_shot_completion", completion)
     monkeypatch.setattr(

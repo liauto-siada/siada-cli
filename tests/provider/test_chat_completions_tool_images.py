@@ -26,6 +26,7 @@ from openai.types.responses import ResponseFunctionToolCall
 from siada.foundation import context as foundation_context
 from siada.foundation.context import LLM_CONFIG, context_var_scope, get_context_var
 from siada.provider import chat_completions
+from siada.provider.chat_completions import ChatCompletionsClient
 from siada.provider.default.chat_completions import DefaultOpenAIChatCompletionsModel
 from siada.provider.reasoning_replay import should_replay_reasoning_content
 
@@ -132,7 +133,8 @@ async def chat_transport(request: pytest.FixtureRequest, monkeypatch: pytest.Mon
             request=request,
         )
 
-    client = AsyncOpenAI(
+    client_type = AsyncOpenAI if request.param == "sdk" else ChatCompletionsClient
+    client = client_type(
         api_key="test-key",
         base_url="https://gateway.test/v1",
         http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
@@ -380,8 +382,9 @@ async def test_edit_file_and_tui_image_entry_guards_are_unchanged(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("chat_transport", ["default"], indirect=True)
 @pytest.mark.parametrize("supports_images", [True, False])
-async def test_kimi_tool_ordering_is_preserved_with_image_outputs(
-    chat_transport, supports_images: bool
+@pytest.mark.parametrize("stream", [False, True])
+async def test_kimi_parallel_group_is_preserved_with_image_outputs(
+    chat_transport, supports_images: bool, stream: bool,
 ):
     make_model, captured = chat_transport
     items = _tool_history()[:1] + [
@@ -403,19 +406,16 @@ async def test_kimi_tool_ordering_is_preserved_with_image_outputs(
     ]
     original_items = deepcopy(items)
     with context_var_scope(LLM_CONFIG, SimpleNamespace(supports_images=supports_images)):
-        await _request(make_model("kimi-k3"), items)
+        await _request(make_model("kimi-k3"), items, stream=stream)
     messages = captured[0]["messages"]
     assert [message["role"] for message in messages] == [
         "assistant",
         "tool",
-        "assistant",
         "tool",
         "user",
     ]
-    for call_index in (0, 2):
-        assert (
-            messages[call_index]["tool_calls"][0]["id"]
-            == messages[call_index + 1]["tool_call_id"]
-        )
+    assert [call["id"] for call in messages[0]["tool_calls"]] == ["call-image", "call-text"]
+    assert messages[0]["content"] == "working"
+    assert [message["tool_call_id"] for message in messages[1:3]] == ["call-image", "call-text"]
     _assert_tool_content(captured[0])
     assert items == original_items

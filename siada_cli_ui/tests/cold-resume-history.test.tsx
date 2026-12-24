@@ -5,7 +5,7 @@ import { render, Text } from '@jrichman/ink';
 import { describe, expect, it, vi } from 'vitest';
 import type { ClientConfig } from '../src/types/config.js';
 import type { Message } from '../src/types/index.js';
-import type { GoalState, TodoItem, TodoMessageRange } from '../src/hooks/useAcp/types.js';
+import type { DiffViewState, GoalState, TodoItem, TodoMessageRange } from '../src/hooks/useAcp/types.js';
 
 let emitSession: (id: string) => void;
 let emitTodoState: (todos: TodoItem[]) => void;
@@ -53,6 +53,7 @@ describe('cold --resume history delivery', () => {
     let observedTodos: TodoItem[] = [];
     let observedRanges = new Map<string, TodoMessageRange>();
     let observedGoal: GoalState | null = null;
+    let observedDiff: DiffViewState | null = null;
     let observedStartupComplete = false;
     const config = { workingDir: '/sample/project' } as ClientConfig;
     const noop = () => {};
@@ -62,12 +63,25 @@ describe('cold --resume history delivery', () => {
       const [todos, setTodoItems] = useState<TodoItem[]>([]);
       const [ranges, setTodoMessageRanges] = useState(new Map<string, TodoMessageRange>());
       const [goal, setGoalState] = useState<GoalState | null>(null);
+      const [diffView, setDiffView] = useState<DiffViewState | null>({
+        requestId: 'pre-resume-query',
+        workingDir: config.workingDir,
+        content: null,
+        files: null,
+        patches: {},
+        expanded: [],
+        error: false,
+        commits: null,
+        scope: 'working',
+        commitFiles: {},
+      });
       const [startupComplete, setStartupComplete] = useState(false);
       const clientRef = useRef(null);
       observed = messages;
       observedTodos = todos;
       observedRanges = ranges;
       observedGoal = goal;
+      observedDiff = diffView;
       observedStartupComplete = startupComplete;
       useClientEvents(config, {
         setMessages,
@@ -79,6 +93,7 @@ describe('cold --resume history delivery', () => {
         setTokenUsage: noop,
         setInteractiveInput: noop,
         setLoginState: noop,
+        setDiffView,
         setTodoItems,
         setTodoMessageRanges,
         setGoalState,
@@ -89,6 +104,7 @@ describe('cold --resume history delivery', () => {
         handleAgentMessage: noop,
         handleToolUse: noop,
         handleStreamAborted: noop,
+        handleStreamEnd: noop,
         flushStreamingNow: noop,
         resetStreaming: noop,
         messagesRef: useRef([]),
@@ -97,7 +113,7 @@ describe('cold --resume history delivery', () => {
         historyBufferRef: useRef([]),
         pendingUserMessageIdRef: useRef(null),
         pullHistoryTimeoutRef: useRef(null),
-      } as unknown as Parameters<typeof useClientEvents>[1]);
+      });
       return <Text>{messages.map(m => m.content).join(' ')}</Text>;
     }
 
@@ -113,6 +129,7 @@ describe('cold --resume history delivery', () => {
       expect(observed[3].metadata).toMatchObject({ subtype: 'tool_use', streamEnd: true });
       expect(observedTodos).toEqual([{ content: 'Restore current task', status: 'in_progress' }]);
       expect(observedGoal).toMatchObject({ goal: { status: 'blocked', turns: 3 }, verifying: false });
+      expect(observedDiff).toBeNull();
       expect(observedStartupComplete).toBe(true);
       expect(observedRanges.has('Restore current task')).toBe(true);
       expect(observedRanges.get('Restore current task')?.startIdx).toBe(4);

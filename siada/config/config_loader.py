@@ -442,8 +442,8 @@ auto_update:
 #   - CLI/TUI mode default: "header_summary"
 #   - IM mode default: "turn_prune_summary"
 # Available options:
-#   - "header_summary": Conservative, keeps first user-assistant pair as header
-#   - "turn_prune_summary": Multi-layer pipeline (turn limit + tool truncation + LLM summary)
+#   - "header_summary": Checkpoint + recent tail; no fixed opening-message header
+#   - "turn_prune_summary": Same token retention and rolling checkpoint contract (legacy name)
 # compaction_strategy: null
 
 # Task completion notification (default: true)

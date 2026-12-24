@@ -37,7 +37,6 @@ def test_execute_wraps_human_input_but_not_internal_continuations(
     )
     turn.session = SimpleNamespace(state=SimpleNamespace(pending_memory_task=None))
     turn.current_result = None
-    turn._stop_waiting_spinner = Mock()
     turn._save_session_memory_if_needed = AsyncMock()
     turn._run_stream_with_recovery = AsyncMock(
         return_value=SimpleNamespace(final_output="done", new_items=[]),

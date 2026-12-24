@@ -1,15 +1,7 @@
-"""Turn execution core shared by all controller surfaces.
+"""ACP turn adapter over shared agent lifecycle and streaming execution.
 
-Step-5 seed of the controller-runtime split (see
-``design_docs/controller-runtime-sequence-analysis.md``): surfaces (terminal
-Controller, IM controllers, ACP runtime) own input transport and rendering;
-this package owns the surface-agnostic turn pipeline.
-
-The ACP runtime migrates first (``SiadaTurnRunner._stream_turn`` consumes
-``run_agent_turn``); the terminal and IM surfaces keep their direct
-``SiadaRunner.run_agent`` + ``classify_stream_event`` call sites until their
-cancellation plumbing (``ConversationTurn.current_result`` /
-``ActiveTaskEntry.result``) is reworked onto the orchestrator.
+Controllers own input transport and presentation. AgentControl owns root/child
+lifecycle, and AgentTurnRunner owns stream cancellation and iterator cleanup.
 """
 
 from typing import Any, AsyncIterator, Optional
@@ -53,6 +45,13 @@ class TurnOrchestrator:
             kwargs["extra_mcp_servers"] = extra_mcp_servers
         if runtime_source is not None:
             kwargs["runtime_source"] = runtime_source
-        result = await SiadaRunner.run_agent(**kwargs)
-        async for turn_event in translate_stream_events(result.stream_events()):
-            yield turn_event
+        from siada.services.agent_control import get_agent_control
+        from siada.services.agent_turn_runner import AgentTurnRunner
+
+        control = get_agent_control(session.session_id)
+        async with control.turn(session.session_id) as state:
+            result = await SiadaRunner.run_agent(**kwargs)
+            async with AgentTurnRunner.events(result) as events:
+                async for turn_event in translate_stream_events(events):
+                    yield turn_event
+            state.result = str(getattr(result, "final_output", None) or "")

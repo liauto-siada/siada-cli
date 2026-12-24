@@ -531,6 +531,69 @@ class TestPendingInjectionQueue(unittest.TestCase):
         self.assertEqual(len(_mod._pending_injections), 0)
 
 
+class TestDiffFileNotifications(unittest.TestCase):
+
+    def setUp(self):
+        _reset_module_state()
+        self.monitor = _mod._monitor
+
+    def tearDown(self):
+        _reset_module_state()
+
+    def test_diff_file_requests_reach_the_handler_and_never_enter_queues(self):
+        calls = []
+        self.monitor.set_diff_request_handler(
+            lambda method, params: calls.append((method, params)),
+        )
+        for method in (
+            "ui/requestDiffFile",
+            "_ui/requestDiffFile",
+            "ui/requestCommitFiles",
+            "_ui/requestCommitFiles",
+            "ui/requestDiffRefresh",
+            "_ui/requestDiffRefresh",
+        ):
+            body = json.dumps({
+                "jsonrpc": "2.0", "method": method,
+                "params": {"requestId": "r", "path": "a.txt", "commit": "abc1234"},
+            })
+            self.monitor._dispatch_or_enqueue(_make_acp_lines(body))
+
+        self.assertEqual(calls, [
+            ("ui/requestDiffFile", {"requestId": "r", "path": "a.txt", "commit": "abc1234"}),
+            ("_ui/requestDiffFile", {"requestId": "r", "path": "a.txt", "commit": "abc1234"}),
+            ("ui/requestCommitFiles", {"requestId": "r", "path": "a.txt", "commit": "abc1234"}),
+            ("_ui/requestCommitFiles", {"requestId": "r", "path": "a.txt", "commit": "abc1234"}),
+            ("ui/requestDiffRefresh", {"requestId": "r", "path": "a.txt", "commit": "abc1234"}),
+            ("_ui/requestDiffRefresh", {"requestId": "r", "path": "a.txt", "commit": "abc1234"}),
+        ])
+        self.assertTrue(self.monitor._queue.empty())
+        self.assertEqual(_mod.drain_pending_injections(), [])
+
+    def test_other_control_notifications_are_still_dropped(self):
+        body = json.dumps({
+            "jsonrpc": "2.0", "method": "session/pullHistory", "params": {},
+        })
+        self.monitor._dispatch_or_enqueue(_make_acp_lines(body))
+
+        self.assertTrue(self.monitor._queue.empty())
+        self.assertEqual(_mod.drain_pending_injections(), [])
+
+    def test_handler_failure_does_not_enter_the_prompt_queue(self):
+        def fail(_method, _params):
+            raise RuntimeError("synthetic failure")
+
+        self.monitor.set_diff_request_handler(fail)
+        body = json.dumps({
+            "jsonrpc": "2.0", "method": "ui/requestDiffFile",
+            "params": {"requestId": "r", "path": "a.txt"},
+        })
+        self.monitor._dispatch_or_enqueue(_make_acp_lines(body))
+
+        self.assertTrue(self.monitor._queue.empty())
+        self.assertEqual(_mod.drain_pending_injections(), [])
+
+
 if __name__ == "__main__":
     unittest.main()
 

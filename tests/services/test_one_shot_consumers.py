@@ -188,8 +188,9 @@ async def test_memory_summary_keeps_system_prompt_and_budget(monkeypatch, detail
     monkeypatch.setattr(fast_llm, "fast_completion", completion)
     assert await memory_tool._summarize_session("transcript", "topic", "2026-01-01.md", detail) == "summary"
     sent = completion.await_args.kwargs
-    assert sent["messages"][0]["role"] == "system"
-    assert "transcript" in sent["messages"][1]["content"]
+    assert sent["system_instructions"] == memory_tool.SUMMARIZE_SYSTEM_PROMPT
+    assert "transcript" in completion.await_args.args[0]
+    assert "messages" not in sent
     assert sent["max_tokens"] == max_tokens
     assert sent["temperature"] == 0.1
 

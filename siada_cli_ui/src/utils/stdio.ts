@@ -62,6 +62,14 @@ function writeEsu(): void {
   }
 }
 
+/** Flush any pending synchronized frame before the UI exits. */
+export function flushTerminalOutput(): void {
+  syncHoldCount = 0;
+  if (syncSafetyTimer) clearTimeout(syncSafetyTimer);
+  syncSafetyTimer = null;
+  writeEsu();
+}
+
 function scheduleEsu(): void {
   if (esuTimer) clearTimeout(esuTimer);
   esuTimer = setTimeout(() => {

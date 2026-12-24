@@ -33,6 +33,9 @@ from openai.types.responses.response_reasoning_item import Summary as ReasoningS
 from openai.types.responses.response_usage import InputTokensDetails
 
 from siada.foundation.logging import logger
+from siada.provider.responses.cache_diagnostics import (
+    log_response_diagnostics, request_diagnostics_scope,
+)
 from siada.provider.retry import (
     MissingFinalResponseError, api_error_details, is_replay_safe_stream_event,
 )
@@ -370,7 +373,7 @@ class ResponsesModel(Model):
             model=self.model,
             model_config=model_settings.to_json_dict() | {"model_impl": "responses_api_direct"},
             disabled=tracing.is_disabled(),
-        ) as span:
+        ) as span, request_diagnostics_scope(type(self._transport).__name__) as diagnostics:
             request_params = self._build_request_params(
                 system_instructions=system_instructions,
                 input=input,
@@ -386,6 +389,7 @@ class ResponsesModel(Model):
             try:
                 # Call Responses API via the injected transport
                 response, llm_request_body = await self._transport.create(**request_params)
+                log_response_diagnostics(diagnostics, response)
 
                 # Safety net: the upstream may return reasoning items with an
                 # empty ``summary: []`` on the non-streaming path too. Fill
@@ -444,7 +448,7 @@ class ResponsesModel(Model):
             model=self.model,
             model_config=model_settings.to_json_dict() | {"model_impl": "responses_api_direct_stream"},
             disabled=tracing.is_disabled(),
-        ):
+        ), request_diagnostics_scope(type(self._transport).__name__) as diagnostics:
             request_params = self._build_request_params(
                 system_instructions=system_instructions,
                 input=input,
@@ -564,6 +568,7 @@ class ResponsesModel(Model):
                     response_id = getattr(event_response, "id", None) or response_id
                     if event_type in {"response.completed", "response.incomplete", "response.failed"}:
                         terminal_seen = True
+                        log_response_diagnostics(diagnostics, event_response)
                     if event_type in {"error", "response.error", "response.failed"}:
                         error = (
                             getattr(event_response, "error", None)
@@ -825,6 +830,7 @@ class ResponsesModel(Model):
             input_tokens=usage_data.input_tokens - cached_tokens,
             output_tokens=usage_data.output_tokens,
             total_tokens=usage_data.total_tokens,
+            output_tokens_details=getattr(usage_data, "output_tokens_details", None),
             input_tokens_details=InputTokensDetails(
                 cached_tokens=cached_tokens,
                 cache_write_tokens=cache_write_tokens,

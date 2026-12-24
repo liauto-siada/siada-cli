@@ -16,7 +16,8 @@ from unittest.mock import MagicMock, patch
 import siada.session  # noqa: F401
 import siada.support.checkpoint_tracker  # noqa: F401
 
-from siada.models.model_base_config import coerce_reasoning_effort
+from siada.models import model_base_config
+from siada.models.model_base_config import ModelBaseConfig, coerce_reasoning_effort
 from siada.models.model_run_config import ModelRunConfig
 from siada.support.slash_commands import SlashCommands
 
@@ -220,48 +221,45 @@ def _make_session(model: str) -> MagicMock:
     return session
 
 
-class TestCmdModelPreservesGoalDisplay:
-    """``/model`` reloads history, so the goal snapshot must follow it.
+class TestCmdModelKeepsOpenUiPanes:
+    """``/model`` must not look like a session replacement to the frontend.
 
-    ``ui/loadHistory`` makes the frontend drop its local goal state, and the
-    status bar is only rebuilt from a ``context/goalState`` push. Reloading
-    history without re-pushing the goal used to remove the Goal status bar
-    after a model switch until the next verifier round.
+    The switch used to replay the whole transcript through ``ui/loadHistory``
+    only to refresh the banner model. A history replay is the frontend's
+    session-replacement signal, so the replay also dismissed transient panes
+    such as the docked ``/diff`` view. The model name is now pushed as a
+    dedicated banner notification instead, which must not be accompanied by
+    either the history or the goal-state replay.
     """
 
-    def test_repushes_goal_after_history_reload(self):
+    def test_pushes_model_and_context_limit_without_replaying_history(self, monkeypatch):
+        monkeypatch.setattr(model_base_config, "_user_model_settings", [
+            ModelBaseConfig("synthetic-600k", 600_000),
+            ModelBaseConfig("synthetic-1m", 1_000_000),
+        ])
         io = MagicMock()
-        io.acp_adapter = MagicMock()
+        io.acp_adapter.transport.is_connected = True
         sc = SlashCommands(io=io)
-        session = _make_session("claude-sonnet-5")
-        calls = []
+        session = _make_session("synthetic-600k")
+        session.siada_config.llm_config.provider = "default"
 
         with patch("siada.config.config_loader.save_conf_field", return_value=True), patch.object(
-            sc, "_send_history_to_ui", side_effect=lambda _: calls.append("history")
-        ), patch.object(
-            sc, "_push_current_goal_state_to_ui", side_effect=lambda _: calls.append("goal")
-        ):
-            event = sc.cmd_model(session, "glm-5.3")
+            sc, "_send_history_to_ui"
+        ) as history, patch.object(
+            sc, "_push_current_goal_state_to_ui"
+        ) as goal:
+            for model, base_window in (("synthetic-1m", 1_000_000), ("synthetic-600k", 600_000)):
+                event = sc.cmd_model(session, model)
+                assert event is not None and event.kwargs["model"] == model
+                assert session.siada_config.llm_config.context_window == base_window
 
-        assert event is not None and event.kwargs["model"] == "glm-5.3"
-        assert calls == ["history", "goal"]
-
-    def test_repushes_goal_even_without_history_items(self):
-        io = MagicMock()
-        io.acp_adapter = MagicMock()
-        sc = SlashCommands(io=io)
-        session = _make_session("claude-sonnet-5")
-        session.state.task_message_state.get_messages.return_value = []
-        calls = []
-
-        with patch("siada.config.config_loader.save_conf_field", return_value=True), patch.object(
-            sc, "_send_history_to_ui", side_effect=lambda _: calls.append("history")
-        ), patch.object(
-            sc, "_push_current_goal_state_to_ui", side_effect=lambda _: calls.append("goal")
-        ):
-            sc.cmd_model(session, "glm-5.3")
-
-        assert calls == ["goal"]
+        sent = [call.args[0] for call in io.acp_adapter.transport.send_sync.call_args_list]
+        assert [message.params for message in sent if message.method == "ui/modelChanged"] == [
+            {"model": "synthetic-1m", "contextMax": 1_000_000},
+            {"model": "synthetic-600k", "contextMax": 600_000},
+        ]
+        history.assert_not_called()
+        goal.assert_not_called()
 
 
 class TestCmdModelCarryOver:

@@ -9,10 +9,19 @@ import { SiadaACPAdapter } from './adapter.js';
 import { ClientConfig, ACPMessage, ACPEvent, Message, type ACPStreamEnd } from '../types/index.js';
 import { logger, LogLevel } from '../utils/logger.js';
 
+export interface AgentControlOptions {
+  onLateResponse?: (result: any, error?: string) => void;
+  lateResponseSignal?: AbortSignal;
+}
+
 export class SiadaACPClient extends EventEmitter {
   public adapter: SiadaACPAdapter; // Changed to public for exit event listening
   private connected: boolean = false;
   private messageIdCounter: number = 0;
+  private agentControls = new Map<string, {
+    receive: (data: any) => void;
+    cancel: () => void;
+  }>();
 
   private redactSensitiveContent(content: string): string {
     if (!content) return content;
@@ -37,6 +46,9 @@ export class SiadaACPClient extends EventEmitter {
    * Setup adapter event handlers
    */
   private setupAdapterHandlers(): void {
+    this.adapter.on('context/agentResponse', (data: any) => {
+      this.agentControls.get(data?.requestId)?.receive(data);
+    });
     this.adapter.on('ready', () => {
       logger.info('Adapter ready', {
         component: 'Client',
@@ -67,6 +79,7 @@ export class SiadaACPClient extends EventEmitter {
         exitCode: code,
       });
       this.connected = false;
+      this.cancelAgentControls();
       this.emit('disconnected', code);
     });
 
@@ -80,6 +93,8 @@ export class SiadaACPClient extends EventEmitter {
     });
 
     // Animation control events
+    this.adapter.on('turn:end', () => this.emit('turn:end'));
+    this.adapter.on('cancelled', () => this.emit('turn:cancelled'));
     this.adapter.on('animation:stop', () => {
       logger.info('Animation control: STOP', {
         component: 'Client',
@@ -174,6 +189,10 @@ export class SiadaACPClient extends EventEmitter {
         contextMax: data.contextMax,
       });
       this.emit('tokenUsage', data);
+    });
+
+    this.adapter.on('tokenSpeed', (data: unknown) => {
+      this.emit('tokenSpeed', data);
     });
 
     // Cache status event (hit-rate + cost breakdown + turn elapsed time)
@@ -404,12 +423,86 @@ export class SiadaACPClient extends EventEmitter {
   /**
    * Send a message to siada-cli
    */
-  async sendMessage(content: string, imagePaths?: string[], options?: { queueId?: string }): Promise<void> {
-    return logger.withContext({ requestId: randomUUID() }, () =>
+  async sendMessage(content: string, imagePaths?: string[], options?: { queueId?: string; requestId?: string }): Promise<void> {
+    return logger.withContext({ requestId: options?.requestId || randomUUID() }, () =>
       this.sendMessageWithContext(content, imagePaths, options));
   }
 
-  private async sendMessageWithContext(content: string, imagePaths?: string[], options?: { queueId?: string }): Promise<void> {
+  private cancelAgentControls(): void {
+    for (const control of [...this.agentControls.values()]) control.cancel();
+  }
+
+  async controlAgent(params: Record<string, unknown>, options: AgentControlOptions = {}): Promise<any> {
+    if (this.agentControls.size >= 128) throw new Error('Too many pending agent control requests');
+    const requestId = randomUUID();
+    const startedAt = Date.now();
+    const context = {
+      component: 'Client', operation: 'agentControl', requestId,
+      rootId: params.rootId, agentId: params.agentId, action: params.action,
+    };
+    logger.info('Agent control request started', context);
+    return new Promise((resolve, reject) => {
+      let timedOut = false;
+      let expiry: ReturnType<typeof setTimeout> | undefined;
+      const cleanup = () => {
+        clearTimeout(timer);
+        clearTimeout(expiry);
+        options.lateResponseSignal?.removeEventListener('abort', abandonLateResponse);
+        this.agentControls.delete(requestId);
+      };
+      const abandonLateResponse = () => {
+        // A superseded selection may still refresh its cache before timeout.
+        if (timedOut) cleanup();
+      };
+      const response = (data: any) => {
+        if (data?.requestId !== requestId || data?.rootId !== params.rootId) return;
+        cleanup();
+        logger.info('Agent control response received', {
+          ...context, duration: Date.now() - startedAt, failed: Boolean(data.error), late: timedOut,
+        });
+        if (timedOut) {
+          try {
+            options.onLateResponse?.(data.result, data.error);
+          } catch (error) {
+            logger.warn('Unable to apply late agent control response', { ...context, error: String(error) });
+          }
+          return;
+        }
+        if (data.error) reject(new Error(data.error));
+        else resolve(data.result);
+      };
+      const timer = setTimeout(() => {
+        timedOut = true;
+        if (options.onLateResponse && !options.lateResponseSignal?.aborted) {
+          // Keep bounded request correlation after the UI deadline. Disconnect
+          // clears all registrations, and the hook still owns selection identity.
+          expiry = setTimeout(cleanup, 10 * 60 * 1000);
+          expiry.unref?.();
+        } else {
+          cleanup();
+        }
+        logger.warn('Agent control response timed out', {
+          ...context, duration: Date.now() - startedAt,
+        });
+        reject(new Error('Agent control response timed out'));
+      }, 15000);
+      timer.unref?.();
+      this.agentControls.set(requestId, {
+        receive: response,
+        cancel: () => {
+          cleanup();
+          if (!timedOut) reject(new Error('Agent connection closed'));
+        },
+      });
+      options.lateResponseSignal?.addEventListener('abort', abandonLateResponse, { once: true });
+      this.adapter.sendAgentRequest({ ...params, requestId }).catch(error => {
+        cleanup();
+        reject(error);
+      });
+    });
+  }
+
+  private async sendMessageWithContext(content: string, imagePaths?: string[], options?: { queueId?: string; requestId?: string }): Promise<void> {
     if (!this.connected) {
       const error = new Error('Not connected to siada-cli');
       logger.error('Cannot send message: not connected', error, {
@@ -603,6 +696,7 @@ export class SiadaACPClient extends EventEmitter {
     });
 
     try {
+      this.cancelAgentControls();
       await this.adapter.stop();
       this.connected = false;
       this.emit('disconnected');

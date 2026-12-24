@@ -17,9 +17,151 @@ regex let a hyphen-opening tag pair with an underscore-closing tag (or
 vice versa), leaving the rest of the outer block dangling in the render.
 """
 
+import copy
+
 import pytest
 
 from siada.support.message_classifier import format_native_items_for_display, is_hidden_runtime_text
+
+
+@pytest.mark.parametrize("include_tool_metadata", [False, True])
+@pytest.mark.parametrize("fields,expected", [
+    ({"summary": [{"type": "summary_text", "text": "Inspect the call chain."}]}, "Inspect the call chain."),
+    ({"content": [{"type": "reasoning_text", "text": "Full reasoning."}]}, "Full reasoning."),
+    ({"content": "Legacy reasoning."}, "Legacy reasoning."),
+    ({"summary": [
+        {"type": "summary_text", "text": "First paragraph."},
+        {"type": "summary_text", "text": "Second paragraph."},
+    ]}, "First paragraph.\n\nSecond paragraph."),
+    ({"content": [{"type": "reasoning_text", "text": "Full reasoning."}],
+      "summary": [{"type": "summary_text", "text": "Short summary."}]}, "Full reasoning."),
+    ({"content": [{"type": "reasoning_text", "text": "  "}],
+      "summary": [{"type": "summary_text", "text": "Available summary."}]}, "Available summary."),
+    ({"summary": [None, {"type": "summary_text", "text": None},
+                  {"type": "summary_text", "text": "Available summary."}]}, "Available summary."),
+])
+def test_reasoning_history_is_replayed_as_thinking(fields, expected, include_tool_metadata):
+    user = {"role": "user", "content": "inspect the code"}
+    assistant = {"role": "assistant", "content": "The bug is fixed."}
+    reasoning = {"type": "reasoning", "id": "synthetic-reasoning", **fields,
+                 "encrypted_content": "synthetic-opaque-state", "provider_data": {"signature": "synthetic-signature"}}
+    items = [user, reasoning, assistant]
+    original = copy.deepcopy(items)
+
+    assert format_native_items_for_display(items, include_tool_metadata=include_tool_metadata) == [
+        user,
+        {"role": "assistant", "content": expected, "subtype": "thinking"},
+        assistant,
+    ]
+    assert items == original
+
+
+@pytest.mark.parametrize("fields", [
+    {},
+    {"summary": []},
+    {"summary": [{"type": "summary_text", "text": " "}]},
+    {"content": [{"type": "reasoning_text", "text": "\n"}]},
+    {"summary": [{"type": "summary_text", "text": "<system-reminder>Internal reminder</system-reminder>"}]},
+    {"content": [{"type": "reasoning_text", "text": "<system-reminder>Internal reminder</system-reminder>"}]},
+])
+def test_reasoning_without_visible_text_does_not_replay_opaque_state(fields):
+    items = [{"type": "reasoning", "id": "synthetic-reasoning", **fields,
+              "encrypted_content": "synthetic-opaque-state", "provider_data": {"signature": "synthetic-signature"}}]
+    original = copy.deepcopy(items)
+
+    assert format_native_items_for_display(items) == []
+    assert items == original
+
+
+@pytest.mark.asyncio
+async def test_resume_replays_reasoning_from_full_ui_history_after_compaction(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from siada.foundation import eval_observer
+    from siada.services.file_session import FileSession
+    from siada.services.session_management import SessionManager
+    from siada.support.slash_commands import SlashCommands
+    from siada.utils import DirectoryUtils
+
+    sessions_dir = tmp_path / "sessions"
+    monkeypatch.setattr(DirectoryUtils, "get_global_sessions_dir", lambda _: str(sessions_dir))
+    monkeypatch.setattr(eval_observer, "_get_factory", lambda: None)
+    store = FileSession("synthetic-resume", sessions_dir)
+    user = {"role": "user", "content": "inspect the code"}
+    assistant = {"role": "assistant", "content": "The bug is fixed."}
+    reasoning = {"type": "reasoning", "id": "synthetic-reasoning", "content": [
+        {"type": "reasoning_text", "text": "Inspect the call chain."},
+    ], "encrypted_content": "synthetic-opaque-state"}
+    items = [user, reasoning, assistant]
+    await store.add_items(items)
+    await store.migrate_legacy_context(allow_history_only=True)
+    snapshot = store.get_context_snapshot_sync()
+    compacted = [{"role": "system", "content": "Compacted model context"}]
+    store.replace_context_items_sync(compacted, expected_version=snapshot["context_version"])
+    data = SessionManager(str(tmp_path)).load_session(store.session_id)
+    sent = []
+    transport = SimpleNamespace(is_connected=True, send_sync=sent.append)
+    io = SimpleNamespace(acp_adapter=SimpleNamespace(transport=transport))
+
+    SlashCommands._send_history_to_ui(SimpleNamespace(io=io), data.items)
+
+    assert len(sent) == 1
+    assert sent[0].method == "ui/loadHistory"
+    assert sent[0].params == {"messages": [
+        user,
+        {"role": "assistant", "content": "Inspect the call chain.", "subtype": "thinking"},
+        assistant,
+    ]}
+    assert data.items == items
+    assert store.get_history_items_sync() == items
+    assert store.get_context_snapshot_sync()["items"] == compacted
+
+
+@pytest.mark.parametrize("role", ["system", "developer"])
+@pytest.mark.parametrize("typed", [False, True])
+@pytest.mark.parametrize("content_list", [False, True])
+@pytest.mark.parametrize("include_tool_metadata", [False, True])
+def test_model_context_roles_are_hidden(role, typed, content_list, include_tool_metadata):
+    content = [{"type": "input_text", "text": "Internal model context"}] if content_list else "Internal model context"
+    hidden = {"role": role, "content": content}
+    if typed:
+        hidden["type"] = "message"
+    user = {"role": "user", "content": "continue the task"}
+    assistant = {"role": "assistant", "content": "I will continue."}
+    items = [user, hidden, assistant]
+    original = copy.deepcopy(items)
+
+    assert format_native_items_for_display(items, include_tool_metadata=include_tool_metadata) == [user, assistant]
+    assert items == original
+
+
+@pytest.mark.parametrize("include_tool_metadata", [False, True])
+def test_session_resume_notice_is_hidden_without_consuming_runtime_state(include_tool_metadata):
+    from siada.services.background_task_state import stage_resume
+    from siada.services.session_runtime_state import empty_state
+
+    state, notice = stage_resume(None, empty_state("synthetic-resume"))
+    items = [{"role": "system", "content": notice}]
+    original_items = copy.deepcopy(items)
+    original_state = copy.deepcopy(state)
+
+    assert notice.startswith("[Session resume notice]")
+    assert not is_hidden_runtime_text(notice)
+    assert format_native_items_for_display(items, include_tool_metadata=include_tool_metadata) == []
+    assert items == original_items
+    assert state == original_state
+    assert state["pending_notifications"] == [notice]
+
+
+@pytest.mark.parametrize("role", ["user", "assistant"])
+@pytest.mark.parametrize("content_list", [False, True])
+def test_conversation_text_quoting_resume_notice_is_preserved(role, content_list):
+    text = "[Session resume notice] resume_id=synthetic-resume\n# Session Resumed\nPlease explain this notice."
+    content = [{"type": "text", "text": text}] if content_list else text
+
+    assert format_native_items_for_display([{"role": role, "content": content}]) == [
+        {"role": role, "content": text},
+    ]
 
 
 @pytest.mark.parametrize("tag", ["system-reminder", "system_reminder"])

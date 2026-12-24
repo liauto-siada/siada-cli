@@ -1,0 +1,1 @@
+Prefer inline visualizations for nontechnical planning, schedules, and explanations, or when interaction materially improves understanding.

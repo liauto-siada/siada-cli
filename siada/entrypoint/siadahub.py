@@ -649,6 +649,7 @@ def _try_restore_session(args, session, io):
     """
     if args.resume is None:
         return None
+    from siada.services.background_task_state import ActiveSessionError
     from siada.support.resume_service import ResumeService
     resume_id = args.resume or 'latest'
     logger.info(f"Restoring session: {resume_id!r}")
@@ -671,7 +672,11 @@ def _try_restore_session(args, session, io):
     result = resume_service.execute(resume_id)
     if result and result[0]:
         session_data, msg = result
-        resume_service.restore_to_running_session(session_data, session)
+        try:
+            resume_service.restore_to_running_session(session_data, session)
+        except ActiveSessionError as exc:
+            io.print_error(str(exc))
+            return False, None
         logger.info(f"Session resumed: {msg}")
         return True, session_data
     else:
@@ -762,6 +767,7 @@ def _run_interactive(args, session, running_config, commands, io, model) -> Opti
             # cmd_resume entirely, so it needs the same push here too.
             commands._push_resumed_goal_state_to_ui(session)
             commands._push_resumed_todo_state_to_ui(session)
+            commands._push_resumed_context_usage_to_ui(session, session_data)
 
 
     # Join login thread before first prompt — user typing takes long enough that
@@ -880,6 +886,8 @@ def _start_agents_init_async():
             _pf._discover_providers()
         except Exception:
             pass
+        from siada.foundation import eval_observer
+        eval_observer.initialize()
 
     global _agents_init_thread
     try:

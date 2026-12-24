@@ -2,10 +2,13 @@
 Path Resolver - Resolves @ command paths to actual file paths.
 """
 
+import asyncio
 import os
-import glob
+import threading
 from pathlib import Path
 from typing import List, Optional, Tuple
+
+from siada.foundation.logging import logger
 
 from .models import ResolverContext, PathResolutionResult
 from .exceptions import (
@@ -14,6 +17,8 @@ from .exceptions import (
     PathIgnoredError,
     InvalidPathError
 )
+
+_GLOB_SEARCH_TIMEOUT_SECONDS = 5.0
 
 
 class PathResolver:
@@ -181,15 +186,15 @@ class PathResolver:
         """
         Try glob search for fuzzy matching.
 
-        The search is done in progressive stages from most specific to less specific
-        to avoid false positives (e.g. ``@test`` matching ``.venv/.../SelfTest``):
+        Matches are ranked from most specific to least specific to avoid false
+        positives (e.g. ``@test`` matching ``.venv/.../SelfTest``):
           1. Exact filename match: ``**/{path_name}``
           2. Filename with any extension: ``**/{path_name}.*``
           3. Prefix match: ``**/{path_name}*`` (only when path_name looks like a
              partial filename, i.e. contains ``/`` or ``.``)
 
-        All matches are filtered through ``should_ignore_file`` so that virtual-env
-        and other non-project paths are excluded.
+        Ignored directories are pruned before traversal, and matches retain the
+        same exact, extension, then prefix priority.
         
         Args:
             path_name: Path name to search for
@@ -205,64 +210,41 @@ class PathResolver:
         # We intentionally do NOT use the overly-broad ``**/*{name}*`` pattern
         # which matches any file whose name merely *contains* the search term
         # (e.g. ``@test`` matching ``Crypto/SelfTest``).
-        glob_patterns = [
-            f"**/{path_name}",      # exact name match
-            f"**/{path_name}.*",    # name with any extension
-        ]
+        glob_patterns = [path_name]
+        # A trailing separator is a directory constraint, not a partial filename.
+        if not path_name.endswith('/'):
+            glob_patterns.append(f"{path_name}.*")
 
         # Only add a prefix-match pattern when the input looks like an
         # intentional partial path (contains path separator or file extension)
-        if '/' in path_name or '.' in path_name:
-            glob_patterns.append(f"**/{path_name}*")
+        if not path_name.endswith('/') and ('/' in path_name or '.' in path_name):
+            glob_patterns.append(f"{path_name}*")
 
-        for glob_pattern in glob_patterns:
-            try:
-                # Use asyncio with a timeout to prevent blocking the event loop
-                # on large directories (e.g. when workspace is the home directory)
-                import asyncio
-                try:
-                    raw_matches = await asyncio.wait_for(
-                        asyncio.get_event_loop().run_in_executor(
-                            None, lambda: list(workspace_path.glob(glob_pattern))
-                        ),
-                        timeout=5.0  # 5 second timeout per glob pattern
-                    )
-                except asyncio.TimeoutError:
-                    on_debug_message(f'Glob search "{glob_pattern}" timed out (5s limit)')
-                    continue
+        stop_event = threading.Event()
+        try:
+            match = await asyncio.wait_for(
+                asyncio.to_thread(self._search_workspace, workspace_path, glob_patterns, stop_event),
+                timeout=_GLOB_SEARCH_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
+            on_debug_message(f'Glob search for {path_name} timed out ({_GLOB_SEARCH_TIMEOUT_SECONDS}s limit)')
+            match = None
+        except Exception as e:
+            on_debug_message(f'Error during glob search for {path_name}: {e}')
+            match = None
+        finally:
+            # Cancelling an asyncio future does not stop its executor thread.
+            stop_event.set()
 
-                # Filter out results in ignored directories (.venv, node_modules, etc.)
-                matches = []
-                for m in raw_matches:
-                    rel = os.path.relpath(str(m.resolve()), str(workspace_path))
-                    should_ignore, _reason = self.should_ignore_file(rel)
-                    if not should_ignore:
-                        matches.append(m)
-
-                if matches:
-                    first_match = matches[0].resolve()
-
-                    # Security check
-                    if not self._is_path_within_workspace(first_match, workspace_path):
-                        raise WorkspaceSecurityError(f"Glob match is outside workspace: {first_match}")
-
-                    relative_path = os.path.relpath(str(first_match), str(workspace_path))
-                    on_debug_message(
-                        f'Glob search ({glob_pattern}) for {path_name} found {first_match}, '
-                        f'using relative path: {relative_path}'
-                    )
-
-                    return PathResolutionResult(
-                        resolved_path=relative_path,
-                        original_path=f"@{path_name}",
-                        resolution_type='glob',
-                        reason=f'Glob search found: {first_match} (first of {len(matches)} matches)'
-                    )
-                else:
-                    on_debug_message(f'Glob search "{glob_pattern}" found no files (after filtering)')
-                    
-            except Exception as e:
-                on_debug_message(f'Error during glob search ({glob_pattern}) for {path_name}: {e}')
+        if match:
+            relative_path = os.path.relpath(str(match), str(workspace_path))
+            on_debug_message(f'Glob search for {path_name} found {match}')
+            return PathResolutionResult(
+                resolved_path=relative_path,
+                original_path=f"@{path_name}",
+                resolution_type='glob',
+                reason=f'Glob search found: {match}'
+            )
         
         return PathResolutionResult(
             resolved_path=None,
@@ -270,6 +252,86 @@ class PathResolver:
             resolution_type='not_found',
             reason='Glob search found no matches'
         )
+
+    def _search_workspace(
+        self, workspace_path: Path, patterns: List[str], stop_event: threading.Event,
+    ) -> Path | None:
+        """Find the highest-priority match without entering ignored directories."""
+        if stop_event.is_set():
+            return None
+        best_match: Path | None = None
+        best_priority = len(patterns)
+        pattern_parts = [Path(pattern).parts for pattern in patterns]
+        directory_only = patterns[0].endswith('/')
+        for root, directories, files in os.walk(workspace_path, followlinks=False):
+            if stop_event.is_set():
+                break
+            root_path = Path(root)
+            directories[:] = [
+                name for name in directories
+                if not self.should_ignore_file(
+                    os.path.relpath(root_path / name, workspace_path) + os.sep
+                )[0]
+            ]
+            for name in directories + files:
+                if stop_event.is_set():
+                    return None
+                candidate = root_path / name
+                for priority, components in enumerate(pattern_parts[:best_priority]):
+                    if not Path(name).match(components[0]):
+                        continue
+                    match = self._match_search_path(
+                        candidate, components[1:], workspace_path, stop_event, directory_only,
+                    )
+                    if match is None:
+                        continue
+                    best_match, best_priority = match, priority
+                    if priority == 0:
+                        return match
+                    break
+            if stop_event.is_set():
+                return None
+        return best_match if not stop_event.is_set() else None
+
+    def _match_search_path(
+        self, candidate: Path, remaining_components: Tuple[str, ...], workspace_path: Path,
+        stop_event: threading.Event, directory_only: bool,
+    ) -> Path | None:
+        """Follow only explicit path components, validating every symlink target."""
+        if stop_event.is_set():
+            return None
+        requires_directory = bool(remaining_components) or directory_only
+        suffix = os.sep if requires_directory else ''
+        relative = os.path.relpath(candidate, workspace_path)
+        if self.should_ignore_file(relative + suffix)[0]:
+            return None
+        try:
+            resolved = candidate.resolve(strict=True)
+            if stop_event.is_set():
+                return None
+            if not self._is_path_within_workspace(resolved, workspace_path):
+                return None
+            resolved_relative = os.path.relpath(resolved, workspace_path)
+            if self.should_ignore_file(resolved_relative + suffix)[0]:
+                return None
+            if requires_directory and not resolved.is_dir():
+                return None
+            if not remaining_components:
+                return resolved
+
+            # Recursive discovery never follows directory symlinks. A bounded,
+            # explicit path tail may follow them after the boundary checks above.
+            for child in candidate.glob(remaining_components[0]):
+                if stop_event.is_set():
+                    return None
+                match = self._match_search_path(
+                    child, remaining_components[1:], workspace_path, stop_event, directory_only,
+                )
+                if match is not None:
+                    return match
+        except (OSError, RuntimeError) as error:
+            logger.debug(f'Skipping unresolvable @ search candidate {candidate}: {error}')
+        return None
     
     def _is_path_safe(self, path_name: str) -> bool:
         """
@@ -360,8 +422,9 @@ class PathResolver:
             '.eggs',
         ]
         
+        normalized_path = file_path.replace('\\', '/')
         for pattern in ignore_patterns:
-            if pattern in file_path:
+            if pattern in normalized_path:
                 return True, f"Matches ignore pattern: {pattern}"
         
         return False, None

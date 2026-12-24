@@ -65,15 +65,17 @@ async def test_unified_compaction_reload_and_checkpoint_replay_signed_text_and_t
                 history.append({"type": "function_call_output", "call_id": item["call_id"], "output": f"result {step}: " + "x" * 200})
     original = copy.deepcopy(history)
     config = SimpleNamespace(model_name="gemini-3.5-flash", provider=_provider_name, context_window=100_000)
-    strategy = strategy_type()
+    # The history is deliberately small; force replacement while retaining the last tool group.
+    strategy = strategy_type(recent_tokens=1)
     summary = AsyncMock(return_value="<context>Continue the original task.</context>")
     monkeypatch.setattr(strategy, "call_llm_to_compact", summary)
-    plain_strategy = strategy_type()
+    plain_strategy = strategy_type(recent_tokens=1)
     monkeypatch.setattr(plain_strategy, "call_llm_to_compact", AsyncMock(return_value=summary.return_value))
     expected = await plain_strategy.compact(config, without_provider_metadata(history))
     compacted = await strategy.compact(config, history)
     assert compacted.compacted and expected.compacted
-    assert without_provider_metadata(compacted.messages) == expected.messages
+    assert compacted.messages[:2] == expected.messages[:2]
+    assert without_provider_metadata(compacted.messages) == without_provider_metadata(expected.messages)
     assert len(compacted.messages) < len(history)
     assert history == original
     for item in compacted.messages:
@@ -103,13 +105,15 @@ async def test_unified_compaction_reload_and_checkpoint_replay_signed_text_and_t
         groups = expected_groups.setdefault(payload["response_group_id"], {})
         for record in payload["parts"]:
             groups.setdefault(record["content_index"], {})[record["part_index"]] = record["part"]
+    assert expected_groups
     expected_contents = [
         {"role": "model", "parts": [parts[index] for _content_index, parts in sorted(groups.items()) for index in sorted(parts)]}
         for groups in expected_groups.values()
     ]
     expected_wire = [types.Content.model_validate(content).model_dump(mode="json", by_alias=True, exclude_none=True)
                      for content in expected_contents]
-    assert [content for content in body["contents"] if content["role"] == "model"] == expected_wire
+    acknowledgement = {"role": "model", "parts": [{"text": strategy.checkpoint_text(restored[1])}]}
+    assert [content for content in body["contents"] if content["role"] == "model"] == [acknowledgement, *expected_wire]
     for content in body["contents"]:
         calls = [part for part in content["parts"] if "functionCall" in part]
         if calls:

@@ -5,9 +5,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from agents import Agent, RunConfig, RunContextWrapper
+from agents import Agent, ModelResponse, RunConfig, RunContextWrapper
 from agents.run_config import CallModelData, ModelInputData
+from agents.usage import Usage
 
+from siada.agent_hub.coder.prompt.compact_prompt import resolve_compaction_prompt
 from siada.agent_hub.context_filter import compaction_strategy
 from siada.config.config_loader import LLMConfig, SubAgentConfig
 from siada.foundation.code_agent_context import CodeAgentContext
@@ -24,6 +26,17 @@ from tests.tools.agent.test_sub_agent_compaction_e2e import _ScriptedModel, _tex
 
 
 subtask = importlib.import_module("siada.tools.agent.run_subtask")
+
+
+@pytest.fixture(autouse=True)
+def small_retention_budget(monkeypatch):
+    from siada.agent_hub.context_filter import recent_history
+
+    original = recent_history.retention_budget
+    monkeypatch.setattr(
+        recent_history, "retention_budget",
+        lambda window, overhead=0, configured=None: original(window, overhead, configured=1),
+    )
 
 
 def _named_model(name, form):
@@ -52,6 +65,7 @@ def default_route(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stale_prompt", [None, "generic", "gpt"])
 @pytest.mark.parametrize(
     (
         "parent_model",
@@ -98,6 +112,10 @@ def default_route(monkeypatch):
             "gpt-6-luna", None, None, "kivy-kimi-k3", "alternate",
             True, False, None, None, True, id="explicit-run-config",
         ),
+        pytest.param(
+            "kivy-kimi-k3", None, None, "kivy-kimi-k3", "default",
+            True, False, None, "gpt-6-luna", False, id="gpt-summary-override-keeps-active-prompt",
+        ),
     ],
 )
 async def test_subtask_compaction_uses_selected_model(
@@ -113,6 +131,7 @@ async def test_subtask_compaction_uses_selected_model(
     initial_window,
     compact_model,
     explicit_run_config,
+    stale_prompt,
 ):
     parent = ModelRunConfig(parent_model)
     parent.provider = "default"
@@ -123,6 +142,8 @@ async def test_subtask_compaction_uses_selected_model(
     session.siada_config = MagicMock()
     session.siada_config.llm_config = parent
     session.siada_config.tracing_disabled = True
+    # Legacy settings must not override the selected child model's defaults.
+    session.siada_config.compaction_prompt = stale_prompt
     context = CodeAgentContext(root_dir=str(tmp_path), session=session)
     sub_llm = (
         LLMConfig(model=configured_model, provider="alternate")
@@ -149,13 +170,13 @@ async def test_subtask_compaction_uses_selected_model(
         monkeypatch.setenv("SIADA_COMPACT_MODEL", compact_model)
     else:
         monkeypatch.delenv("SIADA_COMPACT_MODEL", raising=False)
-    monkeypatch.setattr(compaction, "calculate_tokens", lambda *args, **kwargs: 500_000)
+    monkeypatch.setattr(compaction, "calculate_tokens", lambda model, items, **kwargs: 500_000 if isinstance(items, list) else 100)
     monkeypatch.setattr(compaction_strategy, "calculate_tokens", lambda *args, **kwargs: 100)
-    completion = AsyncMock(return_value=object())
+    completion = AsyncMock(return_value=ModelResponse(
+        output=[_text("<context>summary</context>")],
+        usage=Usage(), response_id="synthetic-summary",
+    ))
     monkeypatch.setattr(compaction_strategy, "one_shot_completion", completion)
-    monkeypatch.setattr(
-        compaction_strategy, "extract_response_text", lambda _: "<context>summary</context>"
-    )
 
     history = [{"role": "user", "content": f"synthetic message {i}"} for i in range(8)]
     observed = {}
@@ -213,6 +234,8 @@ async def test_subtask_compaction_uses_selected_model(
         completion.assert_awaited_once()
         assert completion.await_args.kwargs["model"] == (compact_model or expected_model)
         assert completion.await_args.kwargs["provider"] == expected_provider
+        prompt_variant = resolve_compaction_prompt(None, expected_model)
+        assert ("CONTEXT CHECKPOINT COMPACTION" in completion.await_args.args[0][-1]["content"]) is (prompt_variant == "gpt")
         if compact_model:
             assert (expected_provider, compact_model) in counting_routes
         assert any("summary" in str(item.get("content", "")) for item in observed["input"])
@@ -289,7 +312,7 @@ async def test_explicit_model_accepts_provider_normalized_name(
     )
 
     assert result == "done"
-    assert observed == ["anthropic/claude-sonnet-5"]
+    assert observed == ["anthropic/claude-sonnet-5"] * 2
 
 
 @pytest.mark.asyncio
@@ -491,13 +514,13 @@ async def test_real_runner_compacts_using_explicit_model_configuration(
     selected = ModelWrapper(model) if wrapped else model
     monkeypatch.setattr("siada.tools.agent.sub_agent_notifier._send_notification", lambda *args: None)
     monkeypatch.delenv("SIADA_COMPACT_MODEL", raising=False)
-    monkeypatch.setattr(compaction, "calculate_tokens", lambda *args, **kwargs: 500_000)
+    monkeypatch.setattr(compaction, "calculate_tokens", lambda model, items, **kwargs: 500_000 if isinstance(items, list) else 100)
     monkeypatch.setattr(compaction_strategy, "calculate_tokens", lambda *args, **kwargs: 100)
-    completion = AsyncMock(return_value=object())
+    completion = AsyncMock(return_value=ModelResponse(
+        output=[_text("<context>synthetic summary</context>")],
+        usage=Usage(), response_id="synthetic-summary",
+    ))
     monkeypatch.setattr(compaction_strategy, "one_shot_completion", completion)
-    monkeypatch.setattr(
-        compaction_strategy, "extract_response_text", lambda _: "<context>synthetic summary</context>"
-    )
 
     assert await subtask.run_subtask_impl(
         "Synthetic task",
@@ -561,13 +584,13 @@ async def test_real_runner_uses_selected_model_for_fork_compaction(tmp_path, mon
 
     monkeypatch.setattr(sub_agent_run_config, "get_provider", get_provider)
     monkeypatch.setattr(provider_factory, "get_provider", get_provider)
-    monkeypatch.setattr(compaction, "calculate_tokens", lambda *args, **kwargs: 500_000)
+    monkeypatch.setattr(compaction, "calculate_tokens", lambda model, items, **kwargs: 500_000 if isinstance(items, list) else 100)
     monkeypatch.setattr(compaction_strategy, "calculate_tokens", lambda *args, **kwargs: 100)
-    completion = AsyncMock(return_value=object())
+    completion = AsyncMock(return_value=ModelResponse(
+        output=[_text("<context>synthetic summary</context>")],
+        usage=Usage(), response_id="synthetic-summary",
+    ))
     monkeypatch.setattr(compaction_strategy, "one_shot_completion", completion)
-    monkeypatch.setattr(
-        compaction_strategy, "extract_response_text", lambda _: "<context>synthetic summary</context>"
-    )
 
     result = await subtask.run_subtask_impl(
         "Synthetic task", agent_context=context, fork=True, run_ctx=run_ctx

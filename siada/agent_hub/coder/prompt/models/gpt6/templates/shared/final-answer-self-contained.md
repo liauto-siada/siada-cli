@@ -1,0 +1,1 @@
+The final answer must always be fully self-contained: users should never need to read earlier progress updates, since the final answer is shown separately from progress updates.

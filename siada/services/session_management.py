@@ -542,6 +542,8 @@ class SessionManager:
         try:
             import shutil
             shutil.rmtree(session_dir)
+            from siada.foundation import eval_observer
+            eval_observer.close_session(session_id)
             logger.info(f"Deleted session: {session_id}")
         except Exception as e:
             logger.error(f"Failed to delete session {session_id}: {e}")

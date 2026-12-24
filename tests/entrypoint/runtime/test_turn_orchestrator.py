@@ -27,6 +27,7 @@ class _FakeStreamResult:
     def __init__(self, events: list[Any]):
         self._events = events
         self.stream_started = False
+        self.final_output = "done"
 
     async def stream_events(self):
         self.stream_started = True
@@ -99,7 +100,7 @@ async def test_run_agent_turn_forwards_optional_kwargs(monkeypatch):
     orchestrator = TurnOrchestrator()
     mcp_servers = [SimpleNamespace(name="browser")]
     async for _ in orchestrator.run_agent_turn(
-        session=SimpleNamespace(), user_input="x", agent_name="coder",
+        session=SimpleNamespace(session_id="s2"), user_input="x", agent_name="coder",
         workspace="/tmp/w", extra_mcp_servers=mcp_servers,
         runtime_source="lark_controller",
     ):
@@ -125,7 +126,7 @@ async def test_run_agent_turn_propagates_run_agent_errors(monkeypatch):
     orchestrator = TurnOrchestrator()
     with pytest.raises(RuntimeError, match="provider down"):
         async for _ in orchestrator.run_agent_turn(
-            session=SimpleNamespace(), user_input="x",
+            session=SimpleNamespace(session_id="s3"), user_input="x",
             agent_name="coder", workspace="/tmp/w",
         ):
             pass

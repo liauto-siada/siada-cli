@@ -6,10 +6,10 @@ turn after turn without adapting to new information. This processor
 periodically injects a lightweight reminder into the LLM input nudging the
 model to vary its approach instead of repeating itself unchanged.
 
-Currently scoped to the deepseek-v4-flash family —
-these are the sole models observed to exhibit this behaviour in practice.
-Other models are left untouched to avoid polluting their context with an
-irrelevant reminder.
+Scoped to the deepseek-v4-flash family (kivy / baidu gateways) for legacy
+non-coding agents. The main coding agent uses RepeatedToolReminderProcessor
+instead, so periodic and event-triggered reminders do not accumulate together.
+Uncommitted legacy reminders remain replayable after this cutover.
 """
 
 from typing import Any, Optional
@@ -46,9 +46,11 @@ _TARGET_MODELS = {
 _REMINDER_INTERVAL = 10
 
 _REMINDER_TEXT = (
+    "<system-reminder>\n"
     "Do not repeat the same action unchanged. Vary the tool arguments or "
     "method, inspect the latest result, or ask the user for the missing "
-    "information and avoid repeating the same output."
+    "information and avoid repeating the same output.\n"
+    "</system-reminder>"
 )
 class ModelHallucinationSuppressionProcessor(AgentHooks):
     """Periodically nudge the target model to avoid repeating itself."""
@@ -74,6 +76,10 @@ class ModelHallucinationSuppressionProcessor(AgentHooks):
             ):
                 return
             if self._current_model_name(context) not in _TARGET_MODELS:
+                return
+            if getattr(agent, "name", None) == "CodeGenAgent" and not getattr(context.context, "is_subagent", False):
+                # Replay above retains legacy reminders until admission commits them.
+                # New main-agent reminders belong to the shared event-based detector.
                 return
             if not isinstance(input_items, list):
                 return

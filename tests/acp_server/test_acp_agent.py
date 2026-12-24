@@ -196,6 +196,25 @@ def test_new_session_omits_config_options_without_model_hooks():
     assert session.config_options is None
 
 
+def test_refresh_model_options_keeps_existing_session_and_selection():
+    models = ["model-a", "model-b"]
+
+    def refresh():
+        models[:] = ["model-a", "model-c"]
+
+    agent = SiadaAcpAgent(
+        turn_runner=lambda _session_id, _text: [],
+        model_lister=lambda: models,
+        model_getter=lambda _session_id: "model-a",
+        model_refresher=refresh,
+    )
+    session = asyncio.run(agent.new_session(cwd="/tmp"))
+    reply = asyncio.run(agent.ext_method("session/model_options", {"sessionId": session.session_id}))
+    option = reply["configOptions"][0]
+    assert option["currentValue"] == "model-a"
+    assert [model["value"] for model in option["options"]] == ["model-a", "model-c"]
+
+
 def test_set_config_option_switches_model_and_reports_new_current_value():
     set_calls = []
     agent = SiadaAcpAgent(
@@ -292,3 +311,109 @@ def test_prompt_failure_without_a_message_reports_the_exception_type():
         assert str(error) == "_NoMessageError"
     else:
         raise AssertionError("prompt() should have failed")
+
+
+def test_command_request_id_accepts_only_client_correlation_strings():
+    from siada.acp_server.acp_agent import _command_request_id
+
+    assert _command_request_id({"siadaLog": {"requestId": "rid"}}) == "rid"
+    assert _command_request_id({"_meta": {"siadaLog": {"requestId": "rid"}}}) == "rid"
+    assert _command_request_id({"meta": {"siadaLog": {"requestId": "rid"}}}) == "rid"
+    assert _command_request_id({}) is None
+    assert _command_request_id({"siadaLog": {"requestId": ""}}) is None
+    assert _command_request_id({"siadaLog": {"requestId": 1}}) is None
+    assert _command_request_id({"siadaLog": {"requestId": "x" * 129}}) is None
+    assert _command_request_id({"siadaLog": "rid"}) is None
+
+
+class _ExtensionRecordingClient:
+    def __init__(self):
+        self.updates: list[tuple[str, object]] = []
+        self.notifications: list[tuple[str, dict]] = []
+
+    async def session_update(self, session_id, update):
+        self.updates.append((session_id, update))
+
+    async def ext_notification(self, method, params):
+        self.notifications.append((method, params))
+
+
+def _run_prompt_against_extension_client(agent, *, text: str, request_id: str | None):
+    async def run():
+        agent_sock, client_sock = socket.socketpair()
+        agent_read, agent_write = await asyncio.open_connection(sock=agent_sock)
+        client_read, client_write = await asyncio.open_connection(sock=client_sock)
+        connection = AgentSideConnection(agent, agent_write, agent_read, listening=False)
+        listener = asyncio.create_task(connection.listen())
+        client = _ExtensionRecordingClient()
+        connection_client = ClientSideConnection(client, client_write, client_read)
+        try:
+            await connection_client.initialize(protocol_version=1)
+            await connection_client.prompt(
+                session_id="diff-session",
+                prompt=[TextContentBlock(type="text", text=text)],
+                **({"_meta": {"siadaLog": {"requestId": request_id}}} if request_id else {}),
+            )
+            return client
+        finally:
+            await connection.close()
+            client_write.close()
+            await asyncio.wait_for(listener, timeout=5)
+
+    return asyncio.run(run())
+
+
+def test_diff_command_result_round_trips_as_an_extension_notification(tmp_path, monkeypatch):
+    """The TUI's diff view consumes ui/commandResult, never an agent message."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from siada.acp_server.runtime import AcpRuntimeSession, SiadaTurnRunner, is_slash_command
+    from siada.services import workspace_diff
+    from siada.services.workspace_diff import WorkspaceCommit, WorkspaceDiffFile
+    from siada.support.slash_commands import SlashCommands
+
+    runner = SiadaTurnRunner(agent_name="test-agent")
+    current = SimpleNamespace(siada_config=SimpleNamespace(workspace=str(tmp_path), io=Mock()))
+    runner._sessions["diff-session"] = AcpRuntimeSession(str(tmp_path), current)
+    runner._slash_commands["diff-session"] = SlashCommands.__new__(SlashCommands)
+
+    async def read(*_args):
+        return "diff --git a/a.txt b/a.txt\n+new"
+
+    async def summary(*_args):
+        return [WorkspaceDiffFile("a.txt", "M", 1, 0, False)]
+
+    async def history(*_args, **_kwargs):
+        return [WorkspaceCommit(
+            "b" * 40, "b" * 7, (), "Lin", 1_690_000_000, "Initial import", "",
+        )]
+
+    monkeypatch.setattr(workspace_diff, "get_workspace_diff_summary", summary)
+    monkeypatch.setattr(workspace_diff, "get_workspace_diff", read)
+    monkeypatch.setattr(workspace_diff, "get_commit_history", history)
+    agent = SiadaAcpAgent(
+        turn_runner=lambda _session_id, _text: [],
+        command_matcher=is_slash_command,
+        command_runner=runner.run_slash_command,
+        connection_setter=runner.set_connection,
+    )
+
+    client = _run_prompt_against_extension_client(
+        agent, text="/diff", request_id="rid-wire",
+    )
+
+    assert client.updates == []
+    assert [method for method, _ in client.notifications] == ["ui/commandResult"]
+    params = client.notifications[0][1]
+    assert params["requestId"] == "rid-wire"
+    assert params["command"] == "diff"
+    assert params["content"] == "diff --git a/a.txt b/a.txt\n+new"
+    assert params["files"] == [{
+        "path": "a.txt", "status": "M", "additions": 1, "deletions": 0, "binary": False,
+    }]
+    assert params["commits"] == [{
+        "hash": "b" * 40, "shortHash": "b" * 7, "parents": [], "author": "Lin",
+        "authorTime": 1_690_000_000, "subject": "Initial import", "refs": "",
+    }]
+    assert params["error"] is False

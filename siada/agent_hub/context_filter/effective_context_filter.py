@@ -7,11 +7,12 @@ captures TaskMessageState or writes a legacy snapshot.
 from __future__ import annotations
 
 import copy
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from siada.foundation.logging import logger
 from .api_message_transfer_filter import ApiMessageTransferFilter
-from .compaction_strategy import CompactionError
+from .basic_compaction import BasicCompactionStats
 from .malformed_tool_call_filter import MalformedToolCallFilter
 from .tool_output_offload import ToolOutputOffloadFilter
 from .request_token_estimator import estimate_request_tokens
@@ -22,7 +23,9 @@ if TYPE_CHECKING:
     from siada.foundation.code_agent_context import CodeAgentContext
 
 
-async def effective_context_filter(data: CallModelData[CodeAgentContext]) -> ModelInputData:
+async def effective_context_filter(
+    data: CallModelData[CodeAgentContext], *, on_basic_compaction: Callable[[BasicCompactionStats], None] | None = None,
+) -> ModelInputData:
     """Repair and compact authoritative input without falling back to SDK history."""
     model_data = data.model_data
     context = data.context
@@ -74,35 +77,16 @@ async def effective_context_filter(data: CallModelData[CodeAgentContext]) -> Mod
         logger.warning("Pre-compaction memory update failed: %s", error)
 
     original = model_data.input
-    try:
-        compacted = await transfer._try_compact_real_api_messages(
-            context=context, real_api_messages=copy.deepcopy(original),
-            tokens_count=tokens_count, model_config=context.model_run_config,
-            instructions=model_data.instructions, tools=tools,
-        )
-    except CompactionError as error:
-        logger.warning(
-            "[CTX-COMPACT][filter] session=%s action=retain_authoritative_context error_type=%s",
-            context.session_id, type(error).__name__,
-        )
-        return model_data
-    model_data.input = compacted
-    if compacted != original:
+    compacted, instructions, basic_stats = await transfer.compact_with_fallback(
+        context, data.agent, original, tokens_count, model_data.instructions, tools=tools,
+    )
+    if compacted is not original:
+        model_data.instructions = instructions
         logger.info(
             "[CTX-COMPACT][filter] session=%s stage=prepared before_items=%d after_items=%d",
             context.session_id, len(original), len(compacted),
         )
-        if context.memory_store is not None:
-            try:
-                context.memory_store.load_from_disk()
-            except Exception as error:
-                logger.warning("Memory snapshot refresh failed: %s", error)
-        try:
-            from siada.services.memory.combined_memory import build_combined_memory
-
-            context.combined_memory = build_combined_memory(
-                context.root_dir, context.memory_store, context.holographic_provider,
-            )
-        except Exception as error:
-            logger.warning("Combined memory refresh failed: %s", error)
+    if basic_stats is not None and on_basic_compaction is not None:
+        on_basic_compaction(basic_stats)
+    model_data.input = compacted
     return model_data

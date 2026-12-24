@@ -53,6 +53,21 @@ def _make_session(session_id="sess-1", workspace="/ws"):
     )
 
 
+def _make_context(session_id, root_dir="/tmp"):
+    """Parent agent context whose session mirrors a real RunningSession.
+
+    ``subagent_async`` reads ``session.state.openai_session`` on its launch
+    and result persistence paths. Leaving ``state.openai_session`` as None
+    keeps those writes in memory (the shape of a session with no
+    FileSession), which is what these TurnPolicy tests assert on.
+    """
+    ctx = CodeAgentContext(root_dir=root_dir)
+    ctx.session = SimpleNamespace(
+        session_id=session_id, state=SimpleNamespace(openai_session=None),
+    )
+    return ctx
+
+
 @pytest.mark.asyncio
 class TestMaybeAwaitBackgroundSubtaskSummary:
     async def test_skips_non_conversation_turns(self):
@@ -100,14 +115,18 @@ class TestMaybeAwaitBackgroundSubtaskSummary:
             out = await ctrl._maybe_await_background_subtask_summary(turn, session, result)
         assert out is result
 
-    async def test_task_finishes_within_grace_period_injects_switch_event(self):
+    async def test_task_finishes_within_grace_period_injects_switch_event(self, tmp_path):
         ctrl = _make_controller()
         turn = _make_turn()
         session_id = "sess-finishes-in-time"
         session = _make_session(session_id=session_id)
 
-        ctx = CodeAgentContext(root_dir="/tmp")
-        ctx.session = SimpleNamespace(session_id=session_id)
+        session.openai_session = FileSession(session_id=session_id, sessions_dir=tmp_path)
+        session.state = SimpleNamespace(openai_session=session.openai_session)
+        ctx = CodeAgentContext(root_dir=str(tmp_path))
+        ctx.session = session
+        ctx.bound_session_id = session_id
+        session.state.agent_context = ctx
 
         async def _fake_subagent_run():
             await asyncio.sleep(0.05)
@@ -139,12 +158,15 @@ class TestMaybeAwaitBackgroundSubtaskSummary:
         session = _make_session(session_id=session_id)
         file_session = FileSession(session_id=session_id, sessions_dir=tmp_path)
         session.openai_session = file_session
+        session.state = SimpleNamespace(openai_session=file_session)
         goal = Goal.create("bounded goal")
         goal.consecutive_failures = GOAL_MAX_TURNS - 1
         goal_storage.save_goal(file_session.session_folder, goal)
 
         ctx = CodeAgentContext(root_dir=str(tmp_path))
-        ctx.session = SimpleNamespace(session_id=session_id)
+        ctx.session = session
+        ctx.bound_session_id = session_id
+        session.state.agent_context = ctx
         ctx.goal = goal
 
         async def _fake_subagent_run():
@@ -200,8 +222,7 @@ class TestMaybeAwaitBackgroundSubtaskSummary:
         session_id = "sess-still-running"
         session = _make_session(session_id=session_id)
 
-        ctx = CodeAgentContext(root_dir="/tmp")
-        ctx.session = SimpleNamespace(session_id=session_id)
+        ctx = _make_context(session_id)
         stop = asyncio.Event()
 
         async def _fake_subagent_run():

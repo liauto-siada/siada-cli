@@ -8,10 +8,13 @@ transport (Li proxy / plain OpenAI endpoint) the request goes through.
 from __future__ import annotations
 
 import os
+from collections.abc import Iterable, Iterator
 from typing import Any
 
 from agents.models.fake_id import FAKE_RESPONSES_ID
 from openai.types.responses.response_reasoning_item import Summary as ReasoningSummary
+
+from siada.support.chat_compat_items import to_chat_compatible_item
 
 
 _PLACEHOLDER_SUMMARY = [{"type": "summary_text", "text": " "}]
@@ -76,6 +79,34 @@ _PROVIDER_SPECIFIC_FIELDS: frozenset[str] = frozenset({
 })
 
 
+def project_gemini_replay_items(items: Iterable[Any]) -> Iterator[Any]:
+    """Project native Gemini history into portable Responses input without editing it."""
+    for item in items:
+        provider_data = item.get("provider_data") if isinstance(item, dict) else None
+        if not isinstance(provider_data, dict) or "gemini" not in provider_data:
+            yield item
+            continue
+
+        kind = item.get("type")
+        if kind == "reasoning":
+            # Gemini reasoning and signatures cannot reconstruct Responses state.
+            continue
+        if kind == "message" and item.get("role") == "assistant":
+            # Removing the Gemini-local id alone leaves output_text in an input message.
+            message = to_chat_compatible_item({
+                "type": "message", "role": "assistant", "content": item.get("content"),
+            })
+            text = message["content"]
+            if isinstance(text, str) and text:
+                yield message
+        elif kind == "function_call":
+            yield {key: item[key] for key in ("type", "call_id", "name", "arguments")}
+        elif kind == "function_call_output":
+            yield {key: item[key] for key in ("type", "call_id", "output")}
+        else:
+            yield item
+
+
 def sanitize_input_reasoning_items(
     input: str | list[Any],
 ) -> str | list[Any]:
@@ -103,14 +134,16 @@ def sanitize_input_reasoning_items(
 
     So this function:
 
-    * Replays items that came from ``response.output`` verbatim — ``message`` /
+    * Replays native Responses output verbatim — ``message`` /
       ``function_call`` / ``function_call_output`` / ``reasoning`` and the
       native tool-call items — keeping ``id``, ``status`` and
       ``encrypted_content``.  ``call_id`` is obviously preserved: it is how a
-      call and its output are paired.  The one exception is a placeholder
-      ``id`` (see below), which is not a store pointer.
-    * Drops ``provider_data`` from every dict item — it is a LiteLLM-only field
-      that the OpenAI spec rejects with a 400 ``Unknown parameter``.
+      call and its output are paired.
+    * Projects native Gemini output identified by ``provider_data.gemini``.
+      Its local ids are not store pointers. Visible text and tool exchanges
+      remain, but provider-specific reasoning state is not replayed.
+    * Drops ``provider_data`` from every dict item — it is not a Responses
+      input field and is rejected with a 400 ``Unknown parameter``.
     * Drops placeholder ``id`` values (``__fake_id__``, minted by the SDK's
       Chat Completions converters) from every dict item.  They are never store
       pointers, and the Responses API validates the id prefix against the item
@@ -172,7 +205,7 @@ def sanitize_input_reasoning_items(
         "custom_tool_call_output",
     }
 
-    for item in input:
+    for item in project_gemini_replay_items(input):
         if not isinstance(item, dict):
             sanitized.append(item)
             continue

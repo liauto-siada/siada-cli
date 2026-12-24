@@ -676,22 +676,26 @@ def _launch_ui(workspace: str, args) -> int:
 def main():
     """Main entry point for siada-cli command."""
     option_args = _cli_args_before_separator()
-    if "--browser-login" in option_args:
-        remove_console_handler()
-        from siada.entrypoint.browser_login import main as browser_login_main
-        return browser_login_main(reconfigure="--reconfigure" in option_args)
-    if "--browser-check" in option_args:
-        remove_console_handler()
-        from siada.entrypoint.browser_check import main as browser_check_main
-        return browser_check_main()
     # A version query must not perform setup or restart background services.
-    if "--version" in _cli_args_before_separator():
+    if "--version" in option_args:
         from siada import __version__
 
         print(f"siada-cli {__version__}")
         return 0
 
-    if "--acp" in _cli_args_before_separator():
+    # Browser protocol subprocesses must not start the terminal UI or setup.
+    if "--browser-login" in option_args:
+        remove_console_handler()
+        from siada.entrypoint.browser_login import main as browser_login_main
+
+        return browser_login_main(reconfigure="--reconfigure" in option_args)
+    if "--browser-check" in option_args:
+        remove_console_handler()
+        from siada.entrypoint.browser_check import main as browser_check_main
+
+        return browser_check_main()
+
+    if "--acp" in option_args:
         from siada.acp_server.main import main as acp_server_main
         acp_server_main()
         return 0
@@ -699,7 +703,7 @@ def main():
         _parse_args(None)
 
     backend_only = _BACKEND_ONLY_ARGS.intersection(
-        arg.partition("=")[0] for arg in _cli_args_before_separator()
+        arg.partition("=")[0] for arg in option_args
     )
 
     # Fail fast when the launch directory has been deleted: every later
