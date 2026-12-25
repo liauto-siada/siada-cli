@@ -17,7 +17,9 @@ import { useApp, useStdin } from '@jrichman/ink';
 import { logger } from '../utils/logger.js';
 import { getTerminalInput } from '../services/windowsConsole.js';
 import { createJediTermWheelFilter, isJediTerm, type DisposableKeypressHandler } from '../utils/jediTermWheel.js';
+import { SGR_HOVER, SGR_MOUSE_MODIFIERS, SGR_MOUSE_REGEX } from '../utils/terminalMouse.js';
 import { writeToStdout } from '../utils/stdio.js';
+import { isOrcaTerminal } from '../utils/terminalDetector.js';
 import { handleProgramStatusDA1, handleProgramStatusResponse, startProgramStatusProbe } from '../utils/programStatus.js';
 
 // Timeouts for buffering sequences
@@ -34,7 +36,6 @@ const FOCUS_IN = '\x1b[I';
 const FOCUS_OUT = '\x1b[O';
 
 // Mouse event detection
-const SGR_MOUSE_REGEX = /^\x1b\[<(\d+);(\d+);(\d+)([mM])/;
 const X11_MOUSE_REGEX = /^\x1b\[M([\s\S]{3})/;
 
 /**
@@ -233,6 +234,9 @@ const KITTY_PROTOCOL_TERMINALS = new Set([
  * terminals on the allowlist.
  */
 function isKittyProtocolEnabled(): boolean {
+  // Orca can send text and Enter together. CSI-u keeps Shift+Enter unambiguous.
+  if (isOrcaTerminal()) return true;
+
   const term = process.env.TERM;
   const termProgram = process.env.TERM_PROGRAM;
 
@@ -284,16 +288,17 @@ function parseMouseEvent(sequence: string): boolean {
 function nonKeyboardEventFilter(
   keypressHandler: KeypressHandler,
 ): KeypressHandler {
+  let leftPressed = false;
   return (key: Key) => {
     const mouseMatch = SGR_MOUSE_REGEX.exec(key.sequence);
     if (mouseMatch) {
       const button = parseInt(mouseMatch[1], 10);
       // Reworked JediTerm omits the motion bit on no-button mouse movement.
       // Restrict normalization to its identity; button 3 is ambiguous elsewhere.
-      const jediTermHover = (button & ~28) === 3 && mouseMatch[4] === 'M' &&
+      const jediTermHover = (button & ~SGR_MOUSE_MODIFIERS) === 3 && mouseMatch[4] === 'M' &&
         isJediTerm();
       const normalizedButton = jediTermHover ? button | 32 : button;
-      const baseButton = normalizedButton & ~28;
+      const baseButton = normalizedButton & ~SGR_MOUSE_MODIFIERS;
       const mouseKey = {
         ...key, shift: Boolean(button & 4), alt: Boolean(button & 8),
         ctrl: Boolean(button & 16), insertable: false,
@@ -302,18 +307,23 @@ function nonKeyboardEventFilter(
           : key.sequence,
       };
       if ((baseButton & 32) && !(baseButton & 64) && mouseMatch[4] === 'M') {
+        // A mouse-up can be lost when the pointer leaves the terminal. A
+        // no-button report ends the press without synthesizing a click.
+        if (baseButton === SGR_HOVER) leftPressed = false;
         keypressHandler({ ...mouseKey, name: 'mousemove' });
       } else if (baseButton === 64) {
         keypressHandler({ ...mouseKey, name: 'wheelup' });
       } else if (baseButton === 65) {
         keypressHandler({ ...mouseKey, name: 'wheeldown' });
       } else if (baseButton === 0 && mouseMatch[4] === 'M') {
+        leftPressed = true;
         keypressHandler({ ...mouseKey, name: 'mouseclick' });
       } else if (baseButton === 1 && mouseMatch[4] === 'M') {
         keypressHandler({ ...mouseKey, name: 'mousemiddle' });
       } else if (baseButton === 2 && mouseMatch[4] === 'M') {
         keypressHandler({ ...mouseKey, name: 'mouseright' });
-      } else if (baseButton === 0 && mouseMatch[4] === 'm') {
+      } else if (baseButton === 0 && mouseMatch[4] === 'm' && leftPressed) {
+        leftPressed = false;
         keypressHandler({ ...mouseKey, name: 'mouserelease' });
       }
       // Middle/right releases never activate a control or paste a second time.

@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from siada.provider import local_tokenizer
+
 from siada.provider.gemini.converter import function_declarations, project_history_instruction
 from siada.provider.gemini.replay import decode_replay
 
@@ -15,6 +17,7 @@ def estimate_input_tokens(
 ) -> int:
     texts: list[str] = []
     media_blocks = 0
+    source = f"google-genai:tiktoken:{local_tokenizer.encoding_name(model_name)}"
 
     def measure(value: Any) -> int:
         nonlocal media_blocks
@@ -55,12 +58,13 @@ def estimate_input_tokens(
     if texts:
         combined = "\n".join(texts) if len(texts) > 1 else texts[0]
         try:
-            import litellm
-
-            count += int(litellm.token_counter(model=model_name, text=combined))
+            count += local_tokenizer.count_text(model_name, combined)
         except Exception:
             count += max(1, len(combined) // 4)
-    if diagnostics is not None and media_blocks:
-        # Native file/inline data can also be non-image media.
-        diagnostics.update(native_media_tokens=media_blocks * _MEDIA_TOKENS, image_estimator="gemini:media_reserve")
+            source = "google-genai:char_fallback:text/4"
+    if diagnostics is not None:
+        diagnostics["tokenizer_source"] = source
+        if media_blocks:
+            # Native file/inline data can also be non-image media.
+            diagnostics.update(native_media_tokens=media_blocks * _MEDIA_TOKENS, image_estimator="gemini:media_reserve")
     return count

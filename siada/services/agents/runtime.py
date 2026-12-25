@@ -15,6 +15,7 @@ module never imports from ``siada.tools`` so the layering stays
 services → (tools consume services).
 """
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -177,13 +178,13 @@ def resolve_effort_for_model(
 
 
 def _global_connected_servers() -> dict:
-    """Name → connected MCPServer, from the global MCP manager (best-effort)."""
+    """Custom agents reuse only locally configured MCP connections."""
     try:
         from siada.services.mcp.manager_service import _mcp_manager_service
 
         return {
             server.name: server
-            for server in (_mcp_manager_service.get_mcp_servers_for_agent() or [])
+            for server in _mcp_manager_service.get_mcp_servers_for_agent(include_orca=False)
         }
     except Exception as e:  # noqa: BLE001 - MCP is optional
         logger.debug("[user-agent] global MCP lookup unavailable: %s", e)
@@ -293,7 +294,25 @@ async def open_agent_mcp_servers(
         yield []
         return
 
-    reused, to_create = _split_mcp_specs(definition.mcp_servers)
+    from siada.services.mcp.manager_service import _mcp_manager_service
+
+    owner = asyncio.get_running_loop().create_future()
+    while True:
+        generation = _mcp_manager_service.generation
+        reused, to_create = _split_mcp_specs(definition.mcp_servers)
+        if not reused or _mcp_manager_service.retain_connections(generation, owner):
+            break
+    try:
+        async with _connect_agent_servers(definition, reused, to_create) as servers:
+            yield servers
+    finally:
+        owner.set_result(None)
+
+
+@asynccontextmanager
+async def _connect_agent_servers(
+    definition: UserAgentDefinition, reused: list, to_create: list,
+) -> AsyncIterator[list]:
     if not to_create:
         yield list(reused)
         return

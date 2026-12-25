@@ -1,9 +1,8 @@
 from pathlib import Path
 
 import pytest
-from openhands_aci.editor.exceptions import ToolError
 
-from siada.tools.coder.siada_editor import SiadaEditor
+from siada.tools.coder.siada_editor import SiadaEditor, ToolError
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])
@@ -161,3 +160,15 @@ def test_read_range_and_view_leave_crlf_file_untouched(tmp_path: Path):
     assert "File has 3 lines total." in result.output
     assert "\r" not in result.output
     assert path.read_bytes() == original
+
+
+def test_encoding_failure_does_not_truncate_or_record_an_edit(tmp_path: Path, monkeypatch):
+    path = tmp_path / "encoded.txt"
+    path.write_bytes(b"caf\xe9\r\n")
+    editor = SiadaEditor()
+    monkeypatch.setattr(editor._encoding_manager, "get_encoding", lambda path: "cp1252")
+    with pytest.raises(ToolError, match="trying to write"):
+        editor(command="insert", path=str(path), insert_line=0, new_str="中文")
+    assert path.read_bytes() == b"caf\xe9\r\n"
+    with pytest.raises(ToolError, match="No edit history found"):
+        editor(command="undo_edit", path=str(path))

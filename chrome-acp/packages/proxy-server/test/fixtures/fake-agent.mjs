@@ -10,6 +10,7 @@ const GENERIC_DETAILS = "BadGatewayError: Error code: 502 LiteLLM Retried: 3 tim
 const steeringEnabled = process.argv.includes("--steering");
 const retentionEnabled = process.argv.includes("--retention");
 const modelOptionsEnabled = process.argv.includes("--model-options");
+const sessionListEnabled = process.argv.includes("--session-list");
 const initializationDelay = process.argv.includes("--slow-init") ? 400 : 0;
 if (retentionEnabled && process.env.SIADA_RETENTION_TEST_LAUNCH_LOG) {
   appendFileSync(process.env.SIADA_RETENTION_TEST_LAUNCH_LOG, `${process.pid}\n`);
@@ -48,7 +49,11 @@ rl.on("line", (line) => {
     const initialize = () => reply(message.id, {
       result: {
         protocolVersion: message.params?.protocolVersion ?? "1",
-        agentCapabilities: retentionEnabled ? { loadSession: true } : steeringEnabled ? { _meta: { siada: { steering: true } } } : {},
+        agentCapabilities: {
+          ...(retentionEnabled ? { loadSession: true } : {}),
+          ...(steeringEnabled && !retentionEnabled ? { _meta: { siada: { steering: true } } } : {}),
+          ...(sessionListEnabled ? { sessionCapabilities: { list: {} } } : {}),
+        },
         agentInfo: { name: retentionEnabled ? `fake-agent-${process.pid}` : "fake-agent", version: "1.0.0" },
       },
     });
@@ -61,6 +66,10 @@ rl.on("line", (line) => {
       sessionId: retentionEnabled ? `session-${process.pid}` : "fake-session",
       ...(modelOptionsEnabled ? { configOptions: modelOptions(["local-model"]) } : {}),
     } });
+    return;
+  }
+  if (sessionListEnabled && message.method === "session/list") {
+    reply(message.id, { result: { sessions: [{ sessionId: "saved", cwd: message.params.cwd }] } });
     return;
   }
   if (modelOptionsEnabled && message.method === "_session/model_options") {

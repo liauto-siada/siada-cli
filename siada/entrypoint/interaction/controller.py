@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 from collections import deque
+from copy import copy
 from uuid import uuid4
 
 from siada.session.session_models import RunningSession
@@ -53,10 +54,14 @@ class Controller:
         self._commands_available = asyncio.Event()
         self._command_tasks: set[asyncio.Task[None]] = set()
         self._diff_file_tasks: set[asyncio.Task[None]] = set()
+        self._mention_task: asyncio.Task[None] | None = None
         self._diff_file_inflight: set[tuple[str, str, str]] = set()
         self._diff_refresh_inflight: set[str] = set()
         self._diff_refresh_pending: set[str] = set()
         self._diff_refresh_paths: dict[str, tuple[str, ...]] = {}
+        self._pull_history_tasks: set[asyncio.Task[None]] = set()
+        self._pull_history_tail: asyncio.Task[None] | None = None
+        self._history_op_tasks: set[asyncio.Task[None]] = set()
         self._accepting_commands = False
         self._executing_serial_command = False
         self.ui = ControllerUI(config, slash_commands, lambda: self.session)
@@ -92,8 +97,8 @@ class Controller:
             self._preload_complete.set()
         return self._preload_success
 
-    def show_announcements(self):
-        self.ui.show_announcements()
+    def show_announcements(self, *, startup_pending: bool = False) -> None:
+        self.ui.show_announcements(startup_pending=startup_pending)
 
     def run(self) -> int:
         """Own one event loop and provider runtime for the entire session."""
@@ -103,6 +108,7 @@ class Controller:
 
     async def run_async(self) -> int:
         pending_input = None
+        pending_submission_id = None
         exit_reason = "normal"
         from siada.io.stdin_interrupt_monitor import (
             get_stdin_monitor, install_sigint_handler, is_monitor_active,
@@ -120,9 +126,14 @@ class Controller:
             monitor.bind_async_reader(self._request_shutdown)
             monitor.set_command_handler(self._route_command, self._request_command_cancel)
             monitor.set_diff_request_handler(self._handle_diff_notification)
+            monitor.set_history_operation_handler(self._handle_history_operation_notification)
+            monitor.set_pull_history_handler(self._handle_pull_history_notification)
         install_sigint_handler(self._request_interrupt)
         try:
             self.ui.register_notification_handler(self._handle_diff_notification)
+            self.ui.register_transcript_observer()
+            # The frontend can now submit a prompt with its history operation.
+            self.ui.send_notification("ui/startupComplete", {})
             await self.turn_policy.start_session(self.session)
             self._register_background_wakeup(self.session)
             while not self._exit_requested:
@@ -137,8 +148,11 @@ class Controller:
                     if pending_input is not None:
                         user_input = pending_input
                         pending_input = None
+                        submission_id = pending_submission_id
+                        pending_submission_id = None
                         user_initiated = False
                     else:
+                        submission_id = None
                         self._active_task = asyncio.create_task(self._read_input())
                         user_input = await self._active_task
                         if isinstance(user_input, CommandInput):
@@ -149,12 +163,17 @@ class Controller:
                                 continue
                             user_input = command.prompt
                             self.config.io._input_request_id = command.request_id
+                            if not command.queue_id:
+                                submission_id = command.request_id
                             self.config.io._pending_image_paths = []
+                            self.config.io._pending_session_refs = list(command.session_refs)
                             if command.queue_id:
                                 self.ui.send_notification("session/update", {
                                     "reason": "queue_item_consumed", "content": "",
                                     "metadata": {"id": command.queue_id, "content": command.prompt},
                                 })
+                        elif isinstance(user_input, str):
+                            submission_id = getattr(self.config.io, "_input_submission_id", None)
                         from siada.io.io import BACKGROUND_WAKEUP_SENTINEL
                         if user_input == BACKGROUND_WAKEUP_SENTINEL:
                             continue
@@ -170,6 +189,14 @@ class Controller:
                         if self.shell_mode:
                             user_input = f"!{user_input}"
 
+                    # Ensure any session/pullHistory registered before this prompt finishes
+                    # and emits session/pullHistoryDone before starting the turn.
+                    self._active_task = None
+                    if user_initiated:
+                        await self._wait_for_pending_pull_history()
+                        if self._exit_requested:
+                            break
+
                     self.ui.set_processing(True)
                     from siada.foundation.context import set_context_var
                     from siada.foundation.log_context import REQUEST_ID
@@ -179,7 +206,7 @@ class Controller:
                     set_context_var("turn_start_time", time.time())
                     logging.info("[Controller] [TURN_START] About to execute turn")
                     self._active_task = asyncio.create_task(
-                        self._execute_turn(user_input, user_initiated),
+                        self._execute_turn(user_input, user_initiated, submission_id=submission_id),
                         name=f"conversation-turn-{self.session.session_id}",
                     )
                     output = await self._active_task
@@ -190,12 +217,18 @@ class Controller:
                         continue
                     if isinstance(output.output, SwitchEvent):
                         pending_input = self._handle_switch_event(output.output)
+                        if (
+                            user_initiated and submission_id and pending_input is not None
+                            and output.output.kwargs.get("goal_command")
+                        ):
+                            pending_submission_id = submission_id
                 except KeyboardInterrupt:
                     self.keyboard_interrupt()
                 except asyncio.CancelledError:
                     # A user interrupt cancels the child, not this dispatcher.
                     if asyncio.current_task().cancelling():
                         raise
+                    self.ui.remember_history_state(self.session)
                     self.ui.set_processing(False)
                     if self._exit_requested:
                         exit_reason = self._exit_reason
@@ -221,6 +254,8 @@ class Controller:
             if monitor is not None:
                 monitor.set_command_handler(None)
                 monitor.set_diff_request_handler(None)
+                monitor.set_history_operation_handler(None)
+                monitor.set_pull_history_handler(None)
             if self._command_tasks:
                 for task in tuple(self._command_tasks):
                     task.cancel()
@@ -229,6 +264,17 @@ class Controller:
                 for task in tuple(self._diff_file_tasks):
                     task.cancel()
                 await asyncio.gather(*tuple(self._diff_file_tasks), return_exceptions=True)
+            if self._pull_history_tasks:
+                for task in tuple(self._pull_history_tasks):
+                    task.cancel()
+                await asyncio.gather(*tuple(self._pull_history_tasks), return_exceptions=True)
+            self._pull_history_tail = None
+            if self._history_op_tasks:
+                _, pending = await asyncio.wait(tuple(self._history_op_tasks), timeout=1.0)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
             self._diff_file_inflight.clear()
             self._diff_refresh_inflight.clear()
             self._diff_refresh_pending.clear()
@@ -249,8 +295,7 @@ class Controller:
                         await shutdown_loop_background_subtasks()
                         self._inactive_sessions.clear()
                     from siada.services.mcp.manager_service import _mcp_manager_service
-                    if _mcp_manager_service.is_initialized:
-                        await _mcp_manager_service.shutdown()
+                    await _mcp_manager_service.shutdown()
             finally:
                 if monitor is not None:
                     monitor.unbind_async_reader()
@@ -298,22 +343,29 @@ class Controller:
                     task.cancel()
             await asyncio.gather(input_task, wake_task, command_task, return_exceptions=True)
 
-    def _route_command(self, prompt: str, queue_id: object, request_id: object) -> bool:
+    def _route_command(
+        self,
+        prompt: str,
+        queue_id: object,
+        request_id: object,
+        session_refs: object = None,
+    ) -> bool:
         """Reader-thread routing never executes commands or consumes tool replies."""
         prompt = prompt.strip()
         with self._agent_request_lock:
             loop = self._loop
-            # banner_info can make the UI ready just before run_async binds
-            # the session loop. Preserve bounded control requests across it.
-            if loop is None and not self._exit_requested and len(self._early_agent_requests) < 64:
-                self._early_agent_requests.append(params)
-                return
         if loop is None or not self._accepting_commands or not self.slash_commands.is_command(prompt):
             return False
+        normalized_refs = (
+            tuple(ref for ref in session_refs if isinstance(ref, dict))
+            if isinstance(session_refs, list)
+            else ()
+        )
         request = CommandInput(
             prompt=prompt, command_id=uuid4().hex,
             request_id=request_id if isinstance(request_id, str) else uuid4().hex,
             queue_id=queue_id if isinstance(queue_id, str) else None,
+            session_refs=normalized_refs,
         )
         try:
             loop.call_soon_threadsafe(self._accept_command, request)
@@ -379,17 +431,121 @@ class Controller:
         self, command: CommandInput, content: str, *, error: bool = False,
         extra: dict[str, object] | None = None,
     ) -> None:
+        command_name = command.prompt.split(maxsplit=1)[0][1:]
         params = {
             "commandId": command.command_id,
             "requestId": command.request_id,
-            "command": command.prompt.split(maxsplit=1)[0][1:],
+            "command": command_name,
             "content": content, "error": error, "queueId": command.queue_id,
         }
         if extra:
             params.update(extra)
+        if (
+            command_name != "diff"
+            and getattr(self.config.io, "_transcript_observer", None) is not None
+        ):
+            self.ui.record_transcript_item(
+                "slash_command_result",
+                content,
+                command=command_name,
+                command_id=command.command_id,
+                error=error,
+                request_id=command.request_id,
+            )
         self.ui.send_notification("ui/commandResult", params)
         logging.info("[COMMAND_RESULT] command=%s commandId=%s error=%s",
                      params["command"], command.command_id, error)
+
+    def _handle_pull_history_notification(self, params: dict) -> None:
+        """Schedule a session/pullHistory read on the controller loop without blocking stdin."""
+        loop = self._loop
+        if loop is None:
+            return
+        force_snapshot = isinstance(params, dict) and params.get("forceSnapshot") is True
+        try:
+            loop.call_soon_threadsafe(self._schedule_pull_history, force_snapshot)
+        except RuntimeError:
+            pass  # The session loop has already closed.
+
+    def _schedule_pull_history(self, force_snapshot: bool) -> None:
+        if not self._accepting_commands or self._exit_requested:
+            return
+        previous = self._pull_history_tail
+        target_session = self.session
+        target_generation = self.ui.history_generation()
+        task = asyncio.create_task(
+            self._run_pull_history(previous, target_session, target_generation, force_snapshot),
+            name="pull-history",
+        )
+        self._pull_history_tail = task
+        self._pull_history_tasks.add(task)
+
+        def _done(finished: asyncio.Task[None]) -> None:
+            self._pull_history_tasks.discard(finished)
+            if self._pull_history_tail is finished:
+                self._pull_history_tail = None
+
+        task.add_done_callback(_done)
+
+    async def _run_pull_history(
+        self,
+        previous: asyncio.Task[None] | None,
+        target_session: RunningSession,
+        target_generation: int,
+        force_snapshot: bool,
+    ) -> None:
+        if previous is not None and not previous.done():
+            try:
+                await previous
+            except asyncio.CancelledError:
+                if self._exit_requested:
+                    raise
+            except Exception:
+                pass
+        if self.session is not target_session or self.ui.history_generation() != target_generation:
+            return
+        result = await asyncio.to_thread(
+            self.ui.prepare_history_sync, target_session, force_snapshot=force_snapshot,
+        )
+        self.ui.complete_history_sync(target_session, target_generation, result)
+
+    async def _wait_for_pending_pull_history(self) -> None:
+        task = self._pull_history_tail
+        if task is None or task.done():
+            return
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if self._exit_requested:
+                return
+            raise
+        except Exception:
+            pass
+
+    def _handle_history_operation_notification(self, params: dict) -> None:
+        """Handle ui/historyOperation from stdin, keeping cancel off the disk path."""
+        self.ui.handle_stdin_history_operation(
+            params,
+            schedule_persist=self._schedule_history_operation_persist,
+        )
+
+    def _schedule_history_operation_persist(self, persist_fn) -> None:
+        loop = self._loop
+        if loop is None:
+            threading.Thread(target=persist_fn, daemon=True, name="history-op-persist").start()
+            return
+        try:
+            loop.call_soon_threadsafe(self._start_history_operation_persist, persist_fn)
+        except RuntimeError:
+            pass  # The session loop has already closed.
+
+    def _start_history_operation_persist(self, persist_fn) -> None:
+        task = asyncio.create_task(
+            asyncio.to_thread(persist_fn),
+            name="history-op-persist",
+        )
+        self._history_op_tasks.add(task)
+        task.add_done_callback(self._history_op_tasks.discard)
 
     def _handle_diff_notification(self, method: str, params: dict) -> None:
         """Dispatch diff-related notifications coming from a reader thread."""
@@ -401,6 +557,56 @@ class Controller:
             self._handle_commit_files_notification(params)
         elif method.endswith("ui/requestDiffFile"):
             self._handle_diff_file_notification(params)
+        elif method == "ui/requestMentions":
+            request_id, query = params.get("requestId"), params.get("query")
+            offset = params.get("offset", 0)
+            if (self._loop and isinstance(request_id, str) and len(request_id) <= 64
+                    and isinstance(query, str) and len(query) <= 256
+                    and type(offset) is int and 0 <= offset <= 100_000):
+                self._loop.call_soon_threadsafe(self._start_mention_request, request_id, query, offset)
+
+    def _start_mention_request(self, request_id: str, query: str, offset: int) -> None:
+        if not self._accepting_commands:
+            return
+        if self._mention_task:
+            self._mention_task.cancel()
+        self._mention_task = asyncio.create_task(self._send_mention_results(request_id, query, offset))
+        self._diff_file_tasks.add(self._mention_task)
+        self._mention_task.add_done_callback(self._diff_file_tasks.discard)
+
+    async def _send_mention_results(self, request_id: str, query: str, offset: int) -> None:
+        from siada.services.composer_mentions import file_candidates, journal_candidates, journal_service
+
+        workspace = getattr(self.config, "workspace", None)
+        if not workspace:
+            return
+
+        def find_journal() -> dict:
+            return journal_candidates(journal_service(), query, offset)
+
+        async def find_files() -> list[dict]:
+            if offset:
+                return []
+            items = await file_candidates(str(workspace), query)
+            if items and getattr(self.config, "workspace", None) == workspace:
+                self.ui.send_notification("ui/mentionResult", {
+                    "requestId": request_id, "partial": True, "items": items,
+                })
+            return items
+
+        files, journal = await asyncio.gather(
+            find_files(), asyncio.to_thread(find_journal),
+            return_exceptions=True,
+        )
+        if getattr(self.config, "workspace", None) == workspace:
+            self.ui.send_notification("ui/mentionResult", {
+                "requestId": request_id,
+                "nextOffset": journal["nextOffset"] if isinstance(journal, dict) and journal["more"] else None,
+                "items": [
+                    *(files if isinstance(files, list) else []),
+                    *(journal["items"] if isinstance(journal, dict) else []),
+                ],
+            })
 
     def _handle_diff_file_notification(self, params: dict) -> None:
         """Schedule a per-file patch read from a stdin reader thread."""
@@ -669,13 +875,12 @@ class Controller:
         self._pending_commands.clear()
         self._commands_available.clear()
 
-    async def _execute_turn(self, user_input, user_initiated):
-        from siada.entrypoint.siadahub import _ensure_litellm_ready, _ensure_agents_ready
+    async def _execute_turn(self, user_input, user_initiated, *, submission_id: str | None = None):
+        from siada.entrypoint.siadahub import _ensure_agents_ready
         from siada.entrypoint.interaction.turn.turn_factory import TurnFactory
 
         turn = None
         try:
-            await asyncio.to_thread(_ensure_litellm_ready)
             await asyncio.to_thread(_ensure_agents_ready)
             await asyncio.to_thread(self.wait_for_preload, timeout=20)
             if isinstance(user_input, str) and not user_input.startswith(("/", "!")):
@@ -684,12 +889,21 @@ class Controller:
                 self.config, self.session, self.slash_commands, user_input,
             )
             from siada.entrypoint.interaction.turn.command_turn import CommandTurn
+            from siada.entrypoint.interaction.turn.conversation_turn import ConversationTurn
+            from siada.services.session_jsonl import input_submission
+
+            submission = (
+                (getattr(self.session, "openai_session", None), submission_id)
+                if submission_id and isinstance(turn, ConversationTurn) else None
+            )
+            submission_token = input_submission.set(submission)
             self._executing_serial_command = isinstance(turn, CommandTurn)
             try:
                 return await self.turn_policy.execute(
                     turn, user_input, self.session, user_initiated=user_initiated,
                 )
             finally:
+                input_submission.reset(submission_token)
                 self._executing_serial_command = False
         except asyncio.CancelledError:
             if turn is None and isinstance(user_input, str):
@@ -707,6 +921,9 @@ class Controller:
     def _request_shutdown(self):
         """A closed UI pipe ends the session, including an active turn."""
         self._exit_requested = True
+        for task in tuple(self._pull_history_tasks):
+            if not task.done():
+                task.cancel()
         if self._active_task is not None and not self._active_task.done():
             if not self._active_task.cancelling():
                 from siada.tools.coder.cmd_runner import cancel_current_command
@@ -727,6 +944,7 @@ class Controller:
         self._unregister_background_wakeups()
         self._bg_wakeup_event.clear()
         self.session = session
+        self.config = self.ui.config = self.turn_policy.config = session.siada_config
         set_session_id(session.session_id)
         self._register_background_wakeup(session)
         # A child may have completed while its root was in the background.
@@ -742,6 +960,7 @@ class Controller:
         if values.get("model"):
             self.config.model = values["model"]
             self._update_llm_config_for_model(values["model"])
+            self._save_session_model_settings(self.session)
         elif values.get("ai_analysis_prompt"):
             return self._build_pending_input_for_ai_analysis(
                 values["ai_analysis_prompt"], values.get("goal_command", False),
@@ -759,10 +978,11 @@ class Controller:
                 data, target_workspace=self.config.workspace,
                 siada_config=self.config, session_id=data.session_id,
             )
+            self._save_session_model_settings(new_session, initialize=True)
             self.activate_session(new_session)
             self.show_announcements()
             if self.config.io.acp_adapter is not None:
-                self.slash_commands._send_history_to_ui(data.items)
+                self.slash_commands._send_session_history_to_ui(self.session, data.items)
                 self.slash_commands._push_resumed_goal_state_to_ui(self.session)
             self.config.io.print_info(
                 f"Forked session {data.metadata['parent_session_id']} → {data.session_id}"
@@ -770,12 +990,29 @@ class Controller:
             return None
         elif values.get("clear"):
             from siada.session.session_manager import RunningSessionManager
-            self.activate_session(RunningSessionManager.create_session(siada_config=self.config))
+
+            config = copy(self.config)
+            config.llm_config = copy(config.llm_config)
+            self.activate_session(RunningSessionManager.create_session(
+                siada_config=config, persist_model_settings=True,
+            ))
             self.config.io.print_info("New task session created")
         if values.get("shell"):
             self.shell_mode = True
         self.show_announcements()
         return None
+
+    @staticmethod
+    def _save_session_model_settings(session: RunningSession, *, initialize: bool = False) -> None:
+        from siada.services.file_session import FileSession
+
+        store = getattr(session, "openai_session", None)
+        if isinstance(store, FileSession):
+            model = session.siada_config.llm_config
+            store.save_model_settings(
+                model.model_name, model.reasoning_effort, model.user_reasoning_effort, initialize=initialize,
+            )
+            store.model_name = model.model_name
 
     def _on_background_subtask_wakeup(self):
         """Wake the ACP input poller without touching a terminal application."""
@@ -963,12 +1200,6 @@ class Controller:
             new_llm_config.carry_over_reasoning_settings(old_llm_config)
             self.config.llm_config = new_llm_config
 
-            # Keep the resolved provider available to shared request callbacks.
-            try:
-                from siada.entrypoint import set_current_provider
-                set_current_provider(new_llm_config.provider or "")
-            except Exception:
-                pass
         except Exception as _e:
             logging.warning(f"[Controller] Failed to update llm_config for model switch: {_e}")
 
@@ -1008,9 +1239,12 @@ class Controller:
         except Exception:
             logging.exception("[Controller] /btw intercept handler failed")
 
-    def _handle_effort_intercept(self, level: str) -> None:
+    def _handle_effort_intercept(self, level: str, request_id: str | None = None) -> None:
         """Serialize effort settings without admitting a new agent request."""
-        with self._effort_command_lock:
+        from siada.foundation.context import context_var_scope
+        from siada.foundation.log_context import REQUEST_ID
+
+        with self._effort_command_lock, context_var_scope(REQUEST_ID, request_id):
             try:
                 self.slash_commands.cmd_effort(self.session, level)
             except Exception:

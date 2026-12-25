@@ -5,8 +5,15 @@
 
 import { useMemo } from 'react';
 import { useAtCompletion } from './useAtCompletion.js';
+import {
+  useHashCompletion,
+  findActiveHashTrigger,
+  type HashSessionScope,
+} from './useHashCompletion.js';
 import { useSlashCompletion } from './useSlashCompletion.js';
 import { usePromptCompletion } from './usePromptCompletion.js';
+import { cpSlice } from '../components/Input/textUtils.js';
+import { findMentionStart } from '../services/mentionCompletion.js';
 import { CompletionMode } from '../types/autocomplete.js';
 import type { AutoCompleteState } from '../types/autocomplete.js';
 
@@ -17,11 +24,17 @@ export interface UseCommandCompletionOptions {
   /** Cursor position */
   cursorPosition: number;
   
-  /** Current working directory for @ completion */
+  /** Current working directory for @ and # completion */
   cwd: string;
+
+  /** Current session ID (excluded from # session references) */
+  currentSessionId?: string | null;
   
   /** Whether autocomplete is enabled */
   enabled?: boolean;
+
+  /** Whether `#` session-reference completion is enabled (disabled in child sub-agent views) */
+  hashCompletionEnabled?: boolean;
   
   /** MCP resources for @ completion */
   mcpResources?: Array<{
@@ -65,17 +78,25 @@ export interface UseCommandCompletionReturn extends AutoCompleteState {
   
   /** Current completion mode */
   mode: CompletionMode;
+
+  /** Active scope for # session completion */
+  hashScope?: HashSessionScope;
+
+  /** Toggle # session completion scope between current workspace and all projects */
+  toggleHashScope?: () => void;
 }
 
 /**
  * Unified command completion hook
- * Automatically detects and switches between @, /, and prompt completion modes
+ * Automatically detects and switches between @, #, /, and prompt completion modes
  */
 export function useCommandCompletion({
   inputText,
   cursorPosition,
   cwd,
+  currentSessionId,
   enabled = true,
+  hashCompletionEnabled = true,
   mcpResources = [],
   debounceMs = 150,
   loadingDelayMs = 200,
@@ -88,24 +109,22 @@ export function useCommandCompletion({
 
     const firstLineEnd = inputText.indexOf('\n');
     const firstLine = firstLineEnd === -1 ? inputText : inputText.substring(0, firstLineEnd);
-    const cursorLine = inputText.substring(0, cursorPosition).split('\n').length - 1;
+    const textBefore = cpSlice(inputText, 0, cursorPosition);
+    const cursorLine = textBefore.split('\n').length - 1;
 
-    // Priority 1: @ file completion — only when the cursor is currently inside
-    // an independent @ token (i.e. @ is at the start of a token: preceded by
-    // whitespace or at the beginning of the line, and there's no whitespace
-    // between @ and the cursor). This allows "/cmd @xxx" to still trigger
-    // file completion even when the line starts with '/'.
-    const textBefore = inputText.substring(0, cursorPosition);
-    const atPos = textBefore.lastIndexOf('@');
-    if (atPos !== -1) {
-      const charBeforeAt = atPos === 0 ? '' : textBefore[atPos - 1];
-      const isAtTokenStart = atPos === 0 || /\s/.test(charBeforeAt ?? '');
-      // Ensure no whitespace between @ and cursor (cursor is within the @ token)
-      const afterAt = textBefore.substring(atPos + 1);
-      const cursorInAtToken = !/\s/.test(afterAt);
-      if (isAtTokenStart && cursorInAtToken) {
-        return CompletionMode.AT;
-      }
+    // Priority 1: @ file completion vs # session completion.
+    // Whichever valid token starts closer to the cursor wins, allowing both
+    // `@file` and `#[session-xxx]` to coexist in the same prompt (including
+    // after a leading `/command`).
+    const validAtPos = findMentionStart(textBefore);
+
+    const hashTrigger = hashCompletionEnabled
+      ? findActiveHashTrigger(inputText, cursorPosition)
+      : null;
+    const validHashPos = hashTrigger ? hashTrigger.hashPos : -1;
+
+    if (validAtPos !== -1 || validHashPos !== -1) {
+      return validHashPos > validAtPos ? CompletionMode.HASH : CompletionMode.AT;
     }
 
     // Priority 2: slash command (must be at start of first line, cursor on line 0,
@@ -118,16 +137,17 @@ export function useCommandCompletion({
       }
     }
     
-    // Check for prompt suggestions (plain text, no / or @)
+    // Check for prompt suggestions (plain text, no /, @, or #)
     if (enablePromptSuggestions && 
         !firstLine.startsWith('/') && 
         !inputText.includes('@') &&
+        !inputText.includes('#') &&
         inputText.trim().length >= 2) {
       return CompletionMode.PROMPT;
     }
     
     return CompletionMode.IDLE;
-  }, [inputText, cursorPosition, enabled, enablePromptSuggestions]);
+  }, [inputText, cursorPosition, enabled, hashCompletionEnabled, enablePromptSuggestions]);
 
   // Initialize all completion hooks
   const atCompletion = useAtCompletion({
@@ -138,6 +158,14 @@ export function useCommandCompletion({
     mcpResources,
     debounceMs,
     loadingDelayMs,
+  });
+
+  const hashCompletion = useHashCompletion({
+    inputText,
+    cursorPosition,
+    cwd,
+    currentSessionId,
+    enabled: enabled && hashCompletionEnabled && detectedMode === CompletionMode.HASH,
   });
 
   const slashCompletion = useSlashCompletion({
@@ -161,6 +189,13 @@ export function useCommandCompletion({
     return {
       ...atCompletion,
       mode: CompletionMode.AT
+    };
+  } else if (detectedMode === CompletionMode.HASH) {
+    return {
+      ...hashCompletion,
+      mode: CompletionMode.HASH,
+      hashScope: hashCompletion.scope,
+      toggleHashScope: hashCompletion.toggleScope,
     };
   } else if (detectedMode === CompletionMode.SLASH) {
     return {

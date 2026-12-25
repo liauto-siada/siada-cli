@@ -193,6 +193,7 @@ async def test_command_and_controller_switch_all_session_bindings(baseline, expl
     controller._inactive_sessions = {}
     controller.slash_commands = commands
     controller.ui = MagicMock()
+    controller.turn_policy = MagicMock()
     controller.show_announcements = MagicMock()
     controller._bg_wakeup_event = threading.Event()
     controller._bg_wakeup_event.set()
@@ -210,7 +211,13 @@ async def test_command_and_controller_switch_all_session_bindings(baseline, expl
     controller._register_background_wakeup.assert_called_once_with(fresh)
     controller.ui.reset_history_state.assert_called_once()
     controller.show_announcements.assert_called_once()
-    commands._send_history_to_ui.assert_called_once_with(event.kwargs["fork_data"].items)
+    commands._send_history_to_ui.assert_called_once()
+    call = commands._send_history_to_ui.call_args
+    assert call.args == (event.kwargs["fork_data"].items,)
+    snapshot = call.kwargs["snapshot"]
+    assert snapshot["sessionId"] == fresh.session_id
+    assert snapshot["snapshotId"] == fresh.openai_session.history_snapshot_id()
+    assert [message["content"] for message in snapshot["messages"]] == ["source"]
     commands._push_resumed_goal_state_to_ui.assert_called_once_with(fresh)
 
 

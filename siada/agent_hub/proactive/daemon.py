@@ -8,15 +8,20 @@ import sys
 import threading
 from pathlib import Path
 from typing import Optional
-from typing import List, Optional
+from typing import List, Optional, TYPE_CHECKING
 
 from siada.foundation.constants import SIADA_HOME
+from siada.agent_hub.proactive.instance_lock import DaemonInstanceLock, is_daemon_command, owns_other_data_directory
 from siada.foundation.logging import (
     configure_third_party_loggers,
     get_model_error_handler,
     redirect_file_handler,
-    redirect_openhands_aci_logger,
 )
+
+if TYPE_CHECKING:
+    from siada.config.config_loader import Config
+    from siada.agent_hub.proactive.web.runtime import ProactiveWebRuntime
+    from siada.services.proactive.models import NoteAttachment
 
 # Registry of known IM controller classes.
 # Each entry is (module_path, class_name). The daemon attempts to load
@@ -53,6 +58,14 @@ class SiadaDaemon:
         self._im_loops: List = []  # Corresponding asyncio event loops
         self._im_threads: List[threading.Thread] = []  # Corresponding threads
         self._ipc_server = None  # DaemonIPCServer instance
+        self._instance_lock = DaemonInstanceLock(SIADA_HOME / "daemon.lock")
+        self._proactive_web: Optional["ProactiveWebRuntime"] = None
+        self._proactive_web_status = {
+            "status": "starting", "pid": os.getpid(),
+            "data_space": str(SIADA_HOME.resolve()),
+            "http_ready": False,
+            "business_ready": False, "error": None,
+        }
         # In-memory headroom proxy status, queried by the CLI over IPC
         # (headroom.status). Avoids any status file on disk.
         self._headroom_status: dict = {"status": "unknown"}
@@ -78,11 +91,13 @@ class SiadaDaemon:
             for proc in psutil.process_iter(['pid', 'cmdline', 'status']):
                 try:
                     cmdline = proc.info.get('cmdline')
-                    if cmdline and 'siada.agent_hub.proactive' in ' '.join(cmdline):
+                    if cmdline and is_daemon_command(cmdline):
                         pid = proc.info['pid']
                         if pid == current_pid:
                             continue
                         if pid == parent_pid:
+                            continue
+                        if owns_other_data_directory(proc):
                             continue
 
                         # Gather diagnostic info
@@ -143,26 +158,10 @@ class SiadaDaemon:
                            siada.api / siada.daemon both have propagate=False so
                            they are NOT affected by this handler.
         """
-        # Suppress noisy third-party DEBUG logs (httpx/httpcore/LiteLLM/git/...)
-        # and LiteLLM's own verbose stream handler. The daemon is spawned via
-        # ``python -m siada.agent_hub.proactive`` which does NOT go through
-        # ``siadahub.py``'s ``_configure_litellm_logging`` path, so we must
-        # invoke these ourselves – otherwise e.g. ``LiteLLM:DEBUG ...`` and
-        # ``DEBUG:httpcore.connection:connect_tcp.started ...`` leak to stderr
-        # once any module (skill marketplace fetch, litellm import, GitPython)
-        # lands in the daemon process.
+        # The daemon configures its own third-party loggers.
         try:
             configure_third_party_loggers()
         except Exception:  # noqa: BLE001 – logging setup must never crash daemon
-            pass
-        try:
-            redirect_openhands_aci_logger()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            from siada.entrypoint import _configure_litellm
-            _configure_litellm()
-        except Exception:  # noqa: BLE001
             pass
 
         # Force root logger to INFO in the daemon so an inherited ``DEBUG=1``
@@ -232,11 +231,12 @@ class SiadaDaemon:
         if self.logger:
             self.logger.info("Initializing daemon components...")
 
-        from siada.config.config_loader import load_conf
+        from siada.config.config_loader import initialize_process_request_config, load_conf
         from siada.agent_hub.proactive.scheduler import ProactiveScheduler
         from siada.services.auto_update import DaemonAutoUpdater
 
         config = load_conf()
+        initialize_process_request_config(config)
         self.scheduler = ProactiveScheduler(
             config=config.proactive_config,
             workspace=self.workspace,
@@ -245,6 +245,10 @@ class SiadaDaemon:
             config=config.auto_update_config,
             stop_event=self._stop_event,
         )
+        self._initialize_proactive_web(config)
+        # Start the independent V3 web loop immediately so page/journal startup
+        # is not delayed by IM controller imports (e.g. LarkController).
+        self._start_proactive_web()
 
         # Initialize all configured IM controllers (Lark, WeCom, DingTalk, etc.)
         self._initialize_im_controllers()
@@ -254,6 +258,52 @@ class SiadaDaemon:
 
         if self.logger:
             self.logger.info("Components initialized")
+
+    def _initialize_proactive_web(self, config: "Config") -> None:
+        """Create the optional web component without importing its stack when disabled."""
+        error = getattr(config, "client_error", None)
+        if isinstance(error, str) and error:
+            self._proactive_web_status.update(status="unavailable", error=error)
+            return
+        client_config = getattr(config, "client_config", None)
+        if getattr(client_config, "enabled", False) is not True:
+            self._proactive_web_status.update(status="disabled")
+            return
+        try:
+            from siada.agent_hub.proactive.web.runtime import ProactiveWebRuntime
+            from siada.agent_hub.proactive.web.services import ProactiveWebServices
+            self._proactive_web = ProactiveWebRuntime(
+                client_config, SIADA_HOME,
+                services=ProactiveWebServices(SIADA_HOME, enable_cloud=client_config.enable_cloud),
+            )
+        except Exception:
+            if self.logger:
+                self.logger.exception("V3 web component initialization failed")
+            self._proactive_web_status.update(
+                status="unavailable", error="V3 web component initialization failed.",
+            )
+
+    def get_proactive_web_status(self) -> dict:
+        """Return a thread-safe snapshot for IPC page-service discovery."""
+        if self._proactive_web is not None:
+            return self._proactive_web.get_status()
+        return dict(self._proactive_web_status)
+
+    def _start_proactive_web(self) -> None:
+        if self._proactive_web is not None:
+            try:
+                self._proactive_web.start()
+            except Exception:
+                if self.logger:
+                    self.logger.exception("V3 web component startup failed")
+                self._proactive_web_status.update(
+                    status="unavailable", error="V3 web component startup failed.",
+                )
+                self._proactive_web = None
+
+    def _stop_proactive_web(self) -> None:
+        if self._proactive_web is not None:
+            self._proactive_web.stop()
 
     def _check_venv_health(self) -> None:
         """Warn loudly when the running venv path is unhealthy.
@@ -306,6 +356,8 @@ class SiadaDaemon:
                 controller_cls = getattr(module, class_name)
                 controller = controller_cls.create_if_configured()
                 if controller is not None:
+                    if class_name == "LarkController":
+                        controller.set_note_writer(self._save_lark_note)
                     self.im_controllers.append(controller)
                     if self.logger:
                         self.logger.info(f"IM controller initialized: {class_name}")
@@ -323,6 +375,14 @@ class SiadaDaemon:
 
         if not self.im_controllers and self.logger:
             self.logger.debug("No IM controllers configured, skipping")
+
+    async def _save_lark_note(
+        self, request_id: str, content: str, attachment: "NoteAttachment | None",
+    ) -> int:
+        web = self._proactive_web
+        if web is None:
+            raise RuntimeError("Journal service is unavailable")
+        return await web.save_raw_note(request_id, content, attachment)
 
     def _initialize_ipc_server(self) -> None:
         """Initialize the IPC server for siadahub communication."""
@@ -354,6 +414,13 @@ class SiadaDaemon:
             if self.logger:
                 self.logger.info("Starting Siada daemon...")
 
+            # Hold the lock until all owned listeners have been closed. A
+            # competing start must not unlink the active daemon's IPC socket.
+            if not self._instance_lock.acquire():
+                if self.logger:
+                    self.logger.info("Another daemon owns this local data directory")
+                return False
+
             # Defensive venv health check.  If the running venv is reachable
             # only via a broken symlink (e.g. the underlying versioned dir was
             # deleted), every later subprocess / lazy import will mysteriously
@@ -362,12 +429,18 @@ class SiadaDaemon:
             # single actionable error instead of a death-by-a-thousand-cuts.
             self._check_venv_health()
 
-            # Check if already running by scanning process list
-            existing_pid = self._find_existing_daemon()
-            if existing_pid is not None:
-                if self.logger:
-                    self.logger.warning(f"Daemon already running (PID: {existing_pid})")
-                return False
+            # Check if already running by scanning process list on POSIX (legacy
+            # compatibility). On Windows, DaemonInstanceLock holds a kernel-enforced
+            # exclusive lock on SIADA_HOME/daemon.lock that is auto-released on exit;
+            # scanning all Windows processes via psutil takes 6-9 seconds and can
+            # also collide with another user's daemon on multi-user machines.
+            if sys.platform != "win32":
+                existing_pid = self._find_existing_daemon()
+                if existing_pid is not None:
+                    if self.logger:
+                        self.logger.warning(f"Daemon already running (PID: {existing_pid})")
+                    self._instance_lock.release()
+                    return False
 
             # Setup signal handlers
             self.setup_signal_handlers()
@@ -403,6 +476,10 @@ class SiadaDaemon:
                 self._ipc_server.start()
                 if self.logger:
                     self.logger.info("IPC server started")
+
+            # Start the independent V3 event loop before entering the main wait
+            # (idempotent if already started during initialize_components).
+            self._start_proactive_web()
 
             # Start all IM controllers (each in its own async event loop thread)
             for controller in self.im_controllers:
@@ -565,6 +642,14 @@ class SiadaDaemon:
         self._stop_event.set()
         self.running = False
 
+        # Stop V3 while the daemon still owns IPC and before shared resources
+        # are torn down. All async cleanup happens in the V3 loop.
+        try:
+            self._stop_proactive_web()
+        except Exception:
+            if self.logger:
+                self.logger.exception("V3 web component shutdown failed")
+
         # Stop all IM controllers
         for controller, loop in zip(self.im_controllers, self._im_loops):
             if not controller.is_running:
@@ -660,6 +745,15 @@ class SiadaDaemon:
 
     def cleanup(self) -> None:
         """Cleanup resources."""
+        # Also used when startup fails after listeners or threads were created.
+        try:
+            self._stop_proactive_web()
+        finally:
+            try:
+                if self._ipc_server is not None:
+                    self._ipc_server.stop()
+            finally:
+                self._instance_lock.release()
         # Close log handlers
         if self.logger:
             for handler in self.logger.handlers:

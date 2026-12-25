@@ -154,6 +154,19 @@ def test_verifier_request_message_renders_goal_state_section():
     assert "Token budget" not in message
 
 
+def test_verifier_request_requires_autonomous_next_actions():
+    message = build_verifier_request_message("Verify the goal")
+
+    assert '"reason": "insufficient evidence in transcript"' in message
+    assert "always choose the smallest useful autonomous action that remains" in message
+    assert "Never use nextAction to ask anyone for input, confirmation, approval, or action." in message
+    assert "multiple attempts using different reasonable approaches have failed" in message
+    assert (
+        'If no useful autonomous action remains, explain the blocker in reason '
+        'and return "nextAction": "" so the goal pauses.'
+    ) in message
+
+
 
 # ---------------------------------------------------------------------------
 # verify_goal_with_context — cache-friendly fork behavior

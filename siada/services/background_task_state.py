@@ -1,6 +1,7 @@
 """Durable launch facts and resume events, separate from live task ownership."""
 
 import copy
+import json
 from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
@@ -15,7 +16,9 @@ class ActiveSessionError(SessionStorageError):
     """The saved session still belongs to a live agent runtime."""
 
 
-def launch_message(task_id: str) -> str:
+def launch_message(task_id: str, agent_id: str | None = None) -> str:
+    if agent_id is not None:
+        return json.dumps({"agent_id": agent_id, "task_id": task_id})
     return (f"Sub-agent started in the background (task_id={task_id}). "
             "You will be notified with its summary once it completes — "
             "continue with other work in the meantime.")
@@ -33,16 +36,18 @@ def _store(context: Any) -> Any:
     return store
 
 
-def record_launch(context: Any, task_id: str, instruction: str) -> None:
+def record_launch(context: Any, task_id: str, instruction: str, agent_id: str | None = None) -> None:
     from siada.tools.agent.sub_agent_notifier import make_title
 
     event = getattr(context, "resume_event", None)
     record = {
-        "task_id": task_id, "title": make_title(instruction), "launch_message": launch_message(task_id),
+        "task_id": task_id, "title": make_title(instruction), "launch_message": launch_message(task_id, agent_id),
         "launched_at": datetime.now(timezone.utc).isoformat(),
         "launch_resume_id": event["id"] if event else "initial",
         "result_status": "pending", "notification_status": "none", "notification_id": None, "notification_text": None,
     }
+    if agent_id is not None:
+        record["agent_id"] = agent_id
     store = _store(context)
     if store is None:
         tasks = copy.deepcopy(getattr(context, "background_tasks", {}))
@@ -90,7 +95,7 @@ def record_result(context: Any, task_id: str, status: str, note: str) -> None:
     context.background_tasks = copy.deepcopy(tasks)
 
 
-def stage_resume(store: Any, state: dict) -> tuple[dict, str]:
+def stage_resume(store: Any, state: dict, *, migrate_jsonl: bool = False) -> tuple[dict, str]:
     """Record a restore event without recreating or claiming ownership of old tasks."""
     event = {"id": uuid4().hex, "resumed_at": datetime.now(timezone.utc).isoformat()}
     note = (
@@ -126,6 +131,8 @@ def stage_resume(store: Any, state: dict) -> tuple[dict, str]:
         ) from exc
     try:
         with storage_transaction(store.session_folder):
+            if migrate_jsonl:
+                store.migrate_to_jsonl_sync()
             current = load_state(store.session_folder, store.session_id) or empty_state(store.session_id)
             current = update(current)
             write_json(store.session_folder / STATE_FILE, current)

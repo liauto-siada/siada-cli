@@ -26,8 +26,6 @@ async def test_retry_closes_thinking_before_starting_new_display():
     turn._stream_start_id = None
     turn._feed_repetition_guard = Mock()
     turn._send_lifecycle_event = Mock()
-    display = Mock()
-    turn.mdstream = display
     streamed = []
 
     def record(delta, content, **kwargs):
@@ -67,4 +65,3 @@ async def test_retry_closes_thinking_before_starting_new_display():
     assert "failed thinking" not in streamed[-1][1]
     assert "fresh thinking" in streamed[-1][1]
     assert streamed[-1][2] == streamed[1][2]
-    display.close.assert_called_once()

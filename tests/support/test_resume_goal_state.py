@@ -179,7 +179,7 @@ class TestPushResumedTodoStateToUi:
         ):
             sc.cmd_resume(session, "resumed")
 
-        service.restore_to_running_session.assert_called_once_with(data, session)
+        service.restore_to_running_session.assert_called_once_with(data, session, migrate_jsonl=True)
         assert calls == ["history", "goal", "todos", "usage"]
 
     def test_pushes_recovered_todos_without_consuming_pending_state(self):

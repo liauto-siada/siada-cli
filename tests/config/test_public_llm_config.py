@@ -145,7 +145,7 @@ def test_yaml_diagnostic_does_not_write_protocol_stdout_or_secret(
     monkeypatch.setattr(config_loader.MCPConfigLoader, "load_config", lambda: None)
     monkeypatch.setattr(config_loader, "load_user_model_config", lambda: None)
     monkeypatch.setattr(InputOutput, "_instance", None)
-    InputOutput(pretty=False, fancy_input=False)
+    InputOutput(fancy_input=False)
     config = config_loader.load_conf(path)
 
     captured = capsys.readouterr()

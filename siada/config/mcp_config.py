@@ -3,6 +3,9 @@ from typing import Dict, List, Optional, Any
 from enum import Enum
 
 
+CHROME_ACP_BROWSER_MCP_NAME = "chrome-acp-browser"
+
+
 class MCPTransportType(Enum):
     """MCP transport protocol types (for runtime use only)"""
     STDIO = "stdio"
@@ -38,6 +41,7 @@ class MCPServerConfig:
     
     # OAuth configuration (for servers like lark-mcp)
     oauth: Optional[Dict[str, Any]] = None
+    name: Optional[str] = None
     
     def get_transport_type(self) -> MCPTransportType:
         """
@@ -83,3 +87,9 @@ class MCPConfig:
     servers: Dict[str, MCPServerConfig] = field(default_factory=dict)
     auto_discover: bool = True
     global_timeout: int = 30000
+    # Only automatic discovery without a JSON source permits a host-only configuration.
+    source_missing: bool = field(default=False, repr=False, compare=False)
+
+    @property
+    def allow_host_discovery(self) -> bool:
+        return self.auto_discover and (self.enabled or self.source_missing)

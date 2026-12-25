@@ -13,6 +13,7 @@ from agents.tool import FunctionTool, Tool
 from google.genai import types
 from siada.provider.gemini.replay import MISSING_SIGNATURE_BYPASS, decode_replay, imported_tool_item, legacy_item_parts, replay_data
 from siada.provider.gemini.routing import wire_model_name
+from siada.provider.request_config import sdk_retries
 from siada.support.message_classifier import is_hidden_runtime_text
 
 
@@ -159,13 +160,30 @@ def _validate_replay_item(item: dict[str, Any], parts: list[types.Part]) -> type
     return None
 
 
+def _same_signature_backend(stored_origin: Any, current_origin: dict[str, str]) -> bool:
+    if not isinstance(stored_origin, dict):
+        return False
+    stored_provider = stored_origin.get("provider")
+    stored_backend = stored_origin.get("backend")
+    if not isinstance(stored_provider, str) or not stored_provider:
+        return False
+    if not isinstance(stored_backend, str) or not stored_backend:
+        return False
+    # Thought signatures belong to the signing backend domain rather than a
+    # single model name, while still rejecting cross-provider/backend replay.
+    return (
+        stored_provider == current_origin.get("provider")
+        and stored_backend == current_origin.get("backend")
+    )
+
+
 def _native_replay_groups(
     inputs: list[dict[str, Any]], payloads: list[dict[str, Any] | None], origin: dict[str, str],
 ) -> dict[str, tuple[list[types.Content], list[tuple[str, types.FunctionCall]]]]:
     groups: dict[str, list[tuple[int, dict[str, Any], dict[str, Any]]]] = {}
     for index, (item, payload) in enumerate(zip(inputs, payloads)):
         if payload is not None:
-            if payload.get("origin") != origin:
+            if not _same_signature_backend(payload.get("origin"), origin):
                 raise UserError("Gemini signature origin changed; start a new session instead of replaying across backends.")
             group_id = payload["response_group_id"]
             if not isinstance(group_id, str) or not group_id:
@@ -325,7 +343,7 @@ def build_config(settings: ModelSettings, tools: list[Tool], handoffs: list[Hand
     config.automatic_function_calling = types.AutomaticFunctionCallingConfig(disable=True)
     config.candidate_count = 1
     config.http_options = types.HttpOptions(headers=dict(settings.extra_headers or {}), timeout=int(timeout * 1000) if timeout else None,
-                                           retry_options=types.HttpRetryOptions(attempts=1))
+                                           retry_options=types.HttpRetryOptions(attempts=1 + (sdk_retries() or 0)))
     if instructions:
         config.system_instruction = types.Content(parts=[types.Part(text=instructions)])
     for source, target in (("temperature", "temperature"), ("top_p", "top_p"), ("max_tokens", "max_output_tokens"),

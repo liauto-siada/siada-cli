@@ -327,3 +327,35 @@ class TestToolCardGroupSplitting:
     def _make_consumer(self, card_sender):
         from siada.im.feishu.stream_consumer import LarkStreamConsumer
         return LarkStreamConsumer(card_sender=card_sender, mode="direct")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "verbose"), [("direct", True), ("relay", True), ("direct", False)])
+async def test_curr_time_card_displays_name_and_utc_result(mode, verbose):
+    from siada.im.feishu.stream_consumer import LarkStreamConsumer
+
+    output = "It is 2026-12-17 09:00:00 UTC."
+    events = [
+        _raw(_make_response_created()),
+        *_tool_call_events("clock", "item", "curr_time", "{}"),
+        _tool_result_event("clock", output),
+    ]
+    sender = _make_card_sender()
+    sender._has_credentials.return_value = mode == "direct"
+    await LarkStreamConsumer(sender, mode).consume_stream(
+        _MockRunResultStreaming(events), "request", "chat", verbose=verbose,
+    )
+
+    if not verbose:
+        sender.send_card_get_id.assert_not_called()
+        sender.patch_card_content.assert_not_called()
+        sender.send_card_message.assert_not_called()
+        return
+
+    if mode == "direct":
+        assert "⏳ curr_time" in sender.send_card_get_id.await_args.args[1]
+        card = sender.patch_card_content.await_args.args[1]
+    else:
+        card = sender.send_card_message.await_args.kwargs["content"]
+    assert f"✅ curr_time · {output}" in card
+    assert "{}" not in card

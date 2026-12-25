@@ -1,6 +1,8 @@
 """Observable lifecycle, tree permissions and loop ownership."""
 
 import asyncio
+from io import BytesIO
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -24,11 +26,13 @@ async def test_first_agent_control_after_resume_reads_saved_tree(tmp_path, monke
     )
     child_id = "sa_restored"
     writer = AgentControl(root_id)
+    writer.sender = lambda *_: None
     writer.bind_root(SimpleNamespace(session=session))
     child = ManagedAgentSession(child_id, writer.storage_dir / f"{child_id}.json")
     child.meta.update(rootId=root_id, parentId=root_id)
     writer.register(child_id, root_id, AsyncMock(), session=child)
     child.note("message", "Saved child progress")
+    await writer.close(child_id)
     await writer.shutdown()
 
     agent = SimpleNamespace(name="synthetic-agent")
@@ -40,9 +44,94 @@ async def test_first_agent_control_after_resume_reads_saved_tree(tmp_path, monke
         roster = await dispatch_agent_request(context, {"rootId": root_id, "action": "list"})
         restored = next(view for view in roster["agents"] if view["agent_id"] == child_id)
         assert restored["parentId"] == root_id
-        assert [entry["text"] for entry in restored["entries"]] == ["Saved child progress"]
+        assert restored["status"] == "closed"
+        assert "entries" not in restored
+        history = await dispatch_agent_request(
+            context, {"rootId": root_id, "agentId": child_id, "action": "resume"},
+        )
+        assert [entry["text"] for entry in history["entries"]] == ["Saved child progress"]
     finally:
         await close_agent_control(root_id)
+
+
+@pytest.mark.asyncio
+async def test_agent_roster_fits_stdio_frame_with_large_combined_history():
+    from siada.io.acp.message_builder import ACPMessage
+    from siada.io.acp.transport.stdio import StdioTransport
+
+    control = AgentControl("root")
+    tool_output = "x" * (3 * 1024 * 1024)
+    for index in range(3):
+        child_id = f"child-{index}"
+        session = ManagedAgentSession(child_id)
+        session.note("tool_output", tool_output)
+        await session.enqueue(f"input-{index}", "Queued message", "user")
+        control.register(child_id, "root", AsyncMock(), session=session)
+
+    result = await control.user_request("list", "root")
+    output = BytesIO()
+    transport = StdioTransport(stdout=SimpleNamespace(buffer=output))
+    await transport.connect()
+    try:
+        await transport.send(ACPMessage(method="context/agentResponse", params={
+            "rootId": "root", "requestId": "roster", "result": result,
+        }))
+    finally:
+        await transport.disconnect()
+
+    agents = json.loads(output.getvalue()[1:])["params"]["result"]["agents"]
+    assert [agent["agent_id"] for agent in agents] == ["root", "child-0", "child-1", "child-2"]
+    assert all({"entries", "pending", "result", "error"}.isdisjoint(agent) for agent in agents)
+    assert [agent["pendingCount"] for agent in agents] == [0, 1, 1, 1]
+    detail = await control.user_request("get", "child-0")
+    assert detail["entries"][0]["text"] == tool_output
+
+
+@pytest.mark.asyncio
+async def test_resume_pages_single_agent_history_with_bounded_stdio_frames():
+    from siada.io.acp.message_builder import ACPMessage
+    from siada.io.acp.transport.stdio import StdioTransport
+
+    control = AgentControl("root")
+    session = ManagedAgentSession("child")
+    for index in range(48):
+        session.note("message", f"{index}:" + "x" * (180 * 1024))
+    oversized = "\x00" * (300 * 1024)
+    session.note("message", oversized, entry_id="large")
+    session.note("tool_output", "hidden tool output")
+    control.register("child", "root", AsyncMock(), session=session)
+
+    output = BytesIO()
+    transport = StdioTransport(stdout=SimpleNamespace(buffer=output))
+    await transport.connect()
+    try:
+        page = await control.user_request("resume", "child")
+        assert page["historyBefore"] == 48
+        assert page["entries"][0]["text"].endswith("[truncated for display]")
+        assert page["entries"][1]["text"] == ""
+        assert session.entries[48]["text"] == oversized
+        session.note("message", "Appended while paging")
+        indexes = []
+        while True:
+            await transport.send(ACPMessage(method="context/agentResponse", params={
+                "rootId": "root", "requestId": "page", "result": page,
+            }))
+            indexes[0:0] = [entry["historyIndex"] for entry in page["entries"]]
+            before = page["historyBefore"]
+            if before is None:
+                break
+            page = await control.user_request("history", "child", before=before)
+        assert indexes == list(range(50))
+        assert max(map(len, output.getvalue().split(b"\n"))) < 300 * 1024
+        for index in range(70):
+            session.note("message", f"Short message {index}")
+        recent = await control.user_request("resume", "child")
+        assert recent["historyBefore"] == 57
+        assert len(recent["entries"]) == 64
+        with pytest.raises(AgentControlError, match="Invalid agent history cursor"):
+            await control.user_request("history", "child", before=True)
+    finally:
+        await transport.disconnect()
 
 
 @pytest.mark.asyncio
@@ -323,3 +412,70 @@ async def test_close_blocks_new_descendants_during_cancellation_cleanup():
     await control.close("child")
     assert task.cancelled()
     assert all(item["agent_id"] != "escaped" for item in control.list_agents())
+
+
+@pytest.mark.asyncio
+async def test_turn_cancellation_during_command_scope_cleanup_releases_running_status():
+    import threading
+
+    control = AgentControl("root")
+    control.sender = lambda *_: None
+    in_turn = asyncio.Event()
+    in_cancel = threading.Event()
+    release_cancel = threading.Event()
+
+    async def root_turn():
+        async with control.turn("root") as agent:
+            original_cancel = agent.command_scope.cancel
+
+            def slow_cancel():
+                in_cancel.set()
+                release_cancel.wait(timeout=2)
+                original_cancel()
+
+            agent.command_scope.cancel = slow_cancel
+            in_turn.set()
+            await asyncio.sleep(10)
+
+    task = asyncio.create_task(root_turn())
+    await in_turn.wait()
+    task.cancel()
+    while not in_cancel.is_set():
+        await asyncio.sleep(0.01)
+    # While command_scope.cancel() is still running, the turn remains reserved.
+    assert control.snapshot("root").status == "running"
+    with pytest.raises(AgentControlError, match="running"):
+        async with control.turn("root"):
+            pass
+    # A second cancellation arrives while command_scope.cancel() is running.
+    task.cancel()
+    release_cancel.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert control.snapshot("root").status == "cancelled"
+    # Subsequent turns must not fail with "Agent is running".
+    async with control.turn("root"):
+        assert control.snapshot("root").status == "running"
+    assert control.snapshot("root").status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_turn_publish_failure_does_not_leave_agent_stuck_running():
+    control = AgentControl("root")
+    fail_once = {"remaining": 1}
+
+    def flaky_sender(_method, _params):
+        if fail_once["remaining"] > 0:
+            fail_once["remaining"] -= 1
+            raise RuntimeError("publish boom")
+
+    control.sender = flaky_sender
+    with pytest.raises(RuntimeError, match="publish boom"):
+        async with control.turn("root"):
+            pass
+
+    assert control.snapshot("root").status == "failed"
+    async with control.turn("root"):
+        assert control.snapshot("root").status == "running"
+    assert control.snapshot("root").status == "completed"

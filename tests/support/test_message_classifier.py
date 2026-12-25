@@ -24,6 +24,20 @@ import pytest
 from siada.support.message_classifier import format_native_items_for_display, is_hidden_runtime_text
 
 
+def test_curr_time_history_replays_stored_output_with_matching_call():
+    output = "It is 2026-12-17 09:00:00 UTC."
+    items = [
+        {"type": "function_call", "name": "curr_time", "call_id": "clock", "arguments": "{}"},
+        {"type": "function_call", "name": "curr_time", "call_id": "pending", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "clock", "output": output},
+    ]
+
+    assert format_native_items_for_display(items) == [
+        {"role": "assistant", "content": f"curr_time · {output}", "subtype": "tool_use"},
+        {"role": "assistant", "content": "curr_time", "subtype": "tool_use"},
+    ]
+
+
 @pytest.mark.parametrize("include_tool_metadata", [False, True])
 @pytest.mark.parametrize("fields,expected", [
     ({"summary": [{"type": "summary_text", "text": "Inspect the call chain."}]}, "Inspect the call chain."),

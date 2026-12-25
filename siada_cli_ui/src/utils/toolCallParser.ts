@@ -3,6 +3,8 @@
  * Parses tool call content from formatters.py output patterns
  */
 
+import { parseSkillCommandOutput } from './skillCommandOutput.js';
+
 /**
  * Tool call patterns matching formatters.py output
  */
@@ -23,6 +25,7 @@ const TOOL_PATTERNS = {
   fact_store: /^Fact memory(?:\s+([\s\S]+))?/,
   fact_feedback: /^Fact feedback(?:\s+([\s\S]+))?/,
   sub_agent: /^Sub-agent task(?::\s*([\s\S]*))?$/,
+  curr_time: /^curr_time(?: · ([\s\S]+))?$/,
   apply_patch: /^Apply patch: (\d+) files? changed/,
 
   lark: /^Send Lark/,
@@ -53,6 +56,7 @@ export function parseToolCall(content: string): ParsedToolCall | null {
   if (!content) return null;
 
   const trimmed = content.trim();
+  if (trimmed.startsWith('✓ ') && parseSkillCommandOutput(trimmed)) return null;
 
   // Try to match each pattern
   for (const [type, pattern] of Object.entries(TOOL_PATTERNS)) {
@@ -250,6 +254,13 @@ function createParsedResult(
         details: (match[1] || '').trim(),
       };
 
+    case 'curr_time':
+      return {
+        type,
+        summary: 'Get current time',
+        details: match[1],
+      };
+
     case 'apply_patch':
       return {
         type,
@@ -374,6 +385,9 @@ export function formatCompactSummary(groups: Map<ToolType, ParsedToolCall[]>): s
       case 'sub_agent':
 
         parts.push(count === 1 ? '1 sub-agent task' : `${count} sub-agent tasks`);
+        break;
+      case 'curr_time':
+        parts.push(count === 1 ? 'Get current time' : `${count} time checks`);
         break;
       case 'apply_patch':
         parts.push(count === 1 ? 'Patch 1 file set' : `${count} patch sets`);

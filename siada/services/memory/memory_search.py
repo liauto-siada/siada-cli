@@ -147,7 +147,9 @@ class MemorySearch:
         query: str,
         limit: int = 10,
         snippet_max_chars: int = 300,
-        source_filter: Optional[str] = None
+        source_filter: Optional[str] = None,
+        *,
+        raise_on_error: bool = False,
     ) -> List[SearchResult]:
         """
         Search memory using FTS5 full-text search.
@@ -157,12 +159,15 @@ class MemorySearch:
             limit: Maximum number of results to return
             snippet_max_chars: Maximum characters in result snippet
             source_filter: Optional filter by source ('memory' or 'session')
+            raise_on_error: Propagate unavailable searches and query errors to the caller.
             
         Returns:
             List of SearchResult objects sorted by relevance (BM25 score)
         """
         if not self.conn or not self.fts_available:
             logger.warning("[memory-search] Search not available (FTS5 not initialized)")
+            if raise_on_error:
+                raise RuntimeError("Memory search is not available.")
             return []
         
         if not query or not query.strip():
@@ -229,6 +234,8 @@ class MemorySearch:
             
         except Exception as e:
             logger.error(f"[memory-search] Search failed: {e}")
+            if raise_on_error:
+                raise
             return []
     
     def _build_fts_query(self, raw_query: str) -> Optional[str]:

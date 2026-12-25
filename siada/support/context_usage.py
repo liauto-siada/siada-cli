@@ -1,20 +1,18 @@
 """Publish committed context-window usage to interactive frontends."""
 
 import time
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
 
+from siada.agent_hub.context_filter.request_token_estimator import RequestTokenBaseline
 from siada.agent_hub.context_filter.utils import calculate_tokens
 from siada.foundation.logging import logger
 from siada.provider.token_counting import context_token_counting_info
 
 
 def publish_restored_context_usage(session: Any, session_data: Any) -> None:
-    """Estimate restored effective messages without preparing a model request.
-
-    Dynamic instructions and tool schemas are not yet assembled on resume.
-    This display-only estimate leaves actual usage and admission anchors intact.
-    """
+    """Display restored context usage without preparing a model request."""
     config = session.siada_config
     if getattr(getattr(config, "io", None), "acp_enabled", False) is not True:
         return
@@ -45,6 +43,25 @@ def publish_restored_context_usage(session: Any, session_data: Any) -> None:
             else:
                 messages = native
         context = SimpleNamespace(session=session, model_run_config=config.llm_config)
+        baseline = getattr(session.state, "context_token_baseline", None)
+        if snapshot is not None and isinstance(baseline, RequestTokenBaseline):
+            count = len(baseline.items)
+            saved_model = session_data.metadata.get("model_name")
+            if (baseline.session_id == session.session_id
+                    and baseline.restore_generation == snapshot.get("restore_generation", 0)
+                    and (not saved_model or saved_model == config.llm_config.model_name)
+                    and messages[:count] == baseline.items):
+                send = getattr(config.io, "_send_lifecycle_event", None)
+                if callable(send):
+                    context_size = baseline.context_tokens
+                    if len(messages) > count:
+                        info = context_token_counting_info(context)
+                        context_size += calculate_tokens(
+                            info.model_name or config.llm_config.model_name,
+                            messages[count:], counting_info=info,
+                        )
+                    _send_context_usage(send, config.llm_config, context_size)
+                return
         publish_context_usage(context, messages, instructions=None)
     except Exception as error:
         logger.warning("Failed to publish restored context usage: %s", error)
@@ -81,13 +98,17 @@ def publish_context_usage(
         context_size += calculate_tokens(
             model_name, instructions or "", counting_info=counting_info,
         )
-        context_max = model_config.context_window
-        send({
-            "type": "token_usage",
-            "context_size": context_size,
-            "context_max": context_max,
-            "message": f"{context_size:,} / {context_max:,} tokens",
-            "timestamp": time.time(),
-        })
+        _send_context_usage(send, model_config, context_size)
     except Exception as error:
         logger.warning("Failed to publish committed context usage: %s", error)
+
+
+def _send_context_usage(send: Callable[[dict], Any], model_config: Any, context_size: int) -> None:
+    context_max = model_config.context_window
+    send({
+        "type": "token_usage",
+        "context_size": context_size,
+        "context_max": context_max,
+        "message": f"{context_size:,} / {context_max:,} tokens",
+        "timestamp": time.time(),
+    })

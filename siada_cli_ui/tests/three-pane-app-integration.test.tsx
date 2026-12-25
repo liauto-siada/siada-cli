@@ -161,9 +161,11 @@ async function harness(rows = 24, columns = 80, noAltScreen = false, initialAgen
     close() { app.unmount(); app.cleanup(); } };
 }
 
-function managedWire(test: Awaited<ReturnType<typeof harness>>, deferResume = false) {
+function managedWire(test: Awaited<ReturnType<typeof harness>>, deferResume = false, deferHistory = false) {
   const rootId = 'synthetic-three-pane-acp';
   const pendingResumes: Array<() => void> = [];
+  const pendingHistory: Array<() => void> = [];
+  const historyPages = new Map<number, Pick<ManagedAgentView, 'rootId' | 'agent_id' | 'entries' | 'historyBefore'>>();
   const views = new Map<string, ManagedAgentView>([
     ['root', { agent_id: rootId, rootId, parentId: null, title: 'Main agent',
       status: 'idle', turn_id: 0, model: 'synthetic', nextModel: 'synthetic',
@@ -179,6 +181,7 @@ function managedWire(test: Awaited<ReturnType<typeof harness>>, deferResume = fa
     const target = views.get(params.agentId === rootId ? 'root' : String(params.agentId));
     let result: unknown = target;
     if (params.action === 'list') result = { agents: [...views.values()] };
+    if (params.action === 'history') result = historyPages.get(Number(params.before));
     if (params.action === 'input') result = { accepted: true };
     if (params.action === 'interrupt' && target) {
       target.status = 'cancelled';
@@ -189,6 +192,7 @@ function managedWire(test: Awaited<ReturnType<typeof harness>>, deferResume = fa
       requestId: params.requestId, rootId, result: JSON.parse(JSON.stringify(result)),
     });
     if (deferResume && params.action === 'resume') pendingResumes.push(reply);
+    else if (deferHistory && params.action === 'history') pendingHistory.push(reply);
     else queueMicrotask(reply);
   });
   for (const view of views.values()) test.adapter.emit('context/agentSnapshot', view);
@@ -201,7 +205,7 @@ function managedWire(test: Awaited<ReturnType<typeof harness>>, deferResume = fa
     test.keyboard('mouserelease', { sequence: `\x1b[<0;${column};${row + 1}m` });
     await pause();
   };
-  return { views, requests, click, confirmResume: () => {
+  return { views, requests, click, historyPages, pendingHistory, confirmResume: () => {
     const reply = pendingResumes.shift();
     expect(reply).toBeDefined();
     reply!();
@@ -209,6 +213,101 @@ function managedWire(test: Awaited<ReturnType<typeof harness>>, deferResume = fa
 }
 
 describe('managed agent real UI routing', () => {
+  it('prefetches near the top and preserves the full-screen reading position across prepends', async () => {
+    const test = await harness(30, 120);
+    setUiLanguage('en');
+    const wire = managedWire(test, false, true);
+    try {
+      const agent = wire.views.get('sa_a')!;
+      Object.assign(agent, {
+        sequence: 2, status: 'completed', historyBefore: 2,
+        entries: Array.from({ length: 40 }, (_, i) => ({
+          historyIndex: i + 2, kind: 'message', text: `Agent answer row ${String(i).padStart(2, '0')}`,
+        })),
+      });
+      wire.historyPages.set(2, {
+        rootId: agent.rootId, agent_id: agent.agent_id, historyBefore: 1,
+        entries: [{ historyIndex: 1, kind: 'user', text: 'Earlier user prompt' }],
+      });
+      wire.historyPages.set(1, {
+        rootId: agent.rootId, agent_id: agent.agent_id, historyBefore: null,
+        entries: [{ historyIndex: 0, kind: 'message', text: 'Earlier agent message' }],
+      });
+      await vi.waitFor(() => expect(test.frame).toContain('Agent A'));
+      await wire.click('Agent A');
+      await vi.waitFor(() => expect(test.frame).toContain('Agent answer row 39'));
+      expect(wire.pendingHistory).toHaveLength(0);
+      for (let i = 0; i < 40 && !wire.pendingHistory.length; i++) {
+        test.keyboard('up', { ctrl: true });
+        await pause();
+      }
+      expect(wire.pendingHistory).toHaveLength(1);
+      // Stay within the prefetch range after the first prepend, independent of banner height.
+      test.keyboard('up', { ctrl: true });
+      await pause();
+      expect(test.frame).not.toContain('Agent answer row 00');
+      const answerRows = () => test.frame.split('\n')
+        .flatMap((line, row) => line.includes('Agent answer row') ? [[row, line.trim()]] : []);
+      const beforePrepend = answerRows().slice(1, 4);
+      expect(beforePrepend).toHaveLength(3);
+      wire.pendingHistory.shift()!();
+      await vi.waitFor(() => expect(wire.pendingHistory).toHaveLength(1));
+      wire.pendingHistory.shift()!();
+      await vi.waitFor(() => expect(test.messages.some(message => message.content === 'Earlier agent message')).toBe(true));
+      for (const row of beforePrepend) expect(answerRows()).toContainEqual(row);
+      test.keyboard('home', { ctrl: true });
+      await vi.waitFor(() => expect(test.frame).toContain('Earlier agent message'));
+      expect(test.frame).not.toContain('Older history');
+    } finally { test.close(); setUiLanguage('zh-CN'); }
+  }, 15000);
+
+  it('replays recent child history in native scrollback and pages deeper through the reader', async () => {
+    const test = await harness(30, 120, true);
+    setUiLanguage('en');
+    const wire = managedWire(test);
+    try {
+      const agent = wire.views.get('sa_a')!;
+      Object.assign(agent, {
+        sequence: 2, status: 'completed', historyBefore: 2,
+        entries: [{ historyIndex: 2, kind: 'message',
+          text: `Recent agent message\n\n\`\`\`text\n${'recent output line\n'.repeat(960)}\`\`\`` }],
+      });
+      wire.historyPages.set(2, {
+        rootId: agent.rootId, agent_id: agent.agent_id, historyBefore: 1,
+        entries: [{ historyIndex: 1, kind: 'message',
+          text: `Replayed earlier message\n\n\`\`\`text\n${'earlier output line\n'.repeat(72)}\`\`\`` }],
+      });
+      wire.historyPages.set(1, {
+        rootId: agent.rootId, agent_id: agent.agent_id, historyBefore: null,
+        entries: [{ historyIndex: 0, kind: 'message', text: 'Reader-only oldest message' }],
+      });
+      await vi.waitFor(() => expect(test.frame).toContain('Agent A'));
+      test.keyboard('paste', { sequence: '/agents', insertable: true });
+      await vi.waitFor(() => expect(test.frame).toMatch(/^\s*›\s+agents\b/m));
+      test.keyboard('return');
+      await vi.waitFor(() => expect(test.frame).toContain('Browse hierarchy'));
+      test.keyboard('down');
+      await vi.waitFor(() => expect(test.frame).toContain('Switch to Agent A'));
+      test.keyboard('return');
+      await vi.waitFor(() => expect(test.screen.history()).toContain('Recent agent message'));
+      const scrollback = test.screen.history();
+      expect(scrollback.indexOf('Replayed earlier message')).toBeGreaterThanOrEqual(0);
+      expect(scrollback.indexOf('Replayed earlier message')).toBeLessThan(scrollback.indexOf('Recent agent message'));
+      expect(wire.requests).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'history', before: 1 }));
+      await vi.waitFor(() => expect(test.frame).toContain('Ctrl+T for earlier history'));
+      test.keyboard('t', { ctrl: true });
+      await vi.waitFor(() => expect(test.frame).toContain('Ctrl+End to live output'));
+      test.keyboard('home', { ctrl: true });
+      await vi.waitFor(() => expect(test.frame).toContain('Reader-only oldest message'));
+      expect(wire.requests).toHaveBeenCalledWith(expect.objectContaining({
+        agentId: 'sa_a', action: 'history', before: 1,
+      }));
+      test.keyboard('end', { ctrl: true });
+      await vi.waitFor(() => expect(test.frame).not.toContain('Ctrl+End to live output'));
+      expect(test.screen.history()).not.toContain('Reader-only oldest message');
+    } finally { test.close(); setUiLanguage('zh-CN'); }
+  }, 15000);
+
   it('renders restored and live session cache usage for the focused agent only', async () => {
     const previousItems = configManager.get('statusbarItems');
     configManager.set('statusbarItems', ['model', 'hit_rate']);
@@ -290,7 +389,7 @@ describe('managed agent real UI routing', () => {
       })));
       expect(wire.requests.mock.calls.some(([params]) =>
         params.action === 'input' && params.text === '/resume latest')).toBe(false);
-      await vi.waitFor(() => expect(test.frame).not.toContain('Main agent⌄ › Agent A'));
+      expect(test.frame).toContain('Main agent⌄ › Agent A');
       const listCount = wire.requests.mock.calls.filter(([params]) => params.action === 'list').length;
       const restored: ManagedAgentView = { ...wire.views.get('sa_b')!, agent_id: 'sa_restored',
         title: 'Restored child', status: 'completed', sequence: 1,
@@ -561,7 +660,7 @@ describe('three-pane real App and ACP state', () => {
       // handle follows the pointer and stays highlighted while it is held.
       const middleIndex = Math.floor(29 / 2);
       test.keyboard('mouseclick', { sequence: `\x1b[<0;${edge};3M` });
-      test.keyboard('mousemove', { sequence: `\x1b[<35;${edge - 20};3M` });
+      test.keyboard('mousemove', { sequence: `\x1b[<32;${edge - 20};3M` });
       test.keyboard('mouserelease', { sequence: `\x1b[<0;${edge - 20};3m` });
       await vi.waitFor(() => expect(test.frame.split('\n').slice(0, 29).every((line, index) =>
         sliceByWidth(line, 100 - DIFF_RAIL_WIDTH, 1) === (index === middleIndex ? '»' : '┃'))).toBe(true));
@@ -605,9 +704,14 @@ describe('three-pane real App and ACP state', () => {
       }));
       await vi.waitFor(() => expect(test.frame.match(/No changes detected\./g)).toHaveLength(1));
       expect(test.frame).toContain('0 files');
-      expect(test.frame).toContain('History');
+      expect(test.frame).toContain('▸ History');
       expect(test.frame).toContain('Working tree');
-      expect(test.frame).toContain('Synthetic commit');
+      expect(test.frame).not.toContain('Synthetic commit');
+      test.keyboard('mouseclick', { sequence: `\x1b[<0;${noAltScreen ? 6 : 80};1M` });
+      test.keyboard('mouserelease', { sequence: `\x1b[<0;${noAltScreen ? 6 : 80};1m` });
+      await pause();
+      test.keyboard('h');
+      await vi.waitFor(() => expect(test.frame).toContain('Synthetic commit'));
       expect(test.messages.some(message => message.content.includes('No changes detected.'))).toBe(false);
       expect(test.interrupt).not.toHaveBeenCalled();
     } finally { test.close(); }
@@ -928,9 +1032,9 @@ describe('three-pane real App and ACP state', () => {
           ],
         },
       }));
-      await vi.waitFor(() => expect(test.frame).toContain('History'));
+      await vi.waitFor(() => expect(test.frame).toContain('▸ History'));
       expect(test.frame).toContain('Working tree');
-      expect(test.frame).toContain('Add parser');
+      expect(test.frame).not.toContain('Add parser');
       expect(test.frame).toContain('src/a.ts');
 
       // Expand a working-tree patch, then apply a watcher snapshot that adds a
@@ -970,6 +1074,10 @@ describe('three-pane real App and ACP state', () => {
       await vi.waitFor(() => expect(test.frame).toContain('src/live.ts'));
       expect(test.frame).toContain('+live line');
       expect(test.frame).not.toContain('+old line');
+
+      test.keyboard('h');
+      await vi.waitFor(() => expect(test.frame).toContain('Initial import'));
+      expect(test.frame).toContain('Add parser');
 
       const lines = test.frame.split('\n');
       const row = lines.findIndex(line => line.includes('Initial import'));
@@ -1103,6 +1211,88 @@ describe('three-pane real App and ACP state', () => {
     } finally { test.close(); }
   });
 
+  it('ignores conversation wheel scrolling while the docked /diff pane owns focus and supports diff selection copy', async () => {
+    clipboard.copy.mockReset().mockResolvedValue('native');
+    const send = vi.spyOn(SiadaACPClient.prototype, 'sendMessage');
+    const test = await harness(24, 120);
+    try {
+      test.update({ reason: 'banner_info', content: JSON.stringify({
+        version: 'synthetic', working_dir: '.', model: 'synthetic',
+        session_id: 'synthetic-three-pane-acp',
+        slash_commands: [{ name: 'diff', description: 'Show git diff', execution_mode: 'immediate' }],
+      }) });
+      test.lifecycle({ type: 'message_start', message_type: 'answer', message_id: 'scroll-msg' });
+      test.lifecycle({
+        type: 'content_delta',
+        delta: Array.from({ length: 60 }, (_, i) => `CONV_LINE_${i}`).join('\n'),
+        is_final: true,
+        stream_start_id: 'scroll-msg',
+      });
+      await vi.waitFor(() => expect(test.frame).toContain('CONV_LINE_59'));
+
+      test.keyboard('paste', { sequence: '/diff', insertable: true }); await pause();
+      test.keyboard('return');
+      await vi.waitFor(() => expect(test.frame).toContain('Reading Git diff…'));
+      const requestId = send.mock.calls.find(([content]) => content === '/diff')?.[2]?.requestId;
+      expect(requestId).toBeTruthy();
+
+      (test.adapter as any).tryParseACPJson(JSON.stringify({
+        jsonrpc: '2.0', method: '_ui/commandResult',
+        params: {
+          commandId: 'diff-command', requestId, command: 'diff', content: '',
+          files: [{ path: 'src/a.ts', status: 'M', additions: 1, deletions: 1, binary: false }],
+        },
+      }));
+      await vi.waitFor(() => expect(test.frame).toContain('src/a.ts'));
+
+      // Click the file row to focus the docked diff pane and expand its patch.
+      const lines1 = test.frame.split('\n');
+      const fileRow = lines1.findIndex(line => line.includes('src/a.ts'));
+      const fileX = stringWidth(lines1[fileRow].slice(0, lines1[fileRow].indexOf('src/a.ts'))) + 2;
+      test.keyboard('mouseclick', { sequence: `\x1b[<0;${fileX};${fileRow + 1}M` });
+      test.keyboard('mouserelease', { sequence: `\x1b[<0;${fileX};${fileRow + 1}m` });
+      await vi.waitFor(() => expect(test.notifications.some(item => item.method === 'ui/requestDiffFile')).toBe(true));
+
+      (test.adapter as any).tryParseACPJson(JSON.stringify({
+        jsonrpc: '2.0', method: 'ui/diffFileResult',
+        params: {
+          requestId, path: 'src/a.ts',
+          content: '@@ -1 +1 @@\n-oldLineValue\n+newLineValue',
+        },
+      }));
+      await vi.waitFor(() => expect(test.frame).toContain('+newLineValue'));
+
+      // Drag to select & copy inside the docked diff pane.
+      const lines2 = test.frame.split('\n');
+      const patchRow = lines2.findIndex(line => line.includes('newLineValue'));
+      expect(patchRow, test.frame).toBeGreaterThanOrEqual(0);
+      const patchX = stringWidth(lines2[patchRow].slice(0, lines2[patchRow].indexOf('newLineValue'))) + 1;
+      test.keyboard('mouseclick', { sequence: `\x1b[<0;${patchX};${patchRow + 1}M` });
+      test.keyboard('mousemove', { sequence: `\x1b[<32;${patchX + 12};${patchRow + 1}M` });
+      await pause(40);
+      test.keyboard('mouserelease', { sequence: `\x1b[<0;${patchX + 12};${patchRow + 1}m` });
+      await pause(40);
+      expect(clipboard.copy.mock.calls.at(-1)?.[0]).toBe('newLineValue');
+
+      // Focus is still on the diff pane: scrolling with the wheel over the
+      // conversation area must NOT scroll the conversation.
+      const convVisibleBefore = test.frame.split('\n').map(line => sliceByWidth(line, 0, 50)).join('\n');
+      expect(convVisibleBefore).toContain('CONV_LINE_59');
+      test.keyboard('wheelup', { sequence: '\x1b[<64;10;5M' });
+      await pause(40);
+      const convVisibleAfter = test.frame.split('\n').map(line => sliceByWidth(line, 0, 50)).join('\n');
+      expect(convVisibleAfter).toBe(convVisibleBefore);
+
+      // Clicking the conversation side returns focus; now wheelup scrolls the conversation.
+      test.keyboard('mouseclick', { sequence: '\x1b[<0;10;5M' });
+      test.keyboard('mouserelease', { sequence: '\x1b[<0;10;5m' });
+      await pause(40);
+      test.keyboard('wheelup', { sequence: '\x1b[<64;10;5M' });
+      await pause(40);
+      expect(test.frame).not.toContain('CONV_LINE_59');
+    } finally { test.close(); }
+  });
+
   it('exports through the real input and writes the rendered conversation without a backend request', async () => {
     const actual = await vi.importActual<typeof import('../src/utils/conversationExport.js')>(
       '../src/utils/conversationExport.js');
@@ -1174,9 +1364,9 @@ describe('three-pane real App and ACP state', () => {
     } finally { test.close(); }
   });
 
-  it('preserves the latest check, replays records once and clears them on history replacement', async () => {
+  it('replays positioned Goal events once and keeps legacy verdicts in Goal detail', async () => {
     const test = await harness(24, 100);
-    const goal = { objective: 'Verify restored evidence', status: 'active', createdAt: '2026-01-01T00:00:00Z', turns: 1 };
+    const goal = { id: 'current-goal', objective: 'Verify restored evidence', status: 'active', createdAt: '2026-01-01T00:00:00Z', turns: 1 };
     const result = { id: 'stable-check', achieved: false, outcome: 'not_achieved', continuing: true,
       objective: goal.objective, turns: 1, elapsedSeconds: 3, tokensUsed: 0,
       reason: 'Missing Windows evidence', nextAction: 'Run Windows checks' };
@@ -1201,12 +1391,42 @@ describe('three-pane real App and ACP state', () => {
       await pause();
       test.adapter.emit('context:goalState', snapshot);
       await pause();
-      expect(records()).toHaveLength(1);
-      expect(records()[0].id).toBe('goal_result_stable-check');
-      expect(test.frame).toContain('Continuing');
+      expect(records()).toHaveLength(0);
+      test.keyboard('tab'); await pause(); test.keyboard('return'); await pause();
+      expect(test.frame).toContain('Missing Windows evidence');
+      test.keyboard('escape'); await pause();
+
+      const sessionId = 'synthetic-three-pane-acp';
+      const replayed = { ...result, sessionId, goalId: goal.id, afterEventId: 'answer' };
+      const history = { sessionId, snapshotId: 'first', messages: [
+        { role: 'user', content: 'Restored session', eventId: 'question' },
+        { role: 'assistant', content: 'First answer', eventId: 'answer' },
+        { role: 'system', content: '', subtype: 'goal_result', goalResult: replayed },
+        { role: 'user', content: 'Next turn', eventId: 'next' },
+      ], goalResults: [replayed] };
+      test.adapter.emit('ui:loadHistory', history);
+      test.adapter.emit('context:goalState', { goal, verifying: false, result: replayed });
+      await pause();
+      expect(test.messages.map(message => message.content)).toEqual(['Restored session', 'First answer', '', 'Next turn']);
+      expect(records()[0].id).toBe(`goal_result_${sessionId}_stable-check`);
+      const later = { ...replayed, id: 'later-check', turns: 2, afterEventId: 'next' };
+      test.adapter.emit('context:goalState', { goal, verifying: true, sessionId, verificationId: later.id });
+      test.adapter.emit('context:goalState', { goal, verifying: false, result: later });
+      await pause();
+      expect(records()).toHaveLength(2);
+      const pulled = { ...history, snapshotId: 'second', goalResults: [replayed, later], messages: [
+        ...history.messages, { role: 'system', content: '', subtype: 'goal_result', goalResult: later },
+      ] };
+      test.adapter.emit('session:pullHistoryDone', pulled);
+      test.adapter.emit('session:pullHistoryDone', pulled);
+      test.adapter.emit('session:pullHistoryDone', { ...pulled, sessionId: 'other-session', messages: [] });
+      await pause();
+      expect(records().map(message => message.id)).toEqual([
+        `goal_result_${sessionId}_stable-check`, `goal_result_${sessionId}_later-check`,
+      ]);
       test.adapter.emit('context:goalState', { goal: null, verifying: false, notice: 'Goal cleared.' });
       await pause();
-      expect(records()).toHaveLength(1);
+      expect(records()).toHaveLength(2);
       expect(test.frame).not.toContain('› Goal');
 
       test.adapter.emit('ui:loadHistory', { messages: [{ role: 'user', content: 'Another session' }] });
@@ -1245,6 +1465,35 @@ describe('three-pane real App and ACP state', () => {
       await vi.waitFor(() => expect(test.frame).toContain('[Image #1]'));
       expect(test.frame).toContain('已添加图片');
       expect(clipboard.text).not.toHaveBeenCalled();
+    } finally { test.close(); }
+  });
+
+  it('sends only the original image on ACP after undoing an image replacement', async () => {
+    const originalPath = '/synthetic/first.png';
+    clipboard.image
+      .mockResolvedValueOnce({ filePath: originalPath, mediaType: 'image/png' })
+      .mockResolvedValueOnce({ filePath: '/synthetic/second.png', mediaType: 'image/png' });
+    const test = await harness(24, 100);
+    try {
+      test.keyboard('paste', { sequence: '🖼️ compare ', insertable: true });
+      await vi.waitFor(() => expect(test.frame).toContain('compare'));
+      test.keyboard('v', { ctrl: true });
+      await vi.waitFor(() => expect(test.frame).toContain('[Image #1]'));
+      test.keyboard('backspace');
+      await vi.waitFor(() => expect(test.frame).not.toContain('[Image #'));
+      test.keyboard('paste', { sequence: '' });
+      await vi.waitFor(() => expect(test.frame).toContain('[Image #2]'));
+      // One undo removes the replacement; the next restores the deleted original.
+      test.keyboard('z', { ctrl: true });
+      test.keyboard('z', { ctrl: true });
+      await vi.waitFor(() => expect(test.frame).toContain('[Image #1]'));
+      expect(test.frame).not.toContain('[Image #2]');
+      await pause(); // Let the harness commit the new keyboard handler before Enter.
+      test.keyboard('return');
+      await vi.waitFor(() => expect(test.sent).toHaveBeenCalledWith(expect.objectContaining({
+        method: 'agent/execute',
+        params: { prompt: '🖼️ compare [Image #1]', image_paths: [originalPath] },
+      })));
     } finally { test.close(); }
   });
 
@@ -1555,7 +1804,9 @@ describe('three-pane real App and ACP state', () => {
       test.keyboard('return');
       await pause();
       expect(test.sent).toHaveBeenCalledWith(expect.objectContaining({
-        method: 'agent/execute', params: { prompt: 'Draft 中文 input' },
+        method: 'agent/execute', params: {
+          prompt: 'Draft 中文 input', ...(interactive ? { historyObservation: false } : {}),
+        },
       }));
     } finally { test.close(); }
   });

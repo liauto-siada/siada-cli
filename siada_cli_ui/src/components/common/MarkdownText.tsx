@@ -91,6 +91,12 @@ function renderMarkdownLine(line: string, dimColor: boolean = false): React.Reac
 export const MarkdownText: React.FC<MarkdownTextProps> = ({ content, dimColor = false, availableWidth, maxDiagramHeight, initialCodeFence }) => {
   const { stdout } = useStdout();
   const terminalWidth = stdout?.columns || 80;
+  // Tables and diagrams must be laid out for the slot that renders them, not
+  // for the whole window: a docked /diff pane narrows the conversation column
+  // while stdout.columns still reports the full terminal. Laying a table out
+  // for the window makes every row wider than its container, so Ink wraps the
+  // border strings and the table collapses into misaligned rows.
+  const renderWidth = Math.max(availableWidth ?? (terminalWidth - 2), 1);
   useThemeVersion(); // repaint with the new palette after /theme
   
   logger.debug('MarkdownText: Rendering with custom markdown parser', {
@@ -131,9 +137,8 @@ export const MarkdownText: React.FC<MarkdownTextProps> = ({ content, dimColor = 
   function renderFence(closed: boolean): React.ReactNode {
     const source = codeBlockLines.join('\n');
     if (closed && !continuedCodeBlock && /^(mermaid|mmd)$/i.test(codeBlockLang ?? '')) {
-      const width = availableWidth ?? Math.max(terminalWidth - 2, 0);
-      const art = renderMermaidDiagram(source, width, maxDiagramHeight);
-      if (art) return <MermaidDiagram art={art} dimColor={dimColor} availableWidth={width} />;
+      const art = renderMermaidDiagram(source, renderWidth, maxDiagramHeight);
+      if (art) return <MermaidDiagram art={art} dimColor={dimColor} availableWidth={renderWidth} />;
     }
     return colorizeCode({
       code: source,
@@ -206,7 +211,7 @@ export const MarkdownText: React.FC<MarkdownTextProps> = ({ content, dimColor = 
             key={`table_${currentKey++}`}
             headers={tableHeaders}
             rows={tableRows}
-            terminalWidth={terminalWidth}
+            terminalWidth={renderWidth}
           />
         );
       }
@@ -251,7 +256,7 @@ export const MarkdownText: React.FC<MarkdownTextProps> = ({ content, dimColor = 
         key={`table_${currentKey++}`}
         headers={tableHeaders}
         rows={tableRows}
-        terminalWidth={terminalWidth}
+        terminalWidth={renderWidth}
       />
     );
   }

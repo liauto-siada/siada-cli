@@ -2,6 +2,7 @@
 
 from typing import Optional
 
+from ...models.claude.rules import get_claude_rules_section
 from ...models.default.rules import _get_default_rules_section
 from ...models.gpt5.rules import _get_gpt5_rules_section
 from ...models.gpt6.rules import _get_gpt6_rules_section
@@ -43,4 +44,8 @@ def get_rules_for_profile(cwd: str, os_name: str, home_dir: str, interactive_mod
         return _get_gpt6_rules_section(cwd, os_name, home_dir, interactive_mode)
     if profile.family is PromptFamily.GPT5:
         return _get_gpt5_rules_section(cwd, os_name, home_dir, interactive_mode)
+    if profile.family is PromptFamily.CLAUDE:
+        return get_claude_rules_section(
+            cwd, os_name, home_dir, interactive_mode, model_name=profile.model_name
+        )
     return _get_default_rules_section(cwd, os_name, home_dir, interactive_mode)

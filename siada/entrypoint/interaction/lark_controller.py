@@ -22,7 +22,11 @@ Delegated components (under siada/im/feishu/):
 """
 
 import asyncio
+from collections.abc import Awaitable, Callable
+from hashlib import sha256
+import json
 import logging
+import mimetypes
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
@@ -47,6 +51,7 @@ from siada.io.feishu_io import LarkIO
 
 if TYPE_CHECKING:
     from siada.entrypoint.interaction.running_config import RunningConfig
+    from siada.services.proactive.models import NoteAttachment
     from siada.session.ownership import SessionOwner
     from siada.session.session_models import RunningSession
 
@@ -127,6 +132,8 @@ class LarkController(ImController):
         self._lark_io: Optional[LarkIO] = None
         self._task: Optional[asyncio.Task] = None
         self._running = False
+        self._note_writer: Callable[[str, str, "NoteAttachment | None"], Awaitable[int]] | None = None
+        self._note_chats: dict[Path, set[str]] = {}
 
         # Per-chat active task tracking (keyed by task_key = chat_id)
         from siada.im.feishu.lark_agent_executor import ActiveTaskEntry
@@ -165,7 +172,7 @@ class LarkController(ImController):
 
         # Initialize thread router (depends on session_cache)
         self._thread_router = ThreadSessionRouter(
-            get_session=self._session_cache.get,
+            get_session=self._session_resolver.get_or_load,
             get_routed_session_id=self._get_routed_session_id,
         )
         logger.debug("[LarkController.__init__] END")
@@ -491,6 +498,117 @@ class LarkController(ImController):
     def _resolve_task_key(self, msg: IMMessage) -> str:
         return msg.chat_id
 
+    def set_note_writer(
+        self, writer: Callable[[str, str, "NoteAttachment | None"], Awaitable[int]],
+    ) -> None:
+        self._note_writer = writer
+
+    def _load_note_chats(self, path: Path) -> set[str]:
+        if path not in self._note_chats:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                data = []
+            if not isinstance(data, list) or not all(isinstance(chat, str) for chat in data):
+                raise ValueError("Invalid note chat state")
+            self._note_chats[path] = set(data)
+        return self._note_chats[path]
+
+    async def _handle_note_mode(self, msg: IMMessage) -> bool:
+        parts = msg.content.split(None, 1) if msg.content_type == "text" else []
+        is_mode_command = bool(parts and parts[0] == "/mode")
+        if msg.chat_type != "p2p":
+            if not is_mode_command:
+                return False
+            reply = "请在与 Siada 机器人的私聊中使用 /mode。"
+        else:
+            try:
+                path = self._get_im_state_dir() / "note_chats.json"
+                chats = self._load_note_chats(path)
+                if is_mode_command:
+                    reply = self._change_note_mode(path, chats, msg.chat_id, parts[1:])
+                elif msg.chat_id not in chats:
+                    return False
+                else:
+                    reply = await self._save_note_message(msg)
+            except (OSError, ValueError):
+                logger.exception("Failed to read or update Lark note mode")
+                reply = "无法读取或更新当前模式，请稍后重试。"
+        await self._card_sender.send_im(msg.request_id, msg.chat_id, reply, content_type="text")
+        return True
+
+    def _change_note_mode(
+        self, path: Path, chats: set[str], chat_id: str, args: list[str],
+    ) -> str:
+        from siada.services.session_storage import write_json
+
+        mode = args[0].strip().lower() if args else ""
+        current = "note" if chat_id in chats else "agent"
+        if mode not in {"agent", "note"}:
+            return f"当前模式：{current}。\n/mode note 保存随手记\n/mode agent 恢复 Agent 对话"
+        if mode != current:
+            updated = chats | {chat_id} if mode == "note" else chats - {chat_id}
+            write_json(path, sorted(updated))
+            self._note_chats[path] = updated
+        if mode == "note":
+            return "已切换到 note 模式。文字、图片、语音和文件会保存到 Siada「随手记」。发送 /mode agent 恢复 Agent 对话。"
+        return "已切换到 agent 模式。可以继续和 Agent 对话。"
+
+    async def _save_note_message(self, msg: IMMessage) -> str:
+        attachment = None
+        if msg.content_type == "text":
+            if not msg.content.strip():
+                return "记录内容不能为空。"
+            if len(msg.content) > 10000:
+                return "随手记最多支持 10000 个字符，请缩短内容后重新发送。"
+            content = msg.content
+        elif msg.content_type in {"image", "audio", "file"}:
+            try:
+                attachment = await self._fetch_note_attachment(msg)
+            except Exception:
+                logger.exception("Failed to fetch Lark note attachment")
+                return "附件未能保存。请确认机器人能读取消息资源，且附件小于 100 MB，再重新发送。"
+            content = attachment.name
+        else:
+            return "note 模式支持文字、图片、语音和文件。发送 /mode agent 恢复 Agent 对话。"
+        try:
+            if self._note_writer is None:
+                raise RuntimeError("Journal service is unavailable")
+            identity = f"{self.platform_name}:{self._app_id}:{msg.chat_id}:{msg.message_id or msg.request_id}"
+            request_id = "lark-note-" + sha256(identity.encode()).hexdigest()
+            await self._note_writer(request_id, content, attachment)
+        except Exception:
+            logger.exception("Failed to save Lark note")
+            return "随手记未能保存。请确认本机 Siada 记事本服务已启动，再重新发送。"
+        return "已保存到 Siada「随手记」。"
+
+    async def _fetch_note_attachment(self, msg: IMMessage) -> "NoteAttachment":
+        from siada.im.feishu.media import fetch_message_resource
+        from siada.services.proactive.models import NOTE_ATTACHMENT_MAX_BYTES, NoteAttachment
+
+        raw = msg.raw.get("event", {}).get("message", {}).get("content", {})
+        metadata = json.loads(raw) if isinstance(raw, str) else raw
+        resource_type = "image" if msg.content_type == "image" else "file"
+        key = metadata.get(f"{resource_type}_key")
+        if not msg.message_id or not isinstance(key, str) or not key:
+            raise ValueError("Missing Feishu message resource identity")
+        resource = await fetch_message_resource(
+            self._card_sender._get_lark_client(), msg.message_id, key, resource_type,
+            max_bytes=NOTE_ATTACHMENT_MAX_BYTES,
+        )
+        if resource is None:
+            raise RuntimeError("Feishu message resource is unavailable")
+        data, server_name, media_type = resource
+        if msg.content_type == "audio" and data.startswith(b"OggS"):
+            media_type = "audio/ogg"
+        label = {"image": "飞书图片", "audio": "飞书语音", "file": "飞书文件"}[msg.content_type]
+        filename = metadata.get("file_name") or server_name
+        name = Path(str(filename).replace("\\", "/")).name.strip()
+        name = "".join(char for char in name if char.isprintable())[:255].strip()
+        if name in {"", ".", ".."}:
+            name = label + (mimetypes.guess_extension(media_type) or "")
+        return NoteAttachment(kind=msg.content_type, name=name, media_type=media_type, data=data)
+
     async def _handle_message(self, msg: IMMessage) -> None:
         """Handle a single incoming message (full pipeline)."""
         # Step 1 & 2: access-control gate + group pre-processing
@@ -506,6 +624,9 @@ class LarkController(ImController):
             msg = result
         else:
             logger.debug("Ignoring message with unknown chat_type=%s", msg.chat_type)
+            return
+
+        if await self._handle_note_mode(msg):
             return
 
         running_config = self._build_running_config()
@@ -639,8 +760,6 @@ class LarkController(ImController):
         # Only gate on P2P tasks — group tasks don't affect IPC delivery
         if not self._has_active_p2p_tasks():
             await self._drain_pending_ipc_messages()
-            result["status"] = "sent"
-            result["queue_size"] = 0
         return result
 
     async def _drain_pending_ipc_messages(self) -> None:

@@ -24,6 +24,7 @@ from siada.services.memory.holographic.marker import (
 from siada.support.message_classifier import is_hidden_runtime_text
 from siada.tools.agent.run_subtask import create_run_subtask_tool
 from siada.tools.ast.ast_tool import list_code_definition_names
+from siada.tools.coder.clock import curr_time
 from siada.tools.coder.file_operator import edit
 from siada.tools.coder.file_search import regex_search_files
 from siada.tools.coder.native_file_tools import (
@@ -85,6 +86,7 @@ class CodeGenAgent(SiadaAgent[CodeAgentContext]):
         left out of the surface entirely.
         """
         from siada.agent_hub.coder.prompt.selection.model_features import (
+            is_gpt63_or_newer_model,
             uses_native_patch_file_tools,
         )
 
@@ -104,6 +106,8 @@ class CodeGenAgent(SiadaAgent[CodeAgentContext]):
             from siada.tools.agent.manage_agent import manage_agent
             base_tools.append(manage_agent)
         base_tools.append(todo_write)
+        if is_gpt63_or_newer_model(model_name):
+            base_tools.append(curr_time)
 
         pwsh = get_run_powershell_tool_if_available()
         if pwsh is not None:
@@ -425,16 +429,6 @@ class CodeGenAgent(SiadaAgent[CodeAgentContext]):
         # user_input = self._inject_holographic_prefetch(user_input, context)
         return user_input
 
-        # repo_map_content = self.generate_repo_map(context)
-
-        # if repo_map_content:
-        #     project_structure = f"Repository Map:\n{repo_map_content}"
-        # else:
-        #     project_structure = "Repository Map: Unable to generate repository map"
-
-        # environment_details = f'<environment_details>\n{project_structure}\n</environment_details>'
-        # return task + '\n' + environment_details
-
     def _uses_git_snapshot(self, context: CodeAgentContext) -> bool:
         """Whether this run of the main coding agent carries the Git snapshot."""
         if self.name != "CodeGenAgent" or getattr(context, "is_subagent", False):
@@ -586,60 +580,3 @@ class CodeGenAgent(SiadaAgent[CodeAgentContext]):
                 f"[holographic-prefetch] Injection failed: {e}", exc_info=True
             )
             return user_input
-
-    def generate_repo_map(self, context: CodeAgentContext) -> str:
-        """
-        Generate repository map for project structure analysis.
-        
-        Args:
-            context: Code agent context containing project information
-            
-        Returns:
-            Repository map content as string
-        """
-        try:
-            if not context.root_dir:
-                return ""
-
-            repo_map = self.get_repo_map_instance(context.root_dir)
-            if not repo_map:
-                return ""
-
-            python_files = []
-            for root, dirs, files in os.walk(context.root_dir):
-                dirs[:] = [d for d in dirs if not d.startswith('.') and d not in [
-                    '__pycache__', 'node_modules', '.git', '.venv', 'venv', 'env'
-                ]]
-
-                for file in files:
-                    if file.endswith('.py') and not file.startswith('.'):
-                        filepath = os.path.join(root, file)
-                        python_files.append(filepath)
-
-            substantial_files = []
-            for filepath in python_files:
-                try:
-                    with open(filepath, 'r', encoding='utf-8') as f:
-                        content = f.read().strip()
-                        if len(content) > 100:
-                            lines = [line.strip() for line in content.split('\n') if line.strip()]
-                            non_comment_lines = [line for line in lines if not line.startswith('#')]
-                            if len(non_comment_lines) > 5:
-                                substantial_files.append(filepath)
-                except Exception:
-                    continue
-
-            if len(substantial_files) > 50:
-                substantial_files = substantial_files[:50]
-
-            result = repo_map.get_repo_map(
-                chat_files=[],
-                other_files=substantial_files,
-                mentioned_fnames=set(),
-                mentioned_idents=set(['class', 'def', 'function'])
-            )
-
-            return result or ""
-
-        except Exception as e:
-            return f"Generate repo map failed: {str(e)}"

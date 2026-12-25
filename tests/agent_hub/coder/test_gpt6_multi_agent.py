@@ -13,10 +13,10 @@ from siada.agent_hub.coder.prompt import code_gen_prompt
 from siada.agent_hub.coder.prompt.models.gpt6.multi_agent import EXPLICIT_REQUEST_ONLY
 from siada.agent_hub.coder.prompt.models.gpt6.templates import get_gpt6_template
 from siada.agent_hub.coder.prompt.sections.capabilities import get_capabilities_section
-from siada.agent_hub.coder.prompt.selection.model_features import is_gpt6_model
 from siada.foundation.code_agent_context import CodeAgentContext
 from siada.session.session_models import RunningSession
 from siada.tools.agent import run_subtask as subtask
+from tests.tools.agent.subtask_fakes import admit_subtask
 from siada.tools.agent.run_subtask import (
     GPT6_RUN_SUBTASK_DOCS,
     RUN_SUBTASK_DOCS,
@@ -26,6 +26,7 @@ from siada.tools.agent.run_subtask import (
 
 
 GPT6_MODELS = (
+    "gpt-6.3-astra",
     "gpt-6.2-astra", "gpt-6.2-sol", "vendor/gpt-6_2-sol",
     "gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "astra",
     "gpt-6.1-terra", "azure-gpt-6_1-terra", "vendor-gpt-6.1-sol",
@@ -52,10 +53,7 @@ def test_primary_delegates_only_on_explicit_requests(
     prompt = code_gen_prompt.get_system_prompt(
         str(tmp_path), model_name=model_name, interactive_mode=interactive_mode,
     )
-    if is_gpt6_model(model_name):
-        assert prompt.startswith(get_gpt6_template(model_name))
-    else:
-        assert prompt.startswith("You are Siada, a highly skilled software engineer")
+    assert prompt.startswith(get_gpt6_template(model_name))
     assert "# Multi-agent role" not in prompt
     assert "You are the primary agent in a team of agents" not in prompt
     assert prompt.count(EXPLICIT_REQUEST_ONLY) == 1
@@ -124,18 +122,20 @@ async def test_reused_primary_agent_refreshes_delegation_after_model_switch(tmp_
     )
     agent = CodeGenAgent()
     for model_name in (
-        "gpt-6.2-astra", "gpt-6.2-sol",
+        "gpt-6.2-astra", "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol",
         "gpt-6-luna", "gpt-6.1-terra", "gpt-5.4", "gpt-7-astra", "claude-sonnet-5", "astra",
     ):
         session.siada_config.llm_config = SimpleNamespace(model_name=model_name, provider="default")
         agent.configure_tools_for_context(context)
         tool = next(tool for tool in agent.tools if tool.name == "run_subtask")
         explicit_only = model_name in (
-            "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-luna", "gpt-6.1-terra", "gpt-7-astra", "astra",
+            "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-luna",
+            "gpt-6.1-terra", "gpt-7-astra", "astra",
         )
         expected = GPT6_RUN_SUBTASK_DOCS if explicit_only else RUN_SUBTASK_DOCS
         assert tool.description == expected
         prompt = await agent.get_system_prompt(RunContextWrapper(context=context))
+        assert ("# Completing the user's task" in prompt) is (model_name in ("gpt-6.3-astra", "gpt-7-astra"))
         assert (EXPLICIT_REQUEST_ONLY in prompt) is explicit_only
         assert ("Strongly prefer making reasonable assumptions" in prompt) is (model_name == "gpt-6.1-terra")
 
@@ -143,13 +143,13 @@ async def test_reused_primary_agent_refreshes_delegation_after_model_switch(tmp_
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "enabled, is_subagent, expected",
-    [(True, False, "Child result."), (False, False, "disabled by configuration"),
+    [(True, False, '"agent_id"'), (False, False, "disabled by configuration"),
      (True, True, "not available to you")],
 )
 async def test_adapted_tool_preserves_execution_and_runtime_guards(
     tmp_path, monkeypatch, enabled, is_subagent, expected,
 ):
-    impl = AsyncMock(return_value="Child result.")
+    impl = AsyncMock(side_effect=admit_subtask)
     monkeypatch.setattr(subtask, "run_subtask_impl", impl)
     context = CodeAgentContext(
         root_dir=str(tmp_path), subagent_enabled=enabled, is_subagent=is_subagent,

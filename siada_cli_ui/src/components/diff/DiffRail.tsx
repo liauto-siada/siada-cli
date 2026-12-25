@@ -3,6 +3,7 @@ import { Box, Text, getBoundingBox, type DOMElement } from '@jrichman/ink';
 import { useKeypress } from '../../hooks/useKeypress.js';
 import { useThemeVersion } from '../../themes/index.js';
 import { colors } from '../../utils/colors.js';
+import { sgrMouseMotionButton, SGR_HOVER, SGR_LEFT_DRAG } from '../../utils/terminalMouse.js';
 
 /**
  * Width of the pointer handle that opens and closes the docked /diff pane.
@@ -92,8 +93,11 @@ export function DiffRail({ variant, height, columns, active = true, onToggle, on
       : x >= box.x && x < box.x + box.width);
 
     if (key.name === 'mousemove') {
+      const button = sgrMouseMotionButton(key.sequence);
+      if (button === SGR_HOVER) pressed.current = null;
       const drag = pressed.current;
       if (drag) {
+        if (button !== SGR_LEFT_DRAG) return;
         drag.moved ||= x !== drag.x || y !== drag.y;
         if (drag.moved && draggable) {
           // The border follows the pointer: the pane takes every column to its
@@ -107,7 +111,7 @@ export function DiffRail({ variant, height, columns, active = true, onToggle, on
       return;
     }
     if (key.name === 'mouseclick') {
-      if (inside) pressed.current = { x, y, moved: false };
+      pressed.current = inside ? { x, y, moved: false } : null;
       return;
     }
     if (key.name === 'mouserelease') {

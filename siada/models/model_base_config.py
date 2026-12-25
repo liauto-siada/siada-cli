@@ -299,6 +299,17 @@ _GPT_MAJOR_VERSION_PATTERN = re.compile(
 )
 
 
+_GPT_VERSION_PATTERN = re.compile(
+    r"(?:^|[^a-z0-9])gpt[-_]?([0-9]+)(?:[._]([0-9]+)(?=$|[^a-z0-9]))?(?![0-9])"
+)
+
+
+def get_gpt_model_version(model_name: str | None) -> tuple[int, int] | None:
+    """Read a GPT version from the model token; a major-only name has minor zero."""
+    match = _GPT_VERSION_PATTERN.search(str(model_name or "").lower())
+    return (int(match[1]), int(match[2] or 0)) if match else None
+
+
 def _gpt_major_version(model_name: str) -> Optional[int]:
     match = _GPT_MAJOR_VERSION_PATTERN.search(model_name.lower())
     return int(match.group(1)) if match else None

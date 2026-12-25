@@ -27,7 +27,6 @@ from agents import RunContextWrapper
 
 from siada.agent_hub.coder.code_gen_agent import CodeGenAgent
 from siada.agent_hub.coder.sub_task_agent import SubTaskAgent
-from siada.entrypoint import _configure_litellm, set_current_provider
 from siada.entrypoint.interaction.running_config import RunningConfig
 from siada.foundation.code_agent_context import CodeAgentContext
 from siada.io.io import InputOutput
@@ -59,10 +58,6 @@ def _build_real_session(workspace: str):
 
 class TestRunSubtaskForkCacheReal(unittest.IsolatedAsyncioTestCase):
     """Real model request test proving fork=True can hit the parent's prompt cache."""
-
-    def setUp(self):
-        set_current_provider(_PROVIDER)
-        _configure_litellm()
 
     async def test_fork_sub_agent_cache_read_after_parent_turn(self):
         with tempfile.TemporaryDirectory() as workspace:

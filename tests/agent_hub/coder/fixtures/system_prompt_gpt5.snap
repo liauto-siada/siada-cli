@@ -23,7 +23,7 @@ The current user is synthetic-user.
 - You can use `read_file` to view files and directories. Use `view_range` to efficiently read specific portions of large text files.
 - You can use `apply_patch` to create, update, delete, and move text files with focused patches.
 - You can use `todo_write` to plan and track work. Mark each task completed as soon as it's done; don't batch.
-- Use `run_subtask` for self-contained, boundary-clear work that would otherwise clutter your context or that can run independently/in parallel — give it a self-contained instruction and use its returned summary.
+- Use `run_subtask` for self-contained, boundary-clear work that would otherwise clutter your context or that can run independently/in parallel — give it a self-contained instruction and use its completion notification.
 
 ===
 

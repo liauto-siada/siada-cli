@@ -5,7 +5,7 @@ import { compareAgentOrder } from '../utils/agentHierarchy.js';
 import { logger } from '../utils/logger.js';
 import type { CacheUsage } from '../utils/cacheUsage.js';
 
-export interface ManagedAgentView {
+export interface ManagedAgentSummary {
   agent_id: string;
   rootId: string;
   parentId: string | null;
@@ -20,11 +20,35 @@ export interface ManagedAgentView {
   nextModel?: string;
   controlMode: string;
   sequence: number;
-  snapshotSequence?: number;
   cacheUsage?: CacheUsage | null;
+  pendingCount?: number;
+}
+
+export interface ManagedAgentView extends ManagedAgentSummary {
+  metadataSequence?: number;
+  snapshotSequence?: number;
   error?: string;
-  entries: Array<{ id?: string; kind: string; text: string; isComplete?: boolean; origin?: string; sequence?: number }>;
+  entries: ManagedAgentEntry[];
+  historyBefore?: number | null;
   pending?: Array<{ id: string; text: string; state: string }>;
+}
+
+interface ManagedAgentEntry {
+  id?: string;
+  kind: string;
+  text: string;
+  isComplete?: boolean;
+  origin?: string;
+  sequence?: number;
+  historyIndex?: number;
+  fromOlderPage?: boolean;
+}
+
+interface ManagedAgentHistoryPage {
+  rootId: string;
+  agent_id: string;
+  entries: ManagedAgentEntry[];
+  historyBefore: number | null;
 }
 
 export interface ManagedAgentConnection {
@@ -33,12 +57,12 @@ export interface ManagedAgentConnection {
   error?: string;
 }
 
-export function managedAgentMessages(view: ManagedAgentView): Message[] {
+export function managedAgentMessages(view: ManagedAgentView, includeOlder = true): Message[] {
   const messages = view.entries.flatMap<Message>((entry, index) => {
     // Match the legacy detail view: raw tool results duplicate the call row.
-    if (entry.kind === 'tool_output') return [];
+    if (entry.kind === 'tool_output' || !includeOlder && entry.fromOlderPage) return [];
     return [{
-      id: `${view.agent_id}:${entry.id ?? index}`,
+      id: `${view.agent_id}:${entry.id ?? entry.historyIndex ?? index}`,
       type: entry.kind === 'user' ? 'user' : entry.kind === 'error' ? 'error' : 'agent',
       author: entry.kind === 'user' ? entry.origin?.startsWith('agent:') ? 'Parent agent' : 'You' : view.title,
       timestamp: '1970-01-01T00:00:00Z',
@@ -69,24 +93,52 @@ export function useManagedAgents(client: SiadaACPClient | null, rootId: string |
   const selectionGeneration = useRef(0);
   const sessionGeneration = useRef(0);
   const lateResponseAbort = useRef<AbortController | null>(null);
+  const historyRequests = useRef(new Map<string, Promise<void>>());
   const updateConnection = useCallback((value: ManagedAgentConnection | null) => {
     connectionRef.current = value;
     setConnection(value);
   }, []);
 
-  const merge = useCallback((view: ManagedAgentView) => {
+  const merge = useCallback((view: ManagedAgentSummary | ManagedAgentView) => {
     if (!view || view.rootId !== rootRef.current) return;
     setViews(previous => {
       const current = previous.get(view.agent_id);
-      if ((current?.snapshotSequence ?? current?.sequence ?? -1) > view.sequence) return previous;
-      const newerEntries = current?.entries.filter(entry => (entry.sequence ?? -1) > view.sequence) ?? [];
-      const entries = view.entries.map(entry => newerEntries.find(item => item.id === entry.id) ?? entry);
-      for (const entry of newerEntries) {
-        if (!entries.some(item => item.id === entry.id)) entries.push(entry);
+      const metadataSequence = current?.metadataSequence ?? -1;
+      const snapshotSequence = current?.snapshotSequence ?? -1;
+      const sequence = Math.max(view.sequence, current?.sequence ?? -1);
+      if (!('entries' in view)) {
+        if (metadataSequence > view.sequence) return previous;
+        // A roster response can update state without covering any history entries.
+        return new Map(previous).set(view.agent_id, {
+          ...current, ...view, entries: current?.entries ?? [],
+          metadataSequence: view.sequence, snapshotSequence, sequence,
+        });
       }
+      if (snapshotSequence > view.sequence) return previous;
+      let historyBefore = view.historyBefore;
+      const start = historyBefore ?? 0;
+      const keepPrefix = historyBefore !== undefined && current?.historyBefore !== undefined
+        && current.entries.some(entry => entry.historyIndex === start - 1);
+      const entries = keepPrefix
+        ? current.entries.filter(entry => (entry.historyIndex ?? Infinity) < start)
+        : [];
+      if (keepPrefix) historyBefore = current.historyBefore;
+      const newerEntries = current?.entries.filter(entry => (entry.sequence ?? -1) > view.sequence
+        && (entry.historyIndex ?? Infinity) >= start) ?? [];
+      const newerById = new Map(newerEntries.map(entry => [entry.id, entry]));
+      const olderIndexes = new Set(current?.entries.filter(entry => entry.fromOlderPage).map(entry => entry.historyIndex));
+      for (const entry of view.entries) {
+        const latest = (entry.id && newerById.get(entry.id)) || entry;
+        entries.push(olderIndexes.has(entry.historyIndex) ? { ...latest, fromOlderPage: true } : latest);
+        if (entry.id) newerById.delete(entry.id);
+      }
+      for (const entry of newerEntries) {
+        if (newerById.has(entry.id)) entries.push(entry);
+      }
+      const metadata = current && metadataSequence > view.sequence ? current : view;
       return new Map(previous).set(view.agent_id, {
-        ...view, entries, snapshotSequence: view.sequence,
-        sequence: Math.max(view.sequence, current?.sequence ?? -1),
+        ...metadata, entries, historyBefore, error: view.error, pending: view.pending,
+        metadataSequence: Math.max(metadataSequence, view.sequence), snapshotSequence: view.sequence, sequence,
       });
     });
   }, []);
@@ -97,11 +149,15 @@ export function useManagedAgents(client: SiadaACPClient | null, rootId: string |
     if (update?.rootId !== rootRef.current || !update.entry?.id) return;
     setViews(previous => {
       const view = previous.get(update.agentId);
-      if (!view || (view.snapshotSequence ?? view.sequence) >= update.sequence) return previous;
+      if (!view || (view.snapshotSequence ?? -1) >= update.sequence) return previous;
+      const historyIndex = update.entry.historyIndex;
+      if (historyIndex !== undefined && view.historyBefore != null && historyIndex < view.historyBefore) {
+        return previous;
+      }
       const entries = [...view.entries];
       const index = entries.findIndex(entry => entry.id === update.entry.id);
       if (index >= 0 && (entries[index].sequence ?? -1) >= update.sequence) return previous;
-      const entry = { ...update.entry, sequence: update.sequence };
+      const entry = { ...entries[index], ...update.entry, sequence: update.sequence };
       if (index < 0) entries.push(entry);
       else entries[index] = entry;
       return new Map(previous).set(update.agentId, {
@@ -223,6 +279,41 @@ export function useManagedAgents(client: SiadaACPClient | null, rootId: string |
     if (focusedRef.current) await select(focusedRef.current);
   }, [select]);
 
+  const current = focusedId ? views.get(focusedId) : undefined;
+  const loadOlder = useCallback(async (forNativeReplay = false) => {
+    const before = current?.historyBefore;
+    const target = current?.agent_id;
+    if (before == null || !target || focusedRef.current !== target ||
+      connectionRef.current?.status !== 'connected') return;
+    const session = sessionGeneration.current;
+    const key = `${session}:${target}:${before}`;
+    const inFlight = historyRequests.current.get(key);
+    if (inFlight) return inFlight;
+    const task = request('history', target, { before }).then((page: ManagedAgentHistoryPage) => {
+      if (session !== sessionGeneration.current || rootId !== rootRef.current || client !== clientRef.current) return;
+      if (page.rootId !== rootId || page.agent_id !== target) throw new Error('Agent history identity mismatch');
+      if (page.historyBefore !== null &&
+          (!Number.isInteger(page.historyBefore) || page.historyBefore < 1 || page.historyBefore >= before)) {
+        throw new Error('Agent history cursor did not advance');
+      }
+      setViews(previous => {
+        const view = previous.get(target);
+        if (!view || view.historyBefore !== before) return previous;
+        const older = forNativeReplay ? page.entries :
+          page.entries.map(entry => ({ ...entry, fromOlderPage: true }));
+        return new Map(previous).set(target, {
+          ...view, entries: [...older, ...view.entries], historyBefore: page.historyBefore,
+        });
+      });
+    }).catch(error => {
+      if (session === sessionGeneration.current && focusedRef.current === target) throw error;
+    }).finally(() => {
+      historyRequests.current.delete(key);
+    });
+    historyRequests.current.set(key, task);
+    return task;
+  }, [current?.historyBefore, current?.agent_id, request, rootId, client]);
+
   const perform = useCallback(async (action: string, options = {}) => {
     const target = focusedRef.current;
     if (!target) throw new Error('Select a child agent first');
@@ -236,8 +327,8 @@ export function useManagedAgents(client: SiadaACPClient | null, rootId: string |
 
   return {
     agents: [...views.values()].sort(compareAgentOrder),
-    focusedId, current: focusedId ? views.get(focusedId) : undefined,
+    focusedId, current,
     connection: focusedId && connection?.agentId === focusedId ? connection : null,
-    refresh, select, retry, perform,
+    refresh, select, retry, perform, loadOlder,
   };
 }

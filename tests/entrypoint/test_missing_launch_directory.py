@@ -79,13 +79,11 @@ def test_launcher_exits_with_friendly_message(removed_launch_directory, capsys):
 
 def test_backend_exits_with_friendly_message(removed_launch_directory, capsys):
     with patch.object(siadahub, "_preload_c_extensions_on_main_thread") as preload, \
-            patch.object(siadahub, "_start_litellm_init_async") as litellm_init, \
             patch.object(siadahub, "_start_agents_init_async") as agents_init:
         result = siadahub.main()
 
     assert result == 1
     preload.assert_not_called()
-    litellm_init.assert_not_called()
     agents_init.assert_not_called()
     output = capsys.readouterr()
     assert output.out == ""

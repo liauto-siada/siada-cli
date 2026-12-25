@@ -186,6 +186,18 @@ siada-cli --checkpointing
 
 通过 Chrome 扩展的分发渠道单独安装和更新扩展，在 `chrome://extensions` 中确认已启用。扩展会自动发现本机连接 token，远程连接需手动配置。在 Chrome 中选择 API Key 或 Free Trial 登录。代理配置和源码构建见[浏览器安装指南](./browser-installation_zh.md)。
 
+## 在 macOS 上从源码安装
+
+先安装带 Swift 6 或更高版本的 Xcode。保存当前工作，在仓库根目录运行以下命令。
+
+```bash
+bash scripts/local_install.sh
+```
+
+脚本构建 CLI 和带语音助手的 `~/Applications/Siada.app`，替换 `~/.local/bin` 下的 Siada 命令，启用 `client.enabled`，重启本地服务并打开客户端。安装结束后会打印备份路径。若终端找不到 `siada-cli`，请将 `~/.local/bin` 加入 `PATH`。
+
+加 `--only-cli` 可单独安装 CLI（也支持 Linux）。加 `--only-app` 可保留已安装的 CLI，单独构建并安装客户端。依赖和验证方法见[桌面安装说明](../../siada_app/README.md#install-from-source)。
+
 ## 源码开发
 
 安装 Python 3.12 或 3.13、[Poetry](https://python-poetry.org/docs/#installation)，以及带 npm 的受维护 Node.js LTS 版本。Node.js 24 LTS 满足当前终端界面的依赖要求。

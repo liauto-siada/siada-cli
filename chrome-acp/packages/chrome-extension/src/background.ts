@@ -33,8 +33,10 @@ import {
 // (DNR redirect rules) at startup and follows storage changes.
 import "./pdf/pdf-handler";
 import { registerFloatingLauncher } from "./floating/background";
+import { registerRemoteBridge } from "./remote-bridge";
 
 registerFloatingLauncher(chrome);
+registerRemoteBridge(chrome);
 
 const TRAJECTORY_BUFFER_KEY = "trajectory_buffer";
 const STORAGE_BUFFER_CAP = 5000; // drop oldest beyond this

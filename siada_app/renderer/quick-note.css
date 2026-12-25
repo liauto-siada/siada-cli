@@ -1,0 +1,155 @@
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--surface, #f7f9f8);
+  color: var(--ink, #1c2b28);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  overflow: hidden;
+}
+
+.note-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  border: 1px solid rgba(15, 118, 110, 0.22);
+  box-sizing: border-box;
+  transition: opacity 140ms ease;
+}
+
+.note-shell.is-blurred {
+  opacity: 0.86;
+}
+
+.note-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  background: rgba(15, 118, 110, 0.06);
+  border-bottom: 1px solid rgba(15, 118, 110, 0.12);
+  -webkit-app-region: drag;
+}
+
+.note-header button, .note-header select {
+  -webkit-app-region: no-drag;
+}
+
+.draft-picker {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+}
+
+#draft-select {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  border: 1px solid rgba(15, 118, 110, 0.2);
+  border-radius: 6px;
+  background: #ffffff;
+  color: inherit;
+  font-size: 12px;
+  padding: 0 6px;
+}
+
+.icon-btn {
+  border: none;
+  background: transparent;
+  color: #0f766e;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 4px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.icon-btn:hover {
+  background: rgba(15, 118, 110, 0.12);
+}
+
+.note-toolbar {
+  display: flex;
+  gap: 4px;
+  padding: 6px 10px;
+  border-bottom: 1px solid rgba(15, 118, 110, 0.08);
+}
+
+.note-toolbar button {
+  border: 1px solid transparent;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.note-toolbar button:hover {
+  background: rgba(15, 118, 110, 0.1);
+}
+
+.note-body {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+
+#note-editor {
+  flex: 1;
+  border: none;
+  outline: none;
+  resize: none;
+  padding: 10px 12px;
+  font-size: 14px;
+  line-height: 1.55;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+}
+
+.note-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-top: 1px solid rgba(15, 118, 110, 0.12);
+}
+
+.note-status {
+  font-size: 12px;
+  color: #526762;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.note-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.action-btn {
+  border: 1px solid rgba(15, 118, 110, 0.25);
+  background: #ffffff;
+  color: #0f766e;
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.action-btn.primary {
+  background: #0f766e;
+  color: #ffffff;
+  border-color: #0f766e;
+}
+
+.action-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}

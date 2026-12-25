@@ -72,6 +72,7 @@ class DaemonIPCServer:
         self.register_handler("lark.send_message", _handle_lark_send_message)
         self.register_handler("lark.is_session_active", _handle_is_session_active)
         self.register_handler("headroom.status", _handle_headroom_status)
+        self.register_handler("proactive_web.status", _handle_proactive_web_status)
 
     # ── Lifecycle ────────────────────────────────────────────────────
 
@@ -258,6 +259,11 @@ def _handle_headroom_status(request: dict, server: DaemonIPCServer) -> dict:
         except Exception as e:  # pragma: no cover - defensive
             return {"status": "unknown", "error": str(e)}
     return {"status": "unknown"}
+
+
+def _handle_proactive_web_status(request: dict, server: DaemonIPCServer) -> dict:
+    """Return the owning daemon's V3 listener identity and readiness."""
+    return server.daemon.get_proactive_web_status()
 
 
 def send_lark_message_direct(

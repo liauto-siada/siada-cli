@@ -1,11 +1,13 @@
 import React from 'react';
 import { PassThrough } from 'node:stream';
 import { Box, render } from '@jrichman/ink';
+import stringWidth from 'string-width';
 import { describe, expect, it, vi } from 'vitest';
 import { conversationBlocks } from '../src/components/Chat/ConversationViewport.js';
 import { Message } from '../src/components/Chat/Message.js';
 import type { Message as ChatMessage } from '../src/types/index.js';
 import { advanceMarkdownFence, findEnclosingCodeBlockStart } from '../src/utils/markdownUtilities.js';
+import { TerminalScreen } from './helpers/terminalScreen.js';
 
 const message = (content: string): ChatMessage => ({
   id: 'synthetic-markdown', type: 'agent', author: 'Synthetic',
@@ -35,7 +37,62 @@ async function frame(content: string, columns: number): Promise<string> {
   }
 }
 
+async function frameWithGroups(messages: ChatMessage[], columns: number): Promise<string> {
+  const blocks = conversationBlocks(messages, true);
+  const stdout = Object.assign(new PassThrough(), { columns, rows: 500 });
+  let output: string | undefined;
+  const app = render(
+    <Box flexDirection="column" width={columns}>
+      {blocks.map(block => <Message key={block.id} message={block.message}
+        isNewGroup={!block.continuation}
+        initialCodeFence={block.initialCodeFence} compactSpacing disableTruncation
+        terminalWidth={columns} />)}
+    </Box>,
+    { stdout, stdin: new PassThrough(), patchConsole: false, exitOnCtrlC: false,
+      maxFps: 0, onRender: value => { output = value.output.replace(/\x1b\[[0-9;]*m/g, ''); } },
+  );
+  try {
+    await vi.waitFor(() => expect(output).toBeDefined());
+    return output!;
+  } finally {
+    app.unmount();
+    app.cleanup();
+  }
+}
+
 describe('Markdown continuation rendering', () => {
+  it('does not repeat the agent marker on continuation fragments without a subtype', async () => {
+    const content = 'paragraph\n' + 'x'.repeat(2980) + '\nsecond fragment marker\n';
+    const historyMessage: ChatMessage = { id: 'history-answer', type: 'agent',
+      author: 'Assistant', timestamp: '2026-01-01T00:00:00Z', content };
+    const blocks = conversationBlocks([historyMessage], true);
+    expect(blocks).toHaveLength(2);
+    expect(blocks[1].continuation).toBe(true);
+    const output = await frameWithGroups([historyMessage], 80);
+    expect(output).toMatch(/●\s*paragraph/);
+    expect(output).not.toMatch(/●\s*second fragment marker/);
+  });
+
+  it('keeps Chinese next to inline circled numbers visible at the terminal edge', async () => {
+    const columns = 32;
+    const prefix = '中'.repeat(10);
+    const phrase = prefix + '①②③④完成';
+    const output = await frame(`**${phrase}**`, columns);
+    const screen = new TerminalScreen(20, columns, character =>
+      /[①-⑳]/u.test(character) ? 2 : stringWidth(character));
+    screen.feed('\x1b[?7l' + output);
+    const visible = screen.display().replace(/\s/g, '');
+    expect(visible).toContain('完成');
+    expect(visible).toContain(prefix + '(1)(2)(3)(4)完成');
+  });
+
+  it('keeps circled digits literal in inline and fenced code', async () => {
+    const output = await frame('①中文 `②变量`\n\n```text\n③字面量\n```', 80);
+    expect(output).toContain('(1)中文');
+    expect(output).toContain('②变量');
+    expect(output).toContain('③字面量');
+  });
+
   it.each([32, 100])('keeps an oversized code block whole and restores prose at %i columns', async width => {
     const content = '```text\n' + 'literal **code** `value`\n'.repeat(270) + '```' + prose;
     const blocks = conversationBlocks([message(content)], true);

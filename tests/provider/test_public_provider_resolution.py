@@ -6,10 +6,7 @@ distribution — most notably the closed-source ``li`` proxy — must resolve to
 that provider instead of making LLM tasks fail with "No LLM clients found",
 while the ``fast_llm_config`` override keeps working unchanged.
 
-The user endpoint also decides the model ids: a claude / gemini id litellm does
-not know (a gateway alias, a newer release) must still report
-``supports_reasoning()`` so the user's thinking / reasoning_effort settings are
-not dropped on the way to the wire.
+User-defined model IDs must reach the appropriate native transport.
 """
 
 import contextlib
@@ -22,7 +19,7 @@ import pytest
 import yaml
 
 import siada.config.conf_store as conf_store
-from siada.provider import client_factory, fast_llm
+from siada.provider import client_factory, fast_llm, provider_factory
 
 
 @contextlib.contextmanager
@@ -252,45 +249,30 @@ def test_get_fast_model_uses_the_user_endpoint_provider(
 def test_unknown_claude_or_gemini_id_keeps_reasoning_params_usable(
     model_name, wire_name, monkeypatch
 ):
-    """Public model ids come from the user's gateway, not litellm's catalog.
-
-    Without the capability registration the SDK's ``supports_reasoning()``
-    check drops the user's Claude ``thinking`` / Gemini ``reasoning_effort``
-    settings for such a model.
-    """
-    import litellm
-
+    from siada.provider.anthropic_messages import AnthropicMessagesModel
     from siada.provider.default.default_provider import DefaultProvider
 
     monkeypatch.setenv("BASE_URL", "https://main.example/v1")
     monkeypatch.setenv("API_KEY", "sk-main")
-    monkeypatch.delitem(litellm.model_cost, wire_name, raising=False)
+    model = DefaultProvider().get_model(model_name)
+    if model_name.startswith("gemini"):
+        from siada.provider.gemini import GeminiModel
+        from agents import ModelSettings
 
-    try:
-        model = DefaultProvider().get_model(model_name)
-
-        if model_name.startswith("gemini"):
-            from siada.provider.gemini import GeminiModel
-            from agents import ModelSettings
-
-            assert isinstance(model, GeminiModel)
-            assert model.model == model_name
-            _, config = model._request(
-                None, "request", ModelSettings(extra_body={"thinking_config": {"thinking_budget": 1024}}),
-                [], None, [], None, None, None,
-            )
-            assert config.thinking_config.thinking_budget == 1024
-        else:
-            assert model.model == wire_name
-            assert wire_name in litellm.model_cost
-            assert litellm.supports_reasoning(model=wire_name) is True
-    finally:
-        litellm.model_cost.pop(wire_name, None)
+        assert isinstance(model, GeminiModel)
+        assert model.model == model_name
+        _, config = model._request(
+            None, "request", ModelSettings(extra_body={"thinking_config": {"thinking_budget": 1024}}),
+            [], None, [], None, None, None,
+        )
+        assert config.thinking_config.thinking_budget == 1024
+    else:
+        assert isinstance(model, AnthropicMessagesModel)
+        assert model.model == wire_name
 
 
 def test_unknown_non_reasoning_model_is_left_alone(monkeypatch):
-    """Capability registration is family specific — no speculative claims."""
-    import litellm
+    from siada.provider.default.chat_completions import DefaultOpenAIChatCompletionsModel
 
     from siada.provider.default.default_provider import DefaultProvider
 
@@ -300,30 +282,18 @@ def test_unknown_non_reasoning_model_is_left_alone(monkeypatch):
     model = DefaultProvider().get_model("gateway-7b-instruct")
 
     assert model.model == "gateway-7b-instruct"
-    assert "gateway-7b-instruct" not in litellm.model_cost
-    assert litellm.supports_reasoning(model="gateway-7b-instruct") is False
+    assert isinstance(model, DefaultOpenAIChatCompletionsModel)
 
 
-def test_known_model_keeps_litellm_capability_data():
-    """For ids litellm already ships, the registry stays authoritative."""
-    import litellm
+def test_known_model_keeps_catalogue_capabilities(monkeypatch):
+    from dataclasses import asdict
+    from siada.models.model_base_config import get_model_config
+    from siada.provider.default.default_provider import DefaultProvider
 
-    from siada.provider.default.default_provider import _register_custom_claude_model
-
-    candidates = [
-        name
-        for name, info in litellm.model_cost.items()
-        if "claude" in name and not info.get("supports_reasoning")
-    ]
-    if not candidates:
-        pytest.skip("litellm no longer ships a claude id without reasoning support")
-    known = candidates[0]
-    snapshot = dict(litellm.model_cost[known])
-
-    _register_custom_claude_model(known)
-
-    assert litellm.model_cost[known] == snapshot
-    assert litellm.supports_reasoning(model=known) is False
+    monkeypatch.setenv("API_KEY", "sk-main")
+    snapshot = asdict(get_model_config("claude-sonnet-5"))
+    DefaultProvider().get_model("claude-sonnet-5")
+    assert asdict(get_model_config("claude-sonnet-5")) == snapshot
 
 
 # --------------------------------------------------------------------------- #
@@ -331,55 +301,47 @@ def test_known_model_keeps_litellm_capability_data():
 # --------------------------------------------------------------------------- #
 def test_only_the_user_endpoint_provider_is_registered():
     """No closed-source provider client may be registered in this build."""
-    assert "default" in client_factory.client_map
-    assert "li" not in client_factory.client_map
+    provider_factory.get_provider("default")
+    assert set(provider_factory.provider_map) == {"default"}
 
 
 def test_default_provider_returns_the_registered_client():
-    client = client_factory.get_client("default")
-
-    assert client is client_factory.client_map["default"]
-    assert isinstance(client, client_factory.LLMClient)
+    from siada.provider.default.default_provider import DefaultProvider
+    client = provider_factory.get_provider("default")
+    assert client is provider_factory.provider_map["default"]
+    assert isinstance(client, DefaultProvider)
 
 
 @pytest.mark.parametrize("provider_name", ["li", "openai_agents", "unknown-provider"])
-def test_unavailable_provider_falls_back_to_user_endpoint(provider_name, monkeypatch):
+def test_unavailable_provider_falls_back_to_user_endpoint(provider_name):
     """No provider key may crash the CLI; everything resolves to ``default``."""
-    fake_logger = MagicMock()
-    monkeypatch.setattr(client_factory, "logger", fake_logger)
-    monkeypatch.setattr(client_factory, "_unknown_providers_warned", set())
-
     with _forbid_private_imports() as attempted:
-        client = client_factory.get_client(provider_name)
+        client = provider_factory.get_provider(provider_name)
 
-    assert client is client_factory.client_map["default"]
+    assert client is provider_factory.provider_map["default"]
     assert attempted == []
-    assert fake_logger.warning.call_count == 1
-
-    # The warning is emitted once per unknown provider name, not per request.
-    client_factory.get_client(provider_name)
-    assert fake_logger.warning.call_count == 1
 
 
 def test_missing_provider_name_returns_the_default_client():
-    assert client_factory.get_client(None) is client_factory.client_map["default"]
+    assert provider_factory.get_provider(None) is provider_factory.provider_map["default"]
 
 
 def test_no_registered_client_still_raises(monkeypatch):
-    monkeypatch.setattr(client_factory, "client_map", {})
+    provider_factory.get_provider("default")
+    monkeypatch.setattr(provider_factory, "provider_map", {})
 
     with pytest.raises(ValueError):
-        client_factory.get_client("default")
+        provider_factory.get_provider("default")
 
 
-def test_get_client_with_kwargs_uses_context_model_and_default_client(monkeypatch):
+@pytest.mark.asyncio
+async def test_simple_completion_uses_context_model_and_provider(monkeypatch):
     llm_config = SimpleNamespace(model_name="kimi-k2.5", provider="li")
     monkeypatch.setattr(client_factory, "get_context_var", lambda key: llm_config)
 
+    completion = AsyncMock()
+    monkeypatch.setattr("siada.provider.one_shot.one_shot_completion", completion)
     with _forbid_private_imports():
-        client, complete_kwargs = client_factory.get_client_with_kwargs(
-            {"messages": [{"role": "user", "content": "hi"}]}
-        )
-
-    assert client is client_factory.client_map["default"]
-    assert complete_kwargs["model"] == "kimi-k2.5"
+        await client_factory.simple_completion("hi")
+    assert completion.await_args.kwargs["model"] == "kimi-k2.5"
+    assert provider_factory.resolve_provider_by_model("kimi-k2.5", completion.await_args.kwargs["provider"]) == "default"

@@ -7,7 +7,7 @@ from agents.models.chatcmpl_converter import Converter
 from agents.exceptions import UserError
 from agents.tool import Tool
 from siada.foundation.logging import logger
-from siada.provider.default.coverter import covert_to_litellm_model_name
+from siada.provider import local_tokenizer
 from siada.provider.reasoning_replay import should_replay_reasoning_content
 from siada.support.chat_compat_items import to_chat_compatible_item
 
@@ -88,7 +88,8 @@ def fix_tool_message_ordering(messages: List) -> List:
         an assistant message with 'tool_calls' must be followed by tool
         messages responding to each 'tool_call_id'
 
-    Normal streaming adapters and compaction summarization both require this repair.
+    The native Chat Completions client repairs Kimi tool-result ordering after
+    SDK conversion. This helper operates on legacy Chat-formatted history.
 
     Repairs performed
     -----------------
@@ -341,7 +342,7 @@ def _summarize_items_for_log(messages_or_text: Any) -> str:
 
 def _convert_tools_to_openai_params(tools: List[Tool]) -> list:
     """
-    Convert agent Tool objects to ChatCompletionToolParam dicts for litellm.
+    Convert agent Tool objects to ChatCompletionToolParam dicts for counting.
 
     Only FunctionTool instances are converted; other tool types are skipped
     since they are not representable in the ChatCompletions API.
@@ -369,10 +370,10 @@ def _calculate_tokens(
     tools: Optional[List[Tool]] = None,
 ) -> int:
     """
-    Calculate token count using litellm's model-aware tokenizer (internal).
+    Calculate a raw estimate for text or projected Chat messages.
 
     When ``tools`` is provided, the actual tool definitions are tokenized
-    by litellm for precise counting.  Tool overhead is handled separately
+    along with the messages. Tool overhead is handled separately
     via CompactionStrategy.calculate_fixed_overhead, so this function
     does NOT add any fixed buffer when tools are absent.
 
@@ -385,13 +386,11 @@ def _calculate_tokens(
         Token count
     """
     import time as _time
-    import litellm
 
     _t0 = _time.perf_counter()
-    tokenizer_model = covert_to_litellm_model_name(model_name)
 
     if isinstance(messages_or_text, str):
-        result = litellm.token_counter(model=tokenizer_model, text=messages_or_text)
+        result = local_tokenizer.count_text(model_name, messages_or_text)
         logger.debug(
             "[PERF][_calculate_tokens] mode=text chars=%d | %.1fms",
             len(messages_or_text), (_time.perf_counter() - _t0) * 1000,
@@ -421,17 +420,7 @@ def _calculate_tokens(
     openai_tools = _convert_tools_to_openai_params(tools) if tools else None
 
     _t_count0 = _time.perf_counter()
-    if openai_tools:
-        result = litellm.token_counter(
-            model=tokenizer_model,
-            messages=converted_messages,
-            tools=openai_tools,
-        )
-    else:
-        result = litellm.token_counter(
-            model=tokenizer_model,
-            messages=converted_messages,
-        )
+    result = local_tokenizer.count_messages(model=model_name, messages=converted_messages, tools=openai_tools)
     _t_count = _time.perf_counter() - _t_count0
 
     logger.debug(
@@ -447,7 +436,7 @@ def estimate_tokens(messages: List, *, safety_margin: float = _ESTIMATION_SAFETY
     """
     Rough token estimate: ~4 chars per token with safety margin.
 
-    Fast fallback when litellm is unavailable (e.g. in tests).
+    Fast fallback when tokenization is unavailable.
     Can be used standalone without a CodeAgentContext.
 
     Args:
@@ -466,23 +455,12 @@ def estimate_tokens(messages: List, *, safety_margin: float = _ESTIMATION_SAFETY
 
 
 def _tokenizer_source(model_name: str) -> str:
-    """Describe the pinned LiteLLM counter without encoding the input again."""
-    source = f"litellm:{covert_to_litellm_model_name(model_name)}"
+    """Describe the encoding without tokenizing the input again."""
     try:
-        from inspect import getclosurevars
-        from litellm.litellm_core_utils.token_counter import _get_count_function
-
-        # Reuse LiteLLM's cached selector and actual encoding choice rather than
-        # claiming that an OpenAI-compatible model has a native tokenizer.
-        values = getclosurevars(_get_count_function(covert_to_litellm_model_name(model_name))).nonlocals
-        encoding = values.get("encoding")
-        if encoding is not None:
-            return f"{source}:tiktoken:{encoding.name}"
-        tokenizer = values.get("tokenizer_json", {})
-        return f"{source}:{tokenizer.get('type', 'encoding_unavailable')}"
+        return f"tiktoken:{local_tokenizer.encoding_name(model_name)}"
     except Exception:
         # Diagnostic failure must not alter the count or trigger a recount.
-        return f"{source}:encoding_unavailable"
+        return "tiktoken:encoding_unavailable"
 
 
 def _project_responses_opaque_items(items: list) -> tuple[list, int]:
@@ -531,7 +509,7 @@ def _estimate_fallback_tool_tokens(model_name: str | None, tools: list[Tool]) ->
             return (
                 max(0, with_tools - without_tools),
                 max(0, int(with_tools * margin) - int(without_tools * margin)),
-                "litellm:tools",
+                "tiktoken:tools",
             )
 
     schema_chars = sum(
@@ -550,7 +528,7 @@ def calculate_tokens(
     counting_info: TokenCountingInfo | None = None,
 ) -> int:
     """
-    Count tokens using litellm when model_name is available,
+    Count tokens using tiktoken when model_name is available,
     falling back to char-based estimate otherwise.
 
     Unified public API for token counting. Accepts both message lists
@@ -563,7 +541,7 @@ def calculate_tokens(
     safety headroom.
 
     Args:
-        model_name: if provided, uses litellm model-aware tokenizer
+        model_name: selects the local text encoding
         messages_or_text: list of API message items, or a plain string
         tools: optional list of agent Tool objects for accurate tool-token counting
         counting_info: actual provider route; native estimation requires an explicit protocol
@@ -610,7 +588,7 @@ def calculate_tokens(
         try:
             raw = _calculate_tokens(model_name, messages_or_text, tools=tools)
             return counted(raw, int(raw * (1 + TOKEN_ESTIMATION_SAFETY_MARGIN)),
-                           _tokenizer_source(model_name) if diagnostics is not None else "litellm")
+                           _tokenizer_source(model_name) if diagnostics is not None else "tiktoken")
         except UserError as e:
             # Converter could not interpret the items (often a previously-unseen
             # ChatCompletion-style shape).  Demote to warning + compact summary
@@ -622,7 +600,7 @@ def calculate_tokens(
             )
         except Exception as e:
             logger.error(
-                "litellm token_counter failed, falling back to estimate: %s", type(e).__name__
+                "Local token counting failed, falling back to estimate: %s", type(e).__name__
             )
     if isinstance(messages_or_text, str):
         raw = len(messages_or_text) // 4

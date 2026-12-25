@@ -125,14 +125,14 @@ def test_glm_5_2_family_and_later_select_one_template_and_keep_the_existing_tool
 ])
 @pytest.mark.parametrize("interactive_mode", [True, False])
 @pytest.mark.parametrize("subagent_enabled", [True, False])
-def test_glm_mixed_future_gpt_aliases_keep_the_glm_delegation_policy(
+def test_mixed_numbered_gpt_aliases_use_the_gpt63_prompt_and_delegation_policy(
     render_prompt, model_name, interactive_mode, subagent_enabled,
 ):
-    assert resolve_prompt_profile(model_name).family is PromptFamily.GLM
+    assert resolve_prompt_profile(model_name).family is PromptFamily.GPT6
     options = {"interactive_mode": interactive_mode, "subagent_enabled": subagent_enabled}
     prompt = render_prompt(model_name, **options)
-    assert "# Delegation" not in prompt.splitlines()
-    assert prompt == render_prompt(**options)
+    assert ("# Delegation" in prompt.splitlines()) is subagent_enabled
+    assert prompt == render_prompt("gpt-6.3-astra", **options)
 
 
 @pytest.mark.parametrize("model_name", NON_PROFILE_MODELS)

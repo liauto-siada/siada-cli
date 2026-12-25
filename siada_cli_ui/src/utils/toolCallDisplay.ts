@@ -132,6 +132,17 @@ export function getSemanticToolCallDisplay(tool: ParsedToolCall): SemanticToolCa
         preview ? `task: ${preview}` : '',
       );
     }
+    case 'curr_time': {
+      const utcTime = details.match(/^It is (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) UTC\.$/)?.[1];
+      const preview = utcTime ? `${utcTime} UTC` : compactDetails(details);
+      const fields = details ? [{ label: utcTime ? 'UTC' : 'result', value: utcTime ?? details }] : [];
+      return withFields(
+        tool.summary,
+        fields,
+        `${tool.summary}${preview ? ` · ${preview}` : ''}`,
+        preview,
+      );
+    }
     case 'undo_edit': {
       const path = tool.path || details;
       const preview = path ? basename(path) : '';

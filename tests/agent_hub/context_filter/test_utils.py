@@ -11,7 +11,7 @@ from siada.agent_hub.context_filter.utils import (
     calculate_tokens,
     compute_message_signature,
 )
-from siada.provider.default.coverter import covert_to_litellm_model_name
+from siada.provider import local_tokenizer
 from siada.provider.reasoning_replay import should_replay_reasoning_content
 
 
@@ -19,7 +19,6 @@ from siada.provider.reasoning_replay import should_replay_reasoning_content
 @pytest.mark.parametrize("origin", ["same", "other", "legacy"])
 def test_local_counter_matches_chat_reasoning_replay(monkeypatch, model, origin):
     import copy
-    import litellm
 
     provider_data = {} if origin == "legacy" else {"model": model if origin == "same" else "unrelated-model"}
     items = [
@@ -41,9 +40,9 @@ def test_local_counter_matches_chat_reasoning_replay(monkeypatch, model, origin)
         captured.append(kwargs)
         return 50
 
-    monkeypatch.setattr(litellm, "token_counter", count)
+    monkeypatch.setattr(local_tokenizer, "count_messages", count)
     assert _calculate_tokens(model, items) == 50
-    assert captured == [{"model": covert_to_litellm_model_name(model), "messages": expected}]
+    assert captured == [{"model": model, "messages": expected, "tools": None}]
     assistant = next(message for message in captured[0]["messages"] if message["role"] == "assistant")
     assert ("reasoning_content" in assistant) == (origin != "other")
     assert items == original
@@ -71,8 +70,6 @@ def test_reasoning_increases_local_and_summary_budget_counts(model):
 
 @pytest.mark.parametrize("model_name", [None, "gpt-4o"])
 def test_character_fallback_counts_tool_definitions_without_a_tokenizer(monkeypatch, model_name):
-    import litellm
-
     @function_tool(description_override="Synthetic tool schema " * 300)
     def lookup(value: str) -> str:
         return value
@@ -80,7 +77,7 @@ def test_character_fallback_counts_tool_definitions_without_a_tokenizer(monkeypa
     def unavailable(**kwargs):
         raise RuntimeError("Synthetic tokenizer failure")
 
-    monkeypatch.setattr(litellm, "token_counter", unavailable)
+    monkeypatch.setattr(local_tokenizer, "count_messages", unavailable)
     items = [{"role": "user", "content": "Continue"}]
     diagnostics = {}
     original = calculate_tokens(model_name, items)

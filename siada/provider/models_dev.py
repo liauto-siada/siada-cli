@@ -12,6 +12,7 @@ Flow:
   3. Background refresh result takes effect on the next call.
 """
 
+from pathlib import Path
 from typing import List, Optional
 
 MODELS_DEV_URL = "https://models.dev/api.json"
@@ -52,18 +53,18 @@ def _get_cache_path():
     return SIADA_HOME / 'models-dev-cache.json'
 
 
-def _load_cache():
+def _load_cache(path: Path | None = None, *, refresh: bool = True):
     """Load models.json from cache. Returns raw dict or None."""
     try:
         import json
         import time
-        p = _get_cache_path()
+        p = path if path is not None else _get_cache_path()
         if not p.exists():
             return None
         age = time.time() - p.stat().st_mtime
         with open(p, encoding='utf-8') as f:
             data = json.load(f)
-        if age > _CACHE_MAX_AGE:
+        if refresh and age > _CACHE_MAX_AGE:
             # Stale but usable — trigger background refresh for next run
             refresh_cache_bg()
         return data
@@ -199,6 +200,12 @@ def get_providers_for_ui() -> list:
     # No cache — refresh in background, frontend will use its snapshot this time
     refresh_cache_bg()
     return []
+
+
+def get_cached_providers_for_ui(cache_path: Path) -> list:
+    """Read curated provider catalogues from disk, including built-in fallbacks."""
+    data = _load_cache(cache_path, refresh=False)
+    return _curate(data if isinstance(data, dict) else {})
 
 
 # Vendor prefixes the internal gateway puts in front of the catalogue name,

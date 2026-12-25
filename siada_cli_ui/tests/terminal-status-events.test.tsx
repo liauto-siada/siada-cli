@@ -13,10 +13,12 @@ vi.mock('../src/utils/programStatus.js', () => {
       if (status.value === 'working') record('done');
     },
     interruptProgramStatusTurn: () => record('idle'),
-    reportProgramStatus: (report: { state: string }) => record(report.state),
+    reportProgramStatus: vi.fn((report: { state: string }) => record(report.state)),
     resetProgramStatusSession: () => record('idle'),
     resumeProgramStatusInput: () => { if (status.value === 'blocked') record('working'); },
     setProgramStatusSubAgents: vi.fn(),
+    setProgramStatusActivity: vi.fn(),
+    setProgramStatusProgress: vi.fn(),
     setProgramStatusTitle: vi.fn(),
   };
 });
@@ -33,8 +35,10 @@ import { SiadaACPAdapter } from '../src/acp/adapter.js';
 import { SiadaACPClient } from '../src/acp/client.js';
 import { useACP } from '../src/hooks/useAcp/index.js';
 import { cacheHitForAgent } from '../src/utils/cacheUsage.js';
+import { reportProgramStatus, setProgramStatusActivity, setProgramStatusProgress } from '../src/utils/programStatus.js';
 
 beforeEach(() => {
+  vi.clearAllMocks();
   status.value = 'idle';
   status.history = [];
   vi.spyOn(SiadaACPAdapter.prototype, 'start').mockResolvedValue(undefined);
@@ -66,13 +70,18 @@ async function mountEvents() {
     update(reason: string, metadata: object = {}, content = '') {
       (client!.adapter as any).handleACPSessionUpdate({ params: { reason, metadata, content } });
     },
-    lifecycle(type: string, content = '') {
+    lifecycle(type: string, content = '', fields: object = {}) {
       (client!.adapter as any).handleACPSessionUpdate({
-        params: { reason: 'lifecycle_event', type, content, animation_control: 'stop' },
+        params: { reason: 'lifecycle_event', type, content, animation_control: 'stop', ...fields },
       });
     },
     send(content: string, queueId?: string) { return send(content, undefined, { queueId }); },
     speed() { return tokenSpeed; },
+    loading() { return uiState.loading; },
+    activeStep() { return uiState.activeStep; },
+    backendExit() { client!.adapter.emit('exit', 1); },
+    interactiveInput() { return uiState.interactiveInput; },
+    messages() { return uiState.messages; },
     usage() { return uiState.tokenUsage; },
     hit(agentId: string | null = null) { return cacheHitForAgent(uiState.cacheUsageByAgent, uiState.sessionId, agentId); },
     notify(method: string, params: object) {
@@ -95,6 +104,110 @@ async function mountEvents() {
 }
 
 describe('agent status across real ACP event dispatch', () => {
+  it('forwards activity labels and confirmed todo counts without task text', async () => {
+    const ui = await mountEvents();
+    try {
+      ui.update('processing_started', { animation_control: 'start' });
+      for (const type of ['thinking', 'tool_call', 'answer']) {
+        ui.lifecycle('message_start', 'private', { message_type: type, message_id: type });
+      }
+      expect(vi.mocked(setProgramStatusActivity).mock.calls).toEqual([
+        ['Thinking'], ['Running tools'], ['Writing response'],
+      ]);
+      ui.notify('context/todoState', { todos: [
+        { content: 'private', status: 'completed' }, { content: 'next', status: 'in_progress' },
+      ] });
+      ui.notify('context/todoState', { todos: [] });
+      expect(vi.mocked(setProgramStatusProgress).mock.calls).toEqual([[1, 2], [0, 0]]);
+      expect(status.value).toBe('working');
+    } finally { ui.close(); }
+  });
+
+  it.each([
+    [{ inputType: 'password' }, 'auth', 'Waiting for credentials'],
+    [{ isPassword: true }, 'auth', 'Waiting for credentials'],
+    [{ inputType: 'confirmation' }, 'permission', 'Approval required'],
+    [{ inputType: 'text' }, 'question', 'Answer required'],
+  ] as const)('keeps %j prompt text out of the status message', async (metadata, kind, msg) => {
+    const ui = await mountEvents();
+    try {
+      ui.update('interactive_input_request', metadata, 'private prompt');
+      expect(reportProgramStatus).toHaveBeenLastCalledWith({ state: 'blocked', kind, msg });
+    } finally { ui.close(); }
+  });
+
+  it('restores the running activity indicator after an interactive prompt is cancelled', async () => {
+    const ui = await mountEvents();
+    try {
+      ui.update('processing_started', { animation_control: 'start' });
+      await vi.waitFor(() => expect(ui.loading()).toBe(true));
+
+      ui.update('interactive_input_request', { inputType: 'text' }, 'Continue?');
+      await vi.waitFor(() => expect(ui.loading()).toBe(false));
+      expect(ui.interactiveInput()).toMatchObject({ prompt: 'Continue?', inputType: 'text' });
+
+      ui.update('interactive_input_cancel', { cancelReason: 'timeout' });
+      await vi.waitFor(() => expect(ui.interactiveInput()).toBeNull());
+      expect(ui.loading()).toBe(true);
+
+      ui.lifecycle('message_start', '', { message_type: 'tool_call', message_id: 'after-cancel' });
+      expect(ui.loading()).toBe(true);
+
+      ui.update('input_ready', { animation_control: 'stop' });
+      await vi.waitFor(() => expect(ui.loading()).toBe(false));
+    } finally { ui.close(); }
+  });
+
+  it.each([false, true])('does not restart a finished turn after timeout (prompt was shown: %s)', async hadPrompt => {
+    const ui = await mountEvents();
+    try {
+      ui.update('processing_started', { animation_control: 'start' });
+      await vi.waitFor(() => expect(ui.loading()).toBe(true));
+      if (hadPrompt) ui.update('interactive_input_request', {}, 'Continue?');
+      ui.update('input_ready', { animation_control: 'stop' });
+      await vi.waitFor(() => expect(ui.loading()).toBe(false));
+      if (hadPrompt) expect(ui.interactiveInput()).toMatchObject({ prompt: 'Continue?' });
+
+      ui.update('interactive_input_cancel', { cancelReason: 'timeout' });
+      await vi.waitFor(() => expect(ui.messages().some(message => message.content === 'Command timed out')).toBe(true));
+      expect(ui.loading()).toBe(false);
+      expect(ui.interactiveInput()).toBeNull();
+    } finally { ui.close(); }
+  });
+
+  it('clears the activity indicator when the backend exits after an interactive timeout', async () => {
+    const ui = await mountEvents();
+    try {
+      ui.update('processing_started', { animation_control: 'start' });
+      ui.update('interactive_input_request', {}, 'Continue?');
+      await vi.waitFor(() => expect(ui.interactiveInput()).not.toBeNull());
+      expect(ui.loading()).toBe(false);
+
+      ui.update('interactive_input_cancel', { cancelReason: 'timeout' });
+      ui.lifecycle('message_start', '', { message_type: 'tool_call', message_id: 'before-exit' });
+      await vi.waitFor(() => expect(ui.loading()).toBe(true));
+      expect(ui.activeStep()).toBe('tool_execution');
+
+      ui.backendExit();
+      await vi.waitFor(() => expect(ui.messages().some(message => message.content === 'Disconnected from siada-cli')).toBe(true));
+      expect(ui.loading()).toBe(false);
+      expect(ui.activeStep()).toBeNull();
+    } finally { ui.close(); }
+  });
+
+  it('keeps the animation stopped when an interactive prompt is interrupted', async () => {
+    const ui = await mountEvents();
+    try {
+      ui.update('processing_started', { animation_control: 'start' });
+      ui.update('interactive_input_request', {}, 'Continue?');
+      await vi.waitFor(() => expect(ui.interactiveInput()).not.toBeNull());
+
+      ui.update('interactive_input_cancel', { cancelReason: 'interrupted' });
+      await vi.waitFor(() => expect(ui.interactiveInput()).toBeNull());
+      expect(ui.loading()).toBe(false);
+    } finally { ui.close(); }
+  });
+
   it('refreshes the context window immediately on model switch, then accepts reported usage', async () => {
     const ui = await mountEvents();
     try {
@@ -140,21 +253,24 @@ describe('agent status across real ACP event dispatch', () => {
     } finally { ui.close(); }
   });
 
-  it('replaces response speed, handles resume before session:id, and rejects stale-session updates', async () => {
+  it('updates and resets turn speed, handles resume before session:id, and rejects stale-session updates', async () => {
     const ui = await mountEvents();
-    const sample = { session_id: 'old', scope: 'response', samples: 1, output_tokens: 240, decode_seconds: 6, tokens_per_second: 40,
+    const sample = { session_id: 'old', scope: 'turn', samples: 1, output_tokens: 100, decode_seconds: 1, tokens_per_second: 100,
       ttft_samples: 2, ttft_p90_seconds: 1.2 };
-    const empty = { scope: 'response', samples: 0, output_tokens: 0, decode_seconds: 0, tokens_per_second: null,
+    const empty = { scope: 'turn', samples: 0, output_tokens: 0, decode_seconds: 0, tokens_per_second: null,
       restored: true, ttft_samples: 0, ttft_p90_seconds: null };
     try {
       ui.update('banner_info', {}, JSON.stringify({ session_id: 'old' }));
       ui.speedUpdate(sample);
-      await vi.waitFor(() => expect(ui.speed()?.tokens_per_second).toBe(40));
+      await vi.waitFor(() => expect(ui.speed()?.tokens_per_second).toBe(100));
+      ui.speedUpdate({ ...sample, samples: 2, output_tokens: 300, decode_seconds: 5, tokens_per_second: 60, ttft_samples: 3 });
+      await vi.waitFor(() => expect(ui.speed()?.tokens_per_second).toBe(60));
       ui.update('input_ready', { animation_control: 'stop' });
-      expect(ui.speed()?.tokens_per_second).toBe(40);
+      expect(ui.speed()?.tokens_per_second).toBe(60);
       expect(ui.speed()?.ttft_p90_seconds).toBe(1.2);
-      ui.speedUpdate({ ...sample, output_tokens: 996, decode_seconds: 1, tokens_per_second: 996, ttft_samples: 3 });
-      await vi.waitFor(() => expect(ui.speed()?.tokens_per_second).toBe(996));
+      ui.speedUpdate({ ...empty, session_id: 'old', restored: false, ttft_samples: 3, ttft_p90_seconds: 1.2 });
+      await vi.waitFor(() => expect(ui.speed()?.tokens_per_second).toBeNull());
+      expect(ui.speed()?.ttft_p90_seconds).toBe(1.2);
       ui.speedUpdate({ ...empty, session_id: 'restored' });
       expect(ui.speed()?.session_id).toBe('old');
       ui.update('banner_info', {}, JSON.stringify({ session_id: 'restored' }));

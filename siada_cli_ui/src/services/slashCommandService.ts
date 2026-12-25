@@ -3,7 +3,7 @@
  * Fetches and manages slash commands from siada-agenthub backend
  */
 
-import type { CommandDefinition, CommandKind } from '../types/autocomplete.js';
+import { CommandKind, type CommandDefinition } from '../types/autocomplete.js';
 import { commandDescription } from '../constants/commandDescriptions.js';
 
 export interface SlashCommandInfo {
@@ -63,7 +63,7 @@ export class SlashCommandService {
         name: cmd.name,
         description: cmd.description,
         requiresSession: false,  // Backend will handle session requirements
-        kind: 'BUILTIN' as CommandKind,
+        kind: CommandKind.BUILTIN,
         autoExecute: false,
         argumentHint: cmd.argument_hint || undefined,
         executionMode: cmd.execution_mode === 'immediate' ? 'immediate' : 'serial',
@@ -71,10 +71,7 @@ export class SlashCommandService {
     });
     
     this.initialized = true;
-    this.commands.set('language', {
-      name: 'language', description: 'Switch interface language (English / 中文)',
-      kind: 'BUILTIN' as CommandKind, autoExecute: false, argumentHint: '[en | zh-CN]',
-    });
+    this.registerLocalCommands();
   }
 
   /**
@@ -137,16 +134,24 @@ export class SlashCommandService {
         name: cmd.name,
         description: cmd.description,
         requiresSession: cmd.requiresSession,
-        kind: cmd.kind || 'BUILTIN' as CommandKind,
+        kind: cmd.kind || CommandKind.BUILTIN,
         autoExecute: false,
         argumentHint: cmd.argumentHint,
       });
     });
 
     this.initialized = true;
+    this.registerLocalCommands();
+  }
+
+  private registerLocalCommands(): void {
+    this.commands.set('agents', {
+      name: 'agents', description: 'Browse and switch agents',
+      kind: CommandKind.BUILTIN, autoExecute: false,
+    });
     this.commands.set('language', {
       name: 'language', description: 'Switch interface language (English / 中文)',
-      kind: 'BUILTIN' as CommandKind, autoExecute: false, argumentHint: '[en | zh-CN]',
+      kind: CommandKind.BUILTIN, autoExecute: false, argumentHint: '[en | zh-CN]',
     });
   }
 

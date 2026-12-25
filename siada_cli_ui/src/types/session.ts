@@ -3,6 +3,13 @@
  * Type definitions for session management and browsing
  */
 
+export interface SessionRefHint {
+  session_id: string;
+  project_root?: string;
+  project_hash?: string;
+  title?: string;
+}
+
 export interface SessionInfo {
   id: string;                    // Session ID
   index: number;                 // Display index
@@ -14,6 +21,7 @@ export interface SessionInfo {
   isCurrentSession: boolean;     // Whether this is the current session
   projectRoot?: string;          // Project root path
   projectName?: string;          // Project name
+  projectHash?: string;          // Project directory hash under ~/.siada-cli/data/tmp
   displayName?: string;          // Display name
   matchSnippets?: string[];      // Search match snippets
   matchCount?: number;           // Match count

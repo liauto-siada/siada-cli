@@ -49,10 +49,10 @@ afterEach(() => {
 type PointerName = 'mousemove' | 'mouseclick' | 'mouserelease';
 
 /** SGR reports are one-based, exactly like the terminal sends them. */
-function pointer(name: PointerName, x: number, y: number) {
+function pointer(name: PointerName, x: number, y: number, dragging = false) {
   const key: Key = {
     name, ctrl: false, cmd: false, alt: false, shift: false, insertable: false,
-    sequence: `\x1b[<${name === 'mousemove' ? 35 : 0};${x};${y}${name === 'mouserelease' ? 'm' : 'M'}`,
+    sequence: `\x1b[<${name === 'mousemove' ? (dragging ? 32 : 35) : 0};${x};${y}${name === 'mouserelease' ? 'm' : 'M'}`,
   };
   [...handlers].forEach(handler => handler(key));
 }
@@ -145,12 +145,20 @@ describe('diff pane edge handle', () => {
 
     // Dragging the border reports the columns the pane should take.
     pointer('mouseclick', edge + 1, 3);
-    pointer('mousemove', edge + 1 - 20, 3);
+    pointer('mousemove', edge + 1 - 20, 3, true);
     expect(resize).toHaveBeenLastCalledWith(dimensions.columns - 1 - (edge - 20));
-    pointer('mousemove', 40, 3);
+    pointer('mousemove', 40, 3, true);
     expect(resize).toHaveBeenLastCalledWith(dimensions.columns - 1 - 39);
     pointer('mouserelease', 40, 3);
     // A drag never collapses: the border belongs to the resize gesture.
+    expect(toggleDiff).not.toHaveBeenCalled();
+
+    // Hover after an unreported release cannot resize or toggle the pane.
+    resize.mockClear();
+    pointer('mouseclick', edge + 1, middleRow + 1);
+    pointer('mousemove', edge + 1 - 20, middleRow + 1);
+    pointer('mouserelease', edge + 1, middleRow + 1);
+    expect(resize).not.toHaveBeenCalled();
     expect(toggleDiff).not.toHaveBeenCalled();
 
     // Hovering highlights the edge with the direction chevron.

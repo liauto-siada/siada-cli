@@ -384,10 +384,10 @@ class TestPendingInjectionQueue(unittest.TestCase):
         existing = ("queued-message", "Continue the current task", None)
         for running in (False, True):
             for prompt, level in (("/effort", ""), (" /effort high ", "high")):
-                for body in (
-                    prompt,
-                    json.dumps({"params": {"prompt": prompt}}),
-                    json.dumps({"prompt": prompt}),
+                for body, request_id in (
+                    (prompt, None),
+                    (json.dumps({"params": {"prompt": prompt}}), None),
+                    (json.dumps({"prompt": prompt, "_meta": {"siadaLog": {"requestId": "effort-req"}}}), "effort-req"),
                 ):
                     with self.subTest(running=running, body=body):
                         _mod._agent_running = running
@@ -397,14 +397,14 @@ class TestPendingInjectionQueue(unittest.TestCase):
                         completed = threading.Event()
                         captured = []
 
-                        def handle_effort(value):
-                            captured.append(value)
+                        def handle_effort(value, request_id):
+                            captured.append((value, request_id))
                             completed.set()
 
                         self.monitor.set_effort_handler(handle_effort)
                         self.monitor._dispatch_or_enqueue(_make_acp_lines(body))
                         self.assertTrue(completed.wait(1))
-                        self.assertEqual(captured, [level])
+                        self.assertEqual(captured, [(level, request_id)])
                         self.assertEqual(list(_mod._pending_injections), [existing])
                         self.assertTrue(self.monitor._queue.empty())
 
@@ -567,6 +567,32 @@ class TestDiffFileNotifications(unittest.TestCase):
             ("ui/requestDiffRefresh", {"requestId": "r", "path": "a.txt", "commit": "abc1234"}),
             ("_ui/requestDiffRefresh", {"requestId": "r", "path": "a.txt", "commit": "abc1234"}),
         ])
+        self.assertTrue(self.monitor._queue.empty())
+        self.assertEqual(_mod.drain_pending_injections(), [])
+
+    def test_pull_history_notification_reaches_handler_and_never_enters_queues(self):
+        calls = []
+        self.monitor.set_pull_history_handler(lambda params: calls.append(params))
+        for params in ({}, {"forceSnapshot": True}):
+            body = json.dumps({
+                "jsonrpc": "2.0", "method": "session/pullHistory", "params": params,
+            })
+            self.monitor._dispatch_or_enqueue(_make_acp_lines(body))
+
+        self.assertEqual(calls, [{}, {"forceSnapshot": True}])
+        self.assertTrue(self.monitor._queue.empty())
+        self.assertEqual(_mod.drain_pending_injections(), [])
+
+    def test_pull_history_handler_failure_never_enters_queues(self):
+        def fail(_params):
+            raise RuntimeError("synthetic pullHistory failure")
+
+        self.monitor.set_pull_history_handler(fail)
+        body = json.dumps({
+            "jsonrpc": "2.0", "method": "session/pullHistory", "params": {},
+        })
+        self.monitor._dispatch_or_enqueue(_make_acp_lines(body))
+
         self.assertTrue(self.monitor._queue.empty())
         self.assertEqual(_mod.drain_pending_injections(), [])
 

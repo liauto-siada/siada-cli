@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager, aclosing
-from typing import Awaitable, Callable, Any
+from typing import TYPE_CHECKING, Awaitable, Callable, Any
+
+if TYPE_CHECKING:
+    from siada.services.file_session import FileSession
 
 
 class AgentTurnRunner:
@@ -17,35 +20,66 @@ class AgentTurnRunner:
         ready: Callable[[Any], None] | None = None,
     ) -> Any:
         result = await start()
+        return await AgentTurnRunner.consume(result, consume, ready)
+
+    @staticmethod
+    async def consume(
+        result: Any,
+        consume: Callable[[Any], Awaitable[None]],
+        ready: Callable[[Any], None] | None = None,
+    ) -> Any:
+        aborted = False
         try:
             if ready is not None:
                 ready(result)
             await consume(result)
             return result
         except BaseException:
+            aborted = True
             cancel = getattr(result, "cancel", None)
             if cancel is not None:
                 cancel()
             raise
+        finally:
+            await AgentTurnRunner._finish_ui_history(result, aborted=aborted)
+
+    @staticmethod
+    async def _finish_ui_history(result: Any, *, aborted: bool) -> None:
+        context = getattr(getattr(result, "context_wrapper", None), "context", None)
+        runtime = getattr(context, "runtime_session", None)
+        if runtime is None:
+            return
+        from siada.services.effective_context_session import EffectiveContextSession
+
+        if isinstance(runtime, EffectiveContextSession):
+            task = getattr(result, "run_loop_task", None)
+            if aborted and task is not None:
+                # The producer must stop before we drain its final queued write.
+                await asyncio.gather(task, return_exceptions=True)
+            await runtime.flush_ui_history()
 
     @staticmethod
     @asynccontextmanager
     async def events(result: Any):
         """Share stream cleanup between root and child presentation adapters."""
+        aborted = False
         try:
             async with aclosing(result.stream_events()) as events:
                 yield events
         except BaseException:
+            aborted = True
             cancel = getattr(result, "cancel", None)
             if cancel is not None:
                 cancel()
             raise
+        finally:
+            await AgentTurnRunner._finish_ui_history(result, aborted=aborted)
 
     @staticmethod
     async def recover(
         *,
         user_input: str | list,
-        store: Any,
+        store: FileSession,
         start: Callable[[Any], Awaitable[Any]],
         consume: Callable[[Any], Awaitable[None]],
         ready: Callable[[Any], None],
@@ -55,69 +89,38 @@ class AgentTurnRunner:
     ) -> Any:
         """Recover interrupted turns only when durable input admission is known."""
         from siada.provider.retry import MissingFinalResponseError, is_retryable_transport_error
+        from siada.services.effective_context_session import capture_effective_run
+        from siada.services.session_storage import ContextVersionConflict
 
-        read_history = getattr(store, "get_history_items", store.get_items)
-        initial_history = await read_history()
-        original_items = (
-            [{"role": "user", "content": user_input}]
-            if isinstance(user_input, str) else user_input
-        )
         next_input = user_input
+        admitted_run = None
         for attempt in range(max_recoveries + 1):
             try:
-                return await AgentTurnRunner.run(
-                    lambda: start(next_input), consume, ready,
-                )
+                with capture_effective_run(store) as run:
+                    return await AgentTurnRunner.run(
+                        lambda: start(next_input), consume, ready,
+                    )
             except Exception as error:
                 if attempt == max_recoveries or not (
                     isinstance(error, MissingFinalResponseError)
                     or is_retryable_transport_error(error)
                 ):
                     raise
-                history = await read_history()
-                if history[:len(initial_history)] != initial_history:
+                if isinstance(user_input, list) and any(not isinstance(item, dict) for item in user_input):
                     raise
-                additions = history[len(initial_history):]
-                if any(not isinstance(item, dict) for item in additions) or any(
-                    _content_parts(item) is None for item in original_items
-                ):
+                # A continuation has its own admission ID. Keep checking the
+                # original input even if a later attempt also loses its stream.
+                original_run = admitted_run or run.bridge
+                try:
+                    committed = original_run is not None and await original_run.input_was_committed()
+                except ContextVersionConflict as conflict:
+                    raise error from conflict
+                if not committed and admitted_run is not None:
                     raise
-
-                def contains_input(original):
-                    if original in additions:
-                        return True
-                    parts = _content_parts(original)
-                    return bool(parts) and any(
-                        item.get("role") == original.get("role")
-                        and _content_parts(item) is not None
-                        and all(part in _content_parts(item) for part in parts)
-                        for item in additions
-                    )
-
-                admitted = bool(original_items) and all(
-                    contains_input(item) for item in original_items
-                )
-                next_input = continuation if admitted else user_input
+                if committed:
+                    admitted_run = original_run
+                next_input = continuation if admitted_run is not None else user_input
                 delay = 2 ** attempt
                 retry(attempt + 1, error, delay)
                 await asyncio.sleep(delay)
         raise AssertionError("Unreachable stream recovery state")
-
-
-def _content_parts(item):
-    if not isinstance(item, dict):
-        return None
-    content = item.get("content")
-    if isinstance(content, str):
-        return [{"type": "input_text", "text": content}]
-    if not isinstance(content, list):
-        return None
-    parts = []
-    for part in content:
-        if not isinstance(part, dict):
-            return None
-        if part.get("type") in {"input_text", "text"}:
-            parts.append({"type": "input_text", "text": part.get("text")})
-        else:
-            parts.append(part)
-    return parts

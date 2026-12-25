@@ -13,7 +13,7 @@ import pytest
 from agents import Agent, ModelSettings, RunConfig, Runner
 from agents.models.interface import ModelTracing
 from openai import APIConnectionError, APIError, APIStatusError, APITimeoutError, AsyncOpenAI
-from litellm.exceptions import MidStreamFallbackError, Timeout
+import anthropic
 
 from siada.provider import retry
 from siada.provider.default.chat_completions import DefaultOpenAIChatCompletionsModel
@@ -53,8 +53,8 @@ def _errors():
         httpx2.WriteError("connection reset"),
         httpx2.CloseError("connection failed"),
         httpx2.RemoteProtocolError("incomplete body"),
-        Timeout(message="timeout", model="test", llm_provider="openai"),
-        MidStreamFallbackError(message="broken stream", model="test", llm_provider="openai"),
+        anthropic.APITimeoutError(request=request),
+        anthropic.APIConnectionError(request=request),
         APIError("Unknown stream error", request=request, body={"message": "Unknown stream error"}),
         APIError("busy", request=request, body={"code": "server_is_overloaded"}),
         APIError(
@@ -260,7 +260,7 @@ def _thinking(item_id="rs-test", summary="Let me think"):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("error", [
-    MidStreamFallbackError(message="broken stream", model="test", llm_provider="openai"),
+    httpx.ReadError("broken stream"),
     httpx.RemoteProtocolError("incomplete SSE body"),
     TimeoutError("read timed out"),
 ])
@@ -324,7 +324,7 @@ async def test_more_than_pending_limit_thinking_events_still_retry(shape, no_del
                        "item_id": f"rs-{attempt}",
                        "part": {"type": "summary_text", "text": ""}}
         if not attempt:
-            raise MidStreamFallbackError(message="broken stream", model="test", llm_provider="openai")
+            raise httpx.ReadError("broken stream")
         yield {"type": "response.completed"}
 
     events = [event async for event in retry.retry_model_stream(stream)]
@@ -374,12 +374,12 @@ async def test_thinking_retry_exhaustion_raises_last_error(failure, no_delay):
         yield {"type": "response.created"}
         yield {"type": "response.reasoning_summary_text.delta", "delta": f"thought {attempt}"}
         if failure == "transport":
-            raise MidStreamFallbackError(message="broken stream", model="test", llm_provider="openai")
+            raise httpx.ReadError("broken stream")
         # eof: end the stream without a terminal response event.
 
     events = []
     with pytest.raises(
-        MidStreamFallbackError if failure == "transport" else retry.MissingFinalResponseError
+        httpx.ReadError if failure == "transport" else retry.MissingFinalResponseError
     ) as caught:
         async for event in retry.retry_model_stream(stream):
             events.append(event)
@@ -439,10 +439,10 @@ async def test_body_or_tool_after_thinking_commits_the_attempt(committing, no_de
         for event in _thinking():
             yield event
         yield committing
-        raise MidStreamFallbackError(message="broken stream", model="test", llm_provider="openai")
+        raise httpx.ReadError("broken stream")
 
     events = []
-    with pytest.raises(MidStreamFallbackError):
+    with pytest.raises(httpx.ReadError):
         async for event in retry.retry_model_stream(stream):
             events.append(event)
     assert events[: len(_thinking())] == _thinking()
@@ -794,6 +794,34 @@ def test_api_error_classification(body, expected):
         request=httpx.Request("POST", "https://model.test"), body=body,
     )
     assert retry.is_retryable_model_error(error) is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_unsupported_params_error_is_not_masked_by_retry_classification(streaming, no_delay):
+    error = anthropic.BadRequestError(
+        "Anthropic tool history requires tools=",
+        response=httpx.Response(400, request=httpx.Request("POST", "https://model.test")), body=None,
+    )
+    assert not retry._is_kv_transfer_error(error, "glm-5.3")
+    assert not retry.is_retryable_model_error(error)
+    assert "tools=" in retry.api_error_details(error)["message"]
+
+    if streaming:
+        async def stream():
+            raise error
+            yield None
+
+        with pytest.raises(anthropic.BadRequestError) as caught:
+            [event async for event in retry.retry_model_stream(stream)]
+    else:
+        call = AsyncMock(side_effect=error)
+        with pytest.raises(anthropic.BadRequestError) as caught:
+            await retry.retry_model_call(call)
+        call.assert_awaited_once()
+    assert caught.value is error
+    assert "tools=" in str(caught.value)
+    no_delay.assert_not_awaited()
 
 
 @pytest.mark.parametrize("body", [

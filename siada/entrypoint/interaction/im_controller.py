@@ -647,43 +647,54 @@ class ImController(abc.ABC):
 
     def switch_and_resume_session(
         self, chat_id: str, target_session_id: str, running_config: "RunningConfig",
-        *, is_single_chat: Optional[bool] = None,
+        *, is_single_chat: Optional[bool] = None, raise_on_active: bool = False,
     ) -> Optional["RunningSession"]:
-        """Switch a chat to a different session with full resume (history + api_messages).
+        """Switch to an existing session, restoring it from disk only if needed.
 
-        Uses ResumeService to load the target session data from disk and
-        restore it into a fresh RunningSession, preserving message history,
-        api_messages, task_message_state, and compaction state.
-
-        Returns the restored RunningSession on success, or None if the resume
-        failed (caller should fall back to resolve_session).
+        Automatic routing may fall back on None. Explicit callers can opt in to
+        ActiveSessionError so they can distinguish contention from a failed load.
         """
+        session = self.load_routed_session(
+            target_session_id, running_config, raise_on_active=raise_on_active,
+        )
+        if session is None:
+            return None
+        self.set_session_for_chat(
+            chat_id, target_session_id, is_single_chat=is_single_chat,
+        )
+        self._session_cache[target_session_id] = session
+        _clear_target_inject_info_on_resume(session)
+        return session
+
+    def load_routed_session(
+        self, session_id: str, running_config: "RunningConfig",
+        *, raise_on_active: bool = False,
+    ) -> Optional["RunningSession"]:
+        """Load a session without switching a chat, reusing a live root when possible."""
+        from siada.services.agent_control import find_live_root_session
+        from siada.services.background_task_state import ActiveSessionError
         from siada.support.resume_service import ResumeService
 
-        # Fast path: if the target session is already in memory cache,
-        # just update routing and return it — no disk I/O needed.
-        cached = self._session_cache.get(target_session_id)
+        cached = self._session_cache.get(session_id)
         if cached is not None:
-            self.set_session_for_chat(
-                chat_id, target_session_id, is_single_chat=is_single_chat,
-            )
-            logger.info(
-                "switch_and_resume_session: using cached session %s for chat_id=%s",
-                target_session_id, chat_id,
-            )
-            _clear_target_inject_info_on_resume(cached)
             return cached
+
+        # Switching away can evict the route cache while the same controller
+        # still owns the live root and its runtime lease.
+        live_session = find_live_root_session(session_id)
+        if live_session is not None and live_session.siada_config.io is running_config.io:
+            self._session_cache[session_id] = live_session
+            return live_session
 
         try:
             # Phase 1: discover the target session's project_root via a
             # lightweight lookup (scope='all' scans all projects).
             discovery_workspace = self.workspace or self._get_fallback_workspace()
             discovery_svc = ResumeService(discovery_workspace)
-            session_info = discovery_svc.get_session_info(target_session_id)
+            session_info = discovery_svc.get_session_info(session_id)
             if session_info is None:
                 logger.warning(
-                    "switch_and_resume_session: session %s not found",
-                    target_session_id,
+                    "load_routed_session: session %s not found", session_id,
                 )
                 return None
 
@@ -691,17 +702,16 @@ class ImController(abc.ABC):
             # own project so that path resolution is correct.
             target_workspace = session_info.project_root or discovery_workspace
             resume_svc = ResumeService(target_workspace)
-            result = resume_svc.execute(target_session_id)
+            result = resume_svc.execute(session_id)
             if result is None or result[0] is None:
                 err_msg = result[1] if result else "unknown error"
                 logger.warning(
-                    "switch_and_resume_session: failed to load session %s: %s",
-                    target_session_id, err_msg,
+                    "load_routed_session: failed to load session %s: %s", session_id, err_msg,
                 )
                 return None
 
             session_data, info_msg = result
-            logger.info("switch_and_resume_session: loaded session data — %s", info_msg)
+            logger.info("load_routed_session: %s", info_msg)
 
             # Override workspace in running_config to match the target
             # session's project, so that FileSession paths resolve correctly.
@@ -715,25 +725,19 @@ class ImController(abc.ABC):
                 session_data,
                 target_workspace=target_workspace,
                 siada_config=target_config,
-                session_id=target_session_id,
+                session_id=session_id,
             )
-
-            # Update routing and cache
-            self.set_session_for_chat(
-                chat_id, target_session_id, is_single_chat=is_single_chat,
-            )
-            self._session_cache[target_session_id] = session
-            _clear_target_inject_info_on_resume(session)
-            logger.info(
-                "switch_and_resume_session: chat_id=%s now on session_id=%s (fully resumed)",
-                chat_id, target_session_id,
-            )
+            self._session_cache[session_id] = session
             return session
 
+        except ActiveSessionError:
+            logger.warning("Cannot resume session %s: runtime lease is in use", session_id)
+            if raise_on_active:
+                raise
+            return None
         except Exception as e:
             logger.error(
-                "switch_and_resume_session failed for session %s: %s",
-                target_session_id, e, exc_info=True,
+                "load_routed_session failed for session %s: %s", session_id, e, exc_info=True,
             )
             return None
 

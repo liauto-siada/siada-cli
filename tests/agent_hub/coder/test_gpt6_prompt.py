@@ -158,7 +158,7 @@ def test_gpt6_model_detection_uses_major_version_with_astra_alias_support():
     for model_name in ("gpt-7-nova", "gpt-7-astra", "vendor-gpt-8.1-sol"):
         assert is_gpt6_model(model_name) is False
         assert is_gpt6_or_newer_model(model_name) is True
-        assert resolve_skill_usage_profile(model_name) is SkillUsageProfile.STRICT
+        assert resolve_skill_usage_profile(model_name) is SkillUsageProfile.GPT6
 
     assert is_gpt5_model("gpt-6-astra") is False
     for model_name in ("gpt-5.6-luna", "gpt-6-astra", "vendor-gpt-7-nova"):
@@ -289,7 +289,7 @@ def test_every_gpt5_or_newer_prompt_uses_the_native_file_tool_contract(monkeypat
     ("GPT_6.1_TERRA", "gpt-6.1-terra"),
     ("vendor-gpt-6.1-terra-preview", "gpt-6.1-terra"),
     ("gpt-6.1/terra", "gpt-6.1-terra"),
-    ("gpt-6.10-terra", "gpt-6-astra"),
+    ("gpt-6.10-terra", "gpt-6.3-astra"),
     ("gpt-6.2-terra", "gpt-6-astra"),
     ("gpt-6-terra", "gpt-6-astra"),
     ("gpt-6.1-terrestrial", "gpt-6-astra"),

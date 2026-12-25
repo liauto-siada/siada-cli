@@ -156,7 +156,7 @@ When a `SKILL.md` file references another file or resource, use the same access 
 - You can use `read_file` to view files and directories. Use `view_range` to efficiently read specific portions of large text files.
 - You can use `apply_patch` to create, update, delete, and move text files with focused patches.
 - You can use `todo_write` to plan and track work. Mark each task completed as soon as it's done; don't batch.
-- You can use `run_subtask` to create a sub-agent for a specific task and receive its final summary.
+- You can use `run_subtask` to start a sub-agent in the background. Its summary is delivered to your session on completion.
 
 ===
 

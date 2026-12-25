@@ -14,6 +14,7 @@ import { MarkdownText } from '../common/MarkdownText.js';
 import type { MarkdownCodeFence } from '../../utils/markdownUtilities.js';
 import { ShellOutput } from '../Shell/ShellOutput.js';
 import { parseToolCall } from '../../utils/toolCallParser.js';
+import { parseSkillCommandOutput } from '../../utils/skillCommandOutput.js';
 import { getSemanticToolCallDisplay } from '../../utils/toolCallDisplay.js';
 import { FileChangeSetView } from '../diff/FileChangeSetView.js';
 import { ToolHeading } from './ToolHeading.js';
@@ -286,6 +287,15 @@ const MessageInternal: React.FC<MessageProps> = ({ message, isNewGroup = true, d
     }
     // Remove the arrow markers if present
     const cleanContent = safeContent.replace(/^[▶►]\s*TOOL\s*USE\s*/i, '').trim();
+    const skillOutput = parseSkillCommandOutput(cleanContent);
+    if (skillOutput) {
+      return (
+        <Box flexDirection="column" marginBottom={blockGap}>
+          <ToolHeading parts={[skillOutput.heading]} />
+          {skillOutput.body && <Text color={colors.content.secondary}>{skillOutput.body}</Text>}
+        </Box>
+      );
+    }
     if (COMPACTION_CONTENT_PATTERN.test(cleanContent) || cleanContent === '正在压缩上下文…') {
       return (
         <Box marginBottom={0}>
@@ -661,12 +671,15 @@ const MessageInternal: React.FC<MessageProps> = ({ message, isNewGroup = true, d
   // Regular message rendering with header
   return (
     <Box flexDirection="column" marginBottom={smallGap} marginTop={smallGap}>
-      <Box marginBottom={-1} userSelect="none">
-        <Text color={getColor()} bold>
-          {getIcon()}
-        </Text>
-        {/* <Text dimColor> [{formatTimestamp(message.timestamp)}]</Text> */}
-      </Box>
+      {/* Continuation fragments reuse the first fragment's header marker. */}
+      {isNewGroup && (
+        <Box marginBottom={-1} userSelect="none">
+          <Text color={getColor()} bold>
+            {getIcon()}
+          </Text>
+          {/* <Text dimColor> [{formatTimestamp(message.timestamp)}]</Text> */}
+        </Box>
+      )}
 
       <Box paddingLeft={2} marginBottom={blockGap}>
         {message.type === 'agent' ? (

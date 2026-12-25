@@ -121,8 +121,9 @@ async def test_reminder_is_admitted_once_and_survives_retry(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("model_name", ["deepseek-v4-pro", "lpai-glm-5.3"])
+@pytest.mark.parametrize("jsonl", [False, True], ids=["json", "jsonl"])
 async def test_repeated_real_compaction_does_not_rearm_the_same_streak(
-    baseline, monkeypatch, stream, model_name,
+    baseline, monkeypatch, stream, model_name, jsonl,
 ):
     from siada.agent_hub.context_filter import api_message_transfer_filter as transfer
 
@@ -131,6 +132,8 @@ async def test_repeated_real_compaction_does_not_rearm_the_same_streak(
     session.siada_config.compaction_strategy = "header_summary"
     store = session.openai_session
     await store.migrate_legacy_context(allow_history_only=True)
+    if jsonl:
+        store.migrate_to_jsonl_sync()
     context = baseline.context(session)
     real_compact = transfer.ApiMessageTransferFilter._try_compact_real_api_messages
 

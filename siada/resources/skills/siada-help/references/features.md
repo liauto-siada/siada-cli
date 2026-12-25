@@ -257,6 +257,41 @@ If you're switching from Claude Code or Codex, siada can detect and import your 
 - `/migrate-detect` scans for migratable configuration, skills, and context files
 - `/migrate-import` imports the detected items into siada's own config/skills/context locations
 
+## Siada Journal (记事本)
+
+Siada Journal is a personal notebook for work and life. Save experiences,
+ideas and decisions; Siada helps organize them into topics, goals and reviews.
+
+- **随手记**: capture notes, clarify missing information and revisit original sources.
+- **笔记本**: collect related records into topics, grouped by tags.
+- **目标**: develop plans and todos, track progress, and click **实现** to start
+  a todo in **与 Siada 对话**.
+- **回顾**: revisit experiences and progress by day, week or month.
+- **Conversation**: ask Siada to retrieve saved context or revise topics and goals.
+
+Generation depends on the notes; recording an intention or plan does not mean
+the work is complete.
+
+**Start:** enable the local page service (off by default) in `~/.siada-cli/conf.yaml`:
+
+```yaml
+client:
+  enabled: true
+  port: 4173
+```
+
+`client.port` sets the preferred local page port (default `4173`, range
+`0–65535`); `0` selects an available port automatically. If the preferred port
+is occupied, Siada also selects an available port.
+
+Run `siada-cli --restart-daemon`, then `siada-cli --daemon-status`. Once services
+are ready, open the displayed **URL** (the actual port may differ) and save your
+first note in **随手记**.
+
+**Skills:** siada-help provides the introduction; **siada-journal** handles
+retrieval, supported topic/goal updates and tag relationship changes.
+Create records and manage todos through the Journal page.
+
 ## Proactive Features
 
 siada monitors your work in the background and can:
@@ -280,12 +315,12 @@ Managed via the **manage-cron-task** skill; tasks are stored in `~/.siada-cli/wo
 
 For tasks that decompose into independent pieces of work, siada can dispatch multiple **sub-agents** to work on them in parallel (rather than doing everything sequentially in a single agent). Sub-agents can use their own model override via `sub_agent.llm_config` in `conf.yaml`.
 
-A sub-agent can also be launched in the **background**: the main agent hands off a self-contained job, keeps working, and the sub-agent's result is injected into the conversation once it finishes. Sub-agent activity (tool calls, files touched, progress) is shown in the sub-agent view rather than the main message flow.
+Every `run_subtask` launch runs in the background. Once the first turn is accepted, the JSON receipt provides the `agent_id` for `manage_agent(action="wait")` and the `task_id` for its completion notification. The parent can continue independent work. On completion, Siada queues the summary for the next model call and wakes an idle parent session. The parent can also sleep briefly in the main session and read any queued notifications after the sleep. The sub-agent view shows tool calls, files touched and progress.
 
 Set `sub_agent.enabled: false` in `conf.yaml` to disable delegation, including `run_subtask`,
 `manage_agent`, and recursive nesting. The main agent works through tasks in its own context.
 
-- Every `run_subtask` mode (normal, forked, background, recursive) is unattended: a sub-agent cannot
+- Every `run_subtask` mode (normal, forked, recursive) is unattended: a sub-agent cannot
   ask you questions and reports unresolved blockers back to the calling agent
 - With GPT-6 and later models (including the `astra` alias), delegation must be requested explicitly
   — in your message, `SIADA.md`/`AGENTS.md`, or skill instructions. A matching agent description
@@ -303,7 +338,8 @@ Set `sub_agent.enabled: false` in `conf.yaml` to disable delegation, including `
   sub-agent and send a new message to continue its work. Exiting ends active work for that process.
 - The calling agent can use `manage_agent` to list its descendants, send follow-ups, queue context,
   wait, interrupt, or close them. The stable agent ID identifies the conversation. A background
-  task ID identifies its completion notification.
+  task ID identifies its completion notification. `wait` targets one `agent_id` and accepts
+  a timeout in seconds (default 30, maximum 300). On timeout it returns the current status.
 
 ## Custom Agents
 
@@ -316,7 +352,7 @@ A definition is a Markdown file with YAML frontmatter (`name` and `description` 
 | `tools` | Restrict the sub-agent's tools (`['*']` = all default tools) |
 | `skills` | Skill names whose `SKILL.md` content is preloaded into the agent's prompt |
 | `mcpServers` | MCP servers (by name, or inline `{name: {command/url: ...}}`) attached for the agent's run |
-| `background` | `true` = every run of this agent goes to the background |
+| `background` | Compatibility field. All sub-agent launches run in the background. |
 | `effort` | Reasoning effort (`low`/`medium`/`high`/`xhigh`/`max`), mapped to what the model accepts |
 | `model` | Run this agent on a specific model (e.g. `gpt-6-luna`); wins over the `sub_agent.llm_config` model in `conf.yaml`, `inherit` keeps the default resolution |
 
@@ -348,10 +384,12 @@ siada has built-in specialized capabilities that activate automatically for matc
 | Skill | Capability |
 |-------|------------|
 | `design-doc-writer` | Write detailed, unambiguous design documents that an AI can implement directly |
+| `writing-docs` | Write, edit, review, or trim READMEs, guides, reference docs, and other documentation while preserving complete facts |
 | `long-horizon` | Force a research → plan → execute pipeline for complex, long-horizon tasks |
 | `skill-creator` | Create new skills (SKILL.md scaffolding and frontmatter) |
 | `manage-cron-task` | Manage scheduled cron tasks |
 | `siada-help` | Answer siada usage questions, modify siada configuration |
+| `siada-journal` | Retrieve saved Journal records, topics and goals; update topics/goals and their tag relationships |
 
 Beyond this curated list, siada also ships a number of workflow/process skills that activate for more specialized development work — e.g. `brainstorming`, `writing-plans`, `executing-plans`, `subagent-driven-development`, `systematic-debugging`, `test-driven-development`, `requesting-code-review`, `receiving-code-review`, `dispatching-parallel-agents`, `using-git-worktrees`, `finishing-a-development-branch`, `verification-before-completion`, and `writing-skills`. Use `/skill-list` to see everything currently available (any skill can also be invoked directly as `/<skill-name>`), and `/plugin` to browse/install additional skills from the marketplace.
 

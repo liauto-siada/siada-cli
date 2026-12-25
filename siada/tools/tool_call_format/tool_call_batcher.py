@@ -12,6 +12,8 @@ import logging
 from dataclasses import dataclass
 from typing import Optional
 
+from .formatters import format_curr_time
+
 logger = logging.getLogger("siada.tool_call_format.batcher")
 
 # Tool name -> category mapping
@@ -171,7 +173,10 @@ class ToolCallBatcher:
                 parts.append(f"\n{cfg['icon']} **{cfg['label']}{count_suffix}**")
                 for entry in entries:
                     status = "✅" if entry.has_result else "⏳"
-                    detail = _truncate_detail(entry.formatted_input, max_detail_len)
+                    text = entry.formatted_input
+                    if entry.tool_name == "curr_time":
+                        text = format_curr_time(entry.result_text)
+                    detail = _truncate_detail(text, max_detail_len)
                     # Code blocks need ``` on its own line; put status on line before
                     if "```" in detail:
                         parts.append(f"{status}\n{detail}")

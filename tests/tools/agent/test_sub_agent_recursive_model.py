@@ -181,7 +181,7 @@ async def test_grandchild_definition_model_wins_over_inherited_model(tmp_path, m
 @pytest.mark.asyncio
 async def test_configured_sub_agent_model_still_overrides_at_depth_2(tmp_path, monkeypatch):
     # conf.yaml sub_agent.llm_config keeps precedence at every level: the
-    # grandchild runs on the configured model/provider, not the inherited GPT.
+    # The configured model takes precedence while the gateway stays inherited.
     depth1_ctx, captured = await _spawn_depth1(
         tmp_path, monkeypatch,
         conf_sub_llm=LLMConfig(model=CONFIGURED_MODEL, provider="alternate"),
@@ -191,7 +191,7 @@ async def test_configured_sub_agent_model_still_overrides_at_depth_2(tmp_path, m
 
     depth2_kwargs = captured[-1]
     assert depth2_kwargs["run_config"].model == CONFIGURED_MODEL
-    assert depth2_kwargs["run_config"].model_run_config.provider == "alternate"
+    assert depth2_kwargs["run_config"].model_run_config.provider == "default"
 
 
 # ---------------------------------------------------------------------------

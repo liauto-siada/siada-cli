@@ -10,10 +10,15 @@ import pytest
 from openai import AsyncOpenAI
 
 from siada.provider import one_shot, provider_factory
-from siada.provider.chat_completions import ChatCompletionsClient
 from siada.provider.default import chat_completions, responses_transport
+from siada.provider.default.chat_completions import ChatCompletionsClient
 from siada.provider.default.default_provider import DefaultProvider
-from siada.provider.request_config import default_credentials_scope, get_default_credentials
+from siada.provider.request_config import (
+    configure_default_provider_request_config,
+    default_credentials_scope,
+    get_default_credentials,
+    reset_default_provider_request_config,
+)
 
 
 class SyntheticSSEStream(httpx.AsyncByteStream):
@@ -34,14 +39,17 @@ class SyntheticSSEStream(httpx.AsyncByteStream):
 
 
 @pytest.fixture
-def runtime(monkeypatch):
+def runtime(monkeypatch, request):
     requests = []
     clients = []
+    first_status = getattr(request, "param", 200)
 
     async def handler(request):
         body = json.loads(request.content)
         requests.append(request)
         await asyncio.sleep(0)
+        if len(requests) == 1 and first_status != 200:
+            return httpx.Response(first_status, json={"error": {"message": "try again"}})
         if request.url.path.endswith("/responses"):
             payload = {
                 "id": "resp-synthetic", "object": "response", "created_at": 1,
@@ -115,6 +123,56 @@ async def test_kimi_one_shot_preserves_parallel_history_on_wire(runtime, stream)
     assert [call["id"] for call in messages[1]["tool_calls"]] == ["call-a", "call-b"]
     assert [message["tool_call_id"] for message in messages[2:]] == ["call-a", "call-b"]
     assert history == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_name", ["gpt-4o", "gpt-5.4"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_child_and_auxiliary_requests_use_main_endpoint(runtime, monkeypatch, model_name, stream):
+    from types import SimpleNamespace
+
+    from agents import Agent, Runner
+
+    from siada.config.config_loader import LLMConfig
+    from siada.models.model_run_config import ModelRunConfig
+    from siada.provider import fast_llm
+    from siada.services import sub_agent_run_config
+
+    monkeypatch.setattr("siada.provider.models_dev.get_providers_for_ui", lambda: [])
+    sub = LLMConfig(model=model_name, provider="default", base_url="https://child.test/v1", api_key="synthetic-child")
+    monkeypatch.setattr(sub_agent_run_config, "_read_sub_agent_config", lambda: sub)
+    monkeypatch.setattr(fast_llm, "_get_user_fast_llm_config", lambda: {
+        "model": model_name, "provider": "li", "base_url": sub.base_url, "api_key": sub.api_key,
+    })
+    monkeypatch.setattr(fast_llm, "_get_user_llm_config", lambda: ("gpt-6-luna", "default"))
+    parent = ModelRunConfig("gpt-6-luna")
+    parent.provider = "default"
+    context = SimpleNamespace(session=SimpleNamespace(siada_config=SimpleNamespace(
+        llm_config=parent, tracing_disabled=True,
+    )))
+    requests, clients = runtime
+
+    async def run_agent(name, config):
+        agent = Agent(name=name)
+        if stream:
+            result = Runner.run_streamed(agent, input=f"{name} message", run_config=config)
+            async for _ in result.stream_events():
+                assert get_default_credentials() == ("https://main.test/v1", "synthetic-main-key")
+        else:
+            result = await Runner.run(agent, input=f"{name} message", run_config=config)
+        assert result.final_output == "ok"
+
+    async with provider_factory.provider_runtime():
+        await asyncio.gather(
+            run_agent("child", sub_agent_run_config.build_sub_agent_run_config(context)),
+            run_agent("memory", fast_llm.build_fast_run_config()),
+            fast_llm.fast_completion("auxiliary message", stream=stream),
+        )
+
+    assert len(requests) == 3 and all(client.is_closed() for client in clients)
+    assert all(request.url.host == "main.test" for request in requests)
+    assert all(request.headers["authorization"] == "Bearer synthetic-main-key" for request in requests)
+    assert all(json.loads(request.content)["model"] == model_name for request in requests)
 
 
 @pytest.mark.asyncio
@@ -210,7 +268,7 @@ async def test_endpoint_scope_does_not_change_provider_configuration(runtime):
 
 
 @pytest.mark.asyncio
-async def test_openrouter_endpoint_override_selects_correct_wire_model(runtime):
+async def test_endpoint_hostname_does_not_rewrite_chat_model(runtime):
     requests, _ = runtime
     async with provider_factory.provider_runtime():
         await one_shot.one_shot_completion(
@@ -218,7 +276,289 @@ async def test_openrouter_endpoint_override_selects_correct_wire_model(runtime):
             base_url="https://openrouter.ai/api/v1", api_key="synthetic-openrouter-key",
         )
     assert requests[0].url.host == "openrouter.ai"
-    assert json.loads(requests[0].content)["model"] == "openai/gpt-4o"
+    assert json.loads(requests[0].content)["model"] == "gpt-4o"
+
+
+@pytest.fixture
+def default_request_config():
+    reset_default_provider_request_config()
+
+    def configure(**kwargs):
+        return configure_default_provider_request_config(**kwargs)
+
+    yield configure
+    reset_default_provider_request_config()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_name", ["gpt-4o", "gpt-5.4"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_default_provider_sends_configured_extra_headers(
+    runtime, default_request_config, model_name, stream,
+):
+    default_request_config(
+        extra_headers={"X-Sticky-Key": 1},
+        base_url="https://main.test/v1",
+    )
+    requests, _ = runtime
+    async with provider_factory.provider_runtime():
+        response = await one_shot.one_shot_completion(
+            "hello", model=model_name, provider="default", stream=stream,
+        )
+        assert one_shot.extract_response_text(response) == "ok"
+
+    assert len(requests) == 1
+    assert requests[0].headers.get_list("x-sticky-key") == ["1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runtime", [429], indirect=True)
+@pytest.mark.parametrize("stream", [False, True])
+async def test_chat_runner_retry_preserves_headers_on_both_attempts(runtime, default_request_config, stream):
+    from agents import Agent, ModelRetrySettings, ModelSettings, RetryDecision, RunConfig, Runner
+
+    default_request_config(
+        extra_headers={"X-Sticky-Key": 1, "User-Agent": "startup"},
+        base_url="https://main.test/v1",
+    )
+    requests, _ = runtime
+    async with provider_factory.provider_runtime() as pool:
+        agent = Agent(
+            name="test",
+            model=pool.get_provider("default").get_model("gpt-4o"),
+            model_settings=ModelSettings(
+                extra_headers={"X-Caller": "yes"},
+                retry=ModelRetrySettings(max_retries=1, policy=lambda _: RetryDecision(retry=True, delay=0)),
+            ),
+        )
+        config = RunConfig(tracing_disabled=True)
+        if stream:
+            result = Runner.run_streamed(agent, "hello", run_config=config)
+            async for _ in result.stream_events():
+                pass
+        else:
+            result = await Runner.run(agent, "hello", run_config=config)
+        assert result.final_output == "ok"
+
+    assert len(requests) == 2
+    for request in requests:
+        assert str(request.url) == "https://main.test/v1/chat/completions"
+        assert request.headers.get_list("X-Sticky-Key") == ["1"]
+        assert request.headers.get_list("X-Caller") == ["yes"]
+        assert request.headers.get_list("Authorization") == ["Bearer synthetic-main-key"]
+        assert request.headers["User-Agent"].startswith("Agents/Python ")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_name", ["gpt-4o", "gpt-5.4"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_process_and_caller_headers_keep_sdk_omit_semantics(
+    runtime, default_request_config, model_name, stream,
+):
+    from openai import omit
+
+    default_request_config(
+        extra_headers={
+            "X-Sticky-Key": "1", "X-Shared": "startup", "X-Remove": "startup",
+            "Authorization": "Bearer startup",
+        },
+        base_url="https://main.test/v1",
+    )
+    requests, _ = runtime
+    async with provider_factory.provider_runtime():
+        await one_shot.one_shot_completion(
+            "hello", model=model_name, provider="default", stream=stream,
+            extra_headers={
+                "User-Agent": omit, "X-Caller": "yes", "x-shared": "caller",
+                "x-remove": omit, "authorization": "Bearer caller",
+            },
+        )
+
+    assert len(requests) == 1
+    assert requests[0].headers.get_list("x-sticky-key") == ["1"]
+    assert requests[0].headers["x-caller"] == "yes"
+    assert requests[0].headers.get_list("x-shared") == ["caller"]
+    assert requests[0].headers.get_list("authorization") == ["Bearer caller"]
+    assert "x-remove" not in requests[0].headers
+    user_agent = requests[0].headers.get("user-agent", "")
+    assert "<openai.Omit" not in user_agent
+    assert not user_agent.startswith("AsyncOpenAI/")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_name", ["gpt-4o", "gpt-5.4"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_independent_endpoint_does_not_receive_process_headers(
+    runtime, default_request_config, model_name, stream,
+):
+    default_request_config(extra_headers={"X-Sticky-Key": "1"})
+    requests, _ = runtime
+    async with provider_factory.provider_runtime():
+        await one_shot.one_shot_completion(
+            "hello", model=model_name, provider="default", stream=stream,
+            base_url="https://aux.test/v1", api_key="synthetic-aux-key",
+            extra_headers={"X-Caller": "yes"},
+        )
+
+    assert len(requests) == 1
+    assert requests[0].url.host == "aux.test"
+    assert "x-sticky-key" not in requests[0].headers
+    assert requests[0].headers["x-caller"] == "yes"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_name", ["gpt-4o", "gpt-5.4"])
+async def test_configured_headers_require_matching_endpoint_path(
+    runtime, default_request_config, model_name,
+):
+    default_request_config(
+        extra_headers={"X-Sticky-Key": "1"},
+        base_url="https://main.test/v2",
+    )
+    requests, _ = runtime
+    async with provider_factory.provider_runtime():
+        await one_shot.one_shot_completion("hello", model=model_name, provider="default")
+
+    assert len(requests) == 1
+    assert "x-sticky-key" not in requests[0].headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_name", ["gpt-4o", "gpt-5.4"])
+async def test_default_clients_reuse_pool_when_process_headers_change(
+    runtime, default_request_config, model_name,
+):
+    default_request_config(
+        extra_headers={"X-Sticky-Key": "one"},
+        base_url="https://main.test/v1",
+    )
+    requests, clients = runtime
+    async with provider_factory.provider_runtime():
+        await one_shot.one_shot_completion("first", model=model_name, provider="default")
+        default_request_config(
+            extra_headers={"X-Sticky-Key": "two"},
+            base_url="https://main.test/v1",
+        )
+        await one_shot.one_shot_completion("second", model=model_name, provider="default")
+
+    assert len(clients) == 1
+    assert requests[0].headers.get_list("x-sticky-key") == ["one"]
+    assert requests[1].headers.get_list("x-sticky-key") == ["two"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_name", ["gpt-4o", "gpt-5.4"])
+async def test_configured_lowercase_authorization_replaces_sdk_auth_header(
+    runtime, default_request_config, model_name,
+):
+    default_request_config(
+        extra_headers={"authorization": "Bearer configured"},
+        base_url="https://main.test/v1",
+    )
+    requests, _ = runtime
+    async with provider_factory.provider_runtime():
+        await one_shot.one_shot_completion("hello", model=model_name, provider="default")
+
+    assert len(requests) == 1
+    assert requests[0].headers.get_list("authorization") == ["Bearer configured"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_name", ["gpt-4o", "gpt-5.4"])
+async def test_non_ascii_configured_header_is_not_sent(
+    runtime, default_request_config, model_name,
+):
+    default_request_config(
+        extra_headers={"X-Sticky-Key": "1", "X-Note": "中文"},
+        base_url="https://main.test/v1",
+    )
+    requests, _ = runtime
+    async with provider_factory.provider_runtime():
+        response = await one_shot.one_shot_completion(
+            "hello", model=model_name, provider="default",
+        )
+        assert one_shot.extract_response_text(response) == "ok"
+
+    assert len(requests) == 1
+    assert requests[0].headers.get_list("x-sticky-key") == ["1"]
+    assert "x-note" not in requests[0].headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_name", ["gpt-4o", "gpt-5.4"])
+async def test_responses_preserves_caller_omit_header_without_config_headers(
+    runtime, default_request_config, model_name,
+):
+    from openai import omit
+
+    requests, _ = runtime
+    async with provider_factory.provider_runtime():
+        await one_shot.one_shot_completion(
+            "hello", model=model_name, provider="default",
+            extra_headers={"User-Agent": omit},
+        )
+
+    assert len(requests) == 1
+    user_agent = requests[0].headers.get("user-agent", "")
+    assert "<openai.Omit" not in user_agent
+    assert not user_agent.startswith("AsyncOpenAI/")
+
+
+@pytest.mark.asyncio
+async def test_process_headers_survive_default_model_switch(runtime, default_request_config):
+    default_request_config(
+        extra_headers={"X-Sticky-Key": "1"},
+        base_url="https://main.test/v1",
+    )
+    requests, clients = runtime
+    async with provider_factory.provider_runtime():
+        await one_shot.one_shot_completion("chat", model="gpt-4o", provider="default")
+        await one_shot.one_shot_completion("responses", model="gpt-5.4", provider="default")
+        await one_shot.one_shot_completion("chat-again", model="gpt-4o", provider="default")
+
+    assert len(requests) == 3
+    assert len(clients) == 2
+    assert all(request.headers.get_list("x-sticky-key") == ["1"] for request in requests)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_name", ["gpt-4o", "gpt-5.4"])
+async def test_running_file_edit_keeps_startup_headers_on_wire(
+    runtime, default_request_config, tmp_path, monkeypatch, model_name,
+):
+    import yaml
+
+    from siada.config import conf_store, config_loader
+    from siada.config.config_loader import initialize_process_request_config, load_conf
+
+    conf_path = tmp_path / "conf.yaml"
+
+    def write_conf(value):
+        conf_path.write_text(yaml.safe_dump({
+            "llm_config": {
+                "provider": "default",
+                "base_url": "https://main.test/v1",
+                "api_key": "synthetic-main-key",
+                "extra_headers": {"X-Sticky-Key": value},
+            },
+        }), encoding="utf-8")
+
+    write_conf(1)
+    monkeypatch.setattr(conf_store, "get_conf_path", lambda: conf_path)
+    monkeypatch.setattr(conf_store, "_warned_errors", set())
+    monkeypatch.setattr(config_loader.MCPConfigLoader, "load_config", lambda: None)
+    monkeypatch.setattr(config_loader, "load_user_model_config", lambda: None)
+    monkeypatch.setattr(config_loader, "_load_sub_agent_registry_config", lambda: None)
+    requests, _ = runtime
+    async with provider_factory.provider_runtime():
+        initialize_process_request_config(load_conf())
+        write_conf(2)
+        await one_shot.one_shot_completion("before restart", model=model_name, provider="default")
+        initialize_process_request_config(load_conf())
+        await one_shot.one_shot_completion("after restart", model=model_name, provider="default")
+
+    assert requests[0].headers.get_list("x-sticky-key") == ["1"]
+    assert requests[1].headers.get_list("x-sticky-key") == ["2"]
 
 
 @pytest.mark.asyncio
@@ -250,18 +590,10 @@ async def test_native_chat_wire_preserves_history_images_and_settings(runtime):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [None, False, True])
-async def test_native_claude_wire_returns_final_response_and_preserves_input(runtime, monkeypatch, stream):
-    import litellm
-    import siada.entrypoint
-
+@pytest.mark.parametrize("use_wrapper", [False, True], ids=["one-shot", "scoped-wrapper"])
+async def test_native_claude_wire_returns_final_response_and_preserves_input(runtime, monkeypatch, stream, use_wrapper):
     requests, _ = runtime
     responses = []
-    monkeypatch.setattr(siada.entrypoint, "_configure_litellm", lambda: None)
-    monkeypatch.setattr(litellm, "drop_params", True)
-    monkeypatch.setattr(litellm, "num_retries", 0)
-    for name in ("callbacks", "success_callback", "failure_callback", "input_callback",
-                 "_async_success_callback", "_async_failure_callback"):
-        monkeypatch.setattr(litellm, name, [])
 
     async def send(client, request, **kwargs):
         assert request.url.host == "aux.test" and request.url.path == "/v1/messages"
@@ -298,23 +630,42 @@ async def test_native_claude_wire_returns_final_response_and_preserves_input(run
     ]
     original = deepcopy(history)
     async with provider_factory.provider_runtime():
-        response = await one_shot.one_shot_completion(
-            history, model="claude-sonnet-4.6", provider="default",
-            base_url="https://aux.test", api_key="synthetic-key", max_tokens=64,
-            extra_args={"num_retries": 0},
-            **({"stream": stream} if stream is not None else {}),
-        )
-        assert one_shot.extract_response_text(response) == "ok"
+        if use_wrapper:
+            from functools import partial
+            from agents import Agent, ModelSettings, RunConfig, Runner
+            from siada.services.model_wrapper import ModelProviderWrapper
+
+            config = RunConfig(
+                model="claude-sonnet-4.6", tracing_disabled=True,
+                model_provider=ModelProviderWrapper(
+                    provider_factory.get_provider("default"),
+                    request_scope=partial(default_credentials_scope, base_url="https://aux.test", api_key="synthetic-key"),
+                ),
+                model_settings=ModelSettings(max_tokens=64, extra_args={"num_retries": 0}),
+            )
+            if stream is False:
+                run = await Runner.run(Agent(name="child"), input=history, run_config=config)
+            else:
+                run = Runner.run_streamed(Agent(name="child"), input=history, run_config=config)
+                async for _ in run.stream_events():
+                    pass
+            assert run.final_output == "ok"
+        else:
+            response = await one_shot.one_shot_completion(
+                history, model="claude-sonnet-4.6", provider="default",
+                base_url="https://aux.test", api_key="synthetic-key", max_tokens=64,
+                extra_args={"num_retries": 0},
+                **({"stream": stream} if stream is not None else {}),
+            )
+            assert one_shot.extract_response_text(response) == "ok"
     assert len(requests) == 1 and history == original
     body = json.loads(requests[0].content)
     assert body.get("stream", False) is (stream is not False)
     assert body["model"] == "claude-sonnet-4.6" and body["max_tokens"] == 64
+    assert requests[0].headers.get("x-api-key") == "synthetic-key"
     assert not body.get("tools")
     assert body["messages"][0]["content"][0]["text"] == "synthetic prompt"
-    # The pinned vendor iterator does not expose its raw HTTP response to the
-    # SDK's closer. The test owns these synthetic responses and releases them.
-    for response in responses:
-        await response.aclose()
+    assert all(response.is_closed for response in responses)
 
 
 @pytest.mark.asyncio

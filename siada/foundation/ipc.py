@@ -5,6 +5,7 @@ Uses multiprocessing.connection which auto-adapts:
 - Windows: Named Pipe
 """
 
+import hashlib
 import sys
 from pathlib import Path
 
@@ -17,11 +18,13 @@ IPC_AUTHKEY = b"siada-daemon-ipc-v1"
 def get_ipc_address() -> str:
     """Return the platform-adaptive IPC address.
 
-    - Windows: Named Pipe path
+    - Windows: Named Pipe path scoped to SIADA_HOME so multiple users or
+      isolated homes do not collide on a single machine-wide pipe.
     - macOS/Linux: Unix Domain Socket path
     """
     if sys.platform == "win32":
-        return r"\\.\pipe\siada-daemon"
+        key = hashlib.sha256(str(SIADA_HOME.resolve()).lower().encode("utf-8")).hexdigest()[:12]
+        return rf"\\.\pipe\siada-daemon-{key}"
     else:
         return str(SIADA_HOME / "daemon.sock")
 

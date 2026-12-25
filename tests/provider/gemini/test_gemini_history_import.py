@@ -397,7 +397,7 @@ async def test_import_compatibility_preserves_native_history_checks(endpoint, cl
     call_id = native[-1]["call_id"]
     if problem == "origin":
         payload = decode_replay(native[0])
-        payload["origin"]["model"] = "different-model"
+        payload["origin"]["backend"] = "different-backend"
         native[0]["provider_data"]["gemini"] = encode_replay(payload)
     elif problem == "invalid_payload":
         native[0]["provider_data"]["gemini"]["replay"] = "invalid"

@@ -44,8 +44,7 @@ class NoInteractiveController:
                 return await self._run(user_input, presenter)
 
     async def _run(self, user_input: str, presenter: "ConsoleProgressPresenter | None" = None) -> int:
-        from siada.entrypoint.siadahub import _ensure_litellm_ready, _ensure_agents_ready
-        _ensure_litellm_ready()
+        from siada.entrypoint.siadahub import _ensure_agents_ready
         _ensure_agents_ready()
 
         from siada.entrypoint.interaction.goal_progress import publish_goal_progress
@@ -137,5 +136,4 @@ class NoInteractiveController:
                 await policy.end_session(self.session, exit_reason)
             finally:
                 from siada.services.mcp.manager_service import _mcp_manager_service
-                if _mcp_manager_service.is_initialized:
-                    await _mcp_manager_service.shutdown()
+                await _mcp_manager_service.shutdown()

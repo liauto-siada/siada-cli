@@ -60,9 +60,7 @@ class LarkIO(InputOutput):
         chat_id: str = "",
         **kwargs,
     ):
-        # Initialize base InputOutput in non-interactive, non-pretty mode
         super().__init__(
-            pretty=False,
             yes=True,  # auto-confirm all prompts
             fancy_input=False,
             **kwargs,
@@ -132,7 +130,7 @@ class LarkIO(InputOutput):
 
     # ========== Override output methods ==========
 
-    def assistant_output(self, message, pretty=None, stream_end=False, stream_start_id=None):
+    def assistant_output(self, message, stream_end=False, stream_start_id=None):
         """Send assistant output to Lark via relay."""
         logger.debug(f"assistant_output called: stream_end={stream_end}, stream_start_id={stream_start_id}, message={str(message)[:200] if message else ''}")
         if not message:
@@ -177,7 +175,7 @@ class LarkIO(InputOutput):
         if message:
             self._ctx().buffer.append(str(message))
 
-    def get_input(self, completer=None, display_rule=False, color=None):
+    def get_input(self, completer=None, display_rule=False, wakeup_event=None):
         """LarkIO does not support interactive input.
 
         This should never be called in relay mode; messages come

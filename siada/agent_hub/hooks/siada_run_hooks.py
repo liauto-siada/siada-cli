@@ -5,6 +5,9 @@ from siada.foundation.logging import logger
 from siada.agent_hub.hooks.agent_processors.context_track_processor import ContextTrackProcessor
 from siada.agent_hub.hooks.processors.checkpointing_processor import CheckpointingProcessor
 from siada.foundation import eval_observer
+from siada.agent_hub.hooks.processors.journal_todo_completion_processor import (
+    JournalTodoCompletionProcessor,
+)
 
 
 class SiadaRunHooks(RunHooks):
@@ -15,17 +18,25 @@ class SiadaRunHooks(RunHooks):
     allowing for modular and extensible hook functionality.
     """
     
-    def __init__(self, processors: Optional[List[RunHooks]] = None):
+    def __init__(
+        self, processors: Optional[List[RunHooks]] = None, *,
+        agent: Agent | None = None,
+        user_input: str | list[TResponseInputItem] | None = None,
+    ) -> None:
         """
         Initialize with a list of processors.
         
         Args:
             processors: List of RunHooks processors to use. If None, defaults to standard processors.
+            agent: The starting agent for this run.
+            user_input: This run's input, used by the main coding completion processor.
         """
         if processors is None:
             self.processors = [
                 CheckpointingProcessor(),
             ]
+            if agent is not None and agent.name == "CodeGenAgent" and user_input is not None:
+                self.processors.append(JournalTodoCompletionProcessor(user_input))
         else:
             self.processors = processors
 

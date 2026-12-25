@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ConversationViewport, conversationBlocks } from '../src/components/Chat/ConversationViewport.js';
 import type { Message } from '../src/types/index.js';
 import type { Key } from '../src/hooks/useKeypress.js';
+import { createSystemMessage } from '../src/hooks/useAcp/systemMessage.js';
 import { TerminalScreen } from './helpers/terminalScreen.js';
 import { setActiveTheme } from '../src/themes/index.js';
 import { colors } from '../src/utils/colors.js';
@@ -36,7 +37,7 @@ const key = (name: string, extra: Partial<Key> = {}) => {
     [...handlers].forEach(handler => handler({ ...event, name: 'mouserelease', sequence: event.sequence.replace(/M$/, 'm') }));
   }
 };
-function harness(messages: Message[], rows = 24, columns = 80, withBanner = false, presentation = false) {
+function harness(messages: Message[], rows = 24, columns = 80, withBanner = false, presentation = false, isCollapsed = true) {
   let currentMessages = messages;
   const stdout = Object.assign(new PassThrough(), { rows, columns });
   const frames: string[] = [];
@@ -45,7 +46,7 @@ function harness(messages: Message[], rows = 24, columns = 80, withBanner = fals
   const screen = new TerminalScreen(rows, columns);
   stdout.on('data', chunk => { chunks.push(chunk.toString()); screen.feed(chunk.toString()); });
   const view = (items: Message[], active = true) => <Box height={rows - 1} width={columns} flexDirection="column">
-    <ConversationViewport messages={items} width={columns} height={rows - 4} isCollapsed active={active} presentation={presentation}
+    <ConversationViewport messages={items} width={columns} height={rows - 4} isCollapsed={isCollapsed} active={active} presentation={presentation}
       bannerProps={withBanner ? { version: 'test', workingDir: '.', isCollapsed: true } : undefined} />
     <Text>INPUT DRAFT</Text>
   </Box>;
@@ -71,6 +72,37 @@ function mouse(name: string, x: number, y: number, shift = false) {
 }
 
 describe('bounded conversation viewport', () => {
+  it('renders system notices created in the same millisecond without duplicate keys', async () => {
+    const notices = ['Command timed out', 'Disconnected from siada-cli', 'Execution interrupted'];
+    const messages = (() => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(1796003384860);
+        return notices.map(createSystemMessage);
+      } finally {
+        vi.useRealTimers();
+      }
+    })();
+    expect(new Set(messages.map(message => message.timestamp)).size).toBe(1);
+    expect(new Set(messages.map(message => message.id)).size).toBe(notices.length);
+
+    const errors = vi.spyOn(console, 'error');
+    const test = harness(messages);
+    try {
+      await vi.waitFor(() => {
+        for (const notice of notices) expect(test.frames.at(-1)).toContain(notice);
+      });
+      test.rerender([...messages, message('next', 'agent', 'NEXT_REPLY', 'answer')]);
+      await vi.waitFor(() => expect(test.frames.at(-1)).toContain('NEXT_REPLY'));
+      for (const notice of notices) expect(test.frames.at(-1)).toContain(notice);
+      expect(errors.mock.calls.some(([format]) =>
+        String(format).includes('Encountered two children with the same key'))).toBe(false);
+    } finally {
+      test.close();
+      errors.mockRestore();
+    }
+  });
+
   it('scrolls Ctrl+arrows like the wheel and resumes following at the bottom', async () => {
     const items = Array.from({ length: 100 }, (_, index) =>
       message(`keyboard-${index}`, 'agent', `KEYBOARD_ROW_${index}`, 'answer'));
@@ -218,6 +250,48 @@ describe('bounded conversation viewport', () => {
       expect(test.screen.display().match(/unique_query/g)).toHaveLength(1);
     } finally { test.close(); }
   });
+
+  it.each([false, true])('collapses and expands the clock result in presentation mode %s', async presentation => {
+    const timestamp = '2026-12-17 09:24:46';
+    const content = `curr_time · It is ${timestamp} UTC.`;
+    const test = harness([message('clock', 'agent', content, 'tool_use')], 24, 80, false, presentation, false);
+    try {
+      await vi.waitFor(() => expect(test.screen.display()).toContain(`└─ UTC: ${timestamp}`));
+      const y = test.frames.at(-1)!.split('\n').findIndex(line => line.includes('Get current time'));
+      key('mouseclick', { sequence: `\x1b[<0;3;${y + 1}M` });
+      await vi.waitFor(() => {
+        const collapsed = test.screen.display();
+        expect(collapsed).toContain(`Get current time · ${timestamp} UTC`);
+        expect(collapsed).not.toContain('└─ UTC:');
+      });
+      key('mouseclick', { sequence: `\x1b[<0;3;${y + 1}M` });
+      await vi.waitFor(() => expect(test.screen.display()).toContain(`└─ UTC: ${timestamp}`));
+      const expanded = test.screen.display();
+      expect(expanded.match(/Get current time/g)).toHaveLength(1);
+      expect(expanded.split(timestamp)).toHaveLength(2);
+      expect(expanded).not.toContain('╭');
+    } finally { test.close(); }
+  });
+
+  it.each([false, true])('renders a carryover notice as one plain row in presentation mode %s', async presentation => {
+    const notice = 'Reasoning effort carried over: high';
+    const items = [
+      message('clock', 'agent', 'curr_time · It is 2026-12-17 09:24:46 UTC.', 'tool_use'),
+      message('effort', 'agent', notice, 'tool_use'),
+    ];
+    const test = harness(items, 24, 80, false, presentation, false);
+    try {
+      await vi.waitFor(() => expect(test.screen.display()).toContain(notice));
+      const y = test.frames.at(-1)!.split('\n').findIndex(line => line.includes(notice));
+      expect(test.frames.at(-1)!.split('\n')[y].trim()).toBe(`● ${notice}`);
+      key('mouseclick', { sequence: `\x1b[<0;3;${y + 1}M` });
+      await wait();
+      const output = test.screen.display();
+      expect(output.split(notice)).toHaveLength(2);
+      expect(output).not.toContain('╭');
+    } finally { test.close(); }
+  });
+
   it('keeps repeated queries as separate calls when one tree branch expands', async () => {
     const test = harness([
       message('a', 'agent', 'Searching memory: unique_query', 'tool_use'),

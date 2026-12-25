@@ -30,6 +30,7 @@ Controls which LLM model siada uses.
 | `llm_config.vision_model` | string | (none) | Image-capable model used as a "vision bridge" when the main model cannot read images: attachments are transcribed into text evidence by this model before the main model sees them |
 | `llm_config.vision_provider` | string | (`llm_config.provider`) | Provider for `llm_config.vision_model` |
 | `llm_config.parallel_tool_calls` | bool | `true` | Allow parallel tool calls |
+| `llm_config.extra_headers` | object | `{}` | Extra HTTP headers sent with default-provider requests |
 
 **Example:**
 ```yaml
@@ -39,37 +40,39 @@ llm_config:
   api_key: sk-ant-...
 ```
 
+**Notes:**
+- Set `extra_headers` as a YAML mapping when using the `default` provider, for
+  example `X-Sticky-Key: "1"`. Header names and values are sent as strings;
+  YAML scalars such as `1` or `true` are converted to strings.
+- These headers apply to default-provider requests over Chat Completions,
+  Responses, Anthropic Messages, and Gemini.
+- Headers are captured once at process startup. Restart the Siada process after
+  editing `llm_config.extra_headers` for changes to take effect.
+
 ---
 
 ## fast_llm_config
 
-Optional override for lightweight tasks such as session titles and memory analysis. Without
-this section, Siada uses its built-in fast-model policy, which follows the main model's
-gateway family or uses the configured model and provider in open-source builds.
+Optional model name for built-in tasks such as memory analysis. The service,
+API URL, and API key follow the main model configuration.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `fast_llm_config.model` | string | (none) | Model used for helper requests. Required: a section without it is ignored with a warning |
-| `fast_llm_config.provider` | string | `"default"` | Provider for the helper model. An independent endpoint override requires `default`; other providers must support request-local endpoint configuration |
-| `fast_llm_config.base_url` | string | (runtime default) | Endpoint base URL for the helper model |
-| `fast_llm_config.api_key` | string | (runtime default) | API key for the helper model |
+| `fast_llm_config.model` | string | main model | Model used for helper requests |
 | `fast_llm_config.extra_headers` | object | `{}` | Extra HTTP headers sent with helper requests |
 
 **Example:**
 ```yaml
 fast_llm_config:
   model: "gpt-4o-mini"
-  provider: "default"
-  base_url: "https://gateway.example/v1"
-  api_key: "YOUR_API_KEY"
   extra_headers:
     X-Application: "siada-fast-helpers"
 ```
 
 **Notes:**
 - Set `extra_headers` as a YAML mapping directly in `conf.yaml`.
-- The model and provider overrides also apply to MemoryAgent. `base_url`, `api_key`, and
-  `extra_headers` apply to direct helper requests such as session title generation.
+- The model override also applies to MemoryAgent. `extra_headers` applies to
+  direct requests for an explicitly selected auxiliary model.
 - Use `SIADA_COMPACT_MODEL` for the context compaction model and `llm_config.vision_model` for the vision bridge.
 
 ---
@@ -188,7 +191,7 @@ Controls the sub-agent feature — the parallel task-dispatch mechanism (`run_su
 |-----|------|---------|-------------|
 | `sub_agent.enabled` | bool | `true` | Master switch for delegation and agent controls. With `false`, the main agent handles tasks directly and `run_subtask` and `manage_agent` are unavailable. |
 | `sub_agent.allow_recursive_subagents` | bool | `false` | Allow a sub-agent to launch its own sub-sub-agent (nesting hard-capped at 2 levels; at most 12 live agents per agent tree). Only effective while `sub_agent.enabled: true`. |
-| `sub_agent.llm_config` | object | (none) | Override the default model specifically for sub-agents (same shape as top-level `llm_config`) |
+| `sub_agent.llm_config` | object | (none) | Override `model`, reasoning, or parallel tool calls for sub-agents. Connection settings follow the main model. |
 
 **Notes:**
 - Disabling `sub_agent.enabled` also disables recursive nesting, since it is an extension of the same feature.
@@ -438,7 +441,6 @@ goal:
 
 # fast_llm_config:
 #   model: "gpt-4o-mini"
-#   provider: "default"
 
 memory:
   enabled: true

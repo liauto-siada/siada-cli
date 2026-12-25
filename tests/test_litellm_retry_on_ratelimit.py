@@ -4,19 +4,18 @@
 背景：
 - siada_client.py 调用 litellm.acompletion() 时 custom_llm_provider="anthropic"
 - 上游代理返回 429 QPS 限流错误
-- litellm.num_retries=3 在 entrypoint/__init__.py 中设置
+- litellm.num_retries=3 由 A2A 客户端配置
 - 期望：litellm 的 @client wrapper (utils.py) 应该通过 acompletion_with_retries 触发重试
 
 本测试模拟上游返回 429，观察 litellm 是否真的重试了请求。
 """
 
-import asyncio
 import json
 import pytest
+pytest.importorskip("litellm")
 from unittest.mock import patch, AsyncMock, MagicMock
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import threading
-import time
 
 
 class Mock429Handler(BaseHTTPRequestHandler):
@@ -198,62 +197,28 @@ class TestLitellmRetryOnRateLimit:
             server.shutdown()
 
     @pytest.mark.asyncio
-    async def test_siada_client_429_no_retry(self):
-        """
-        场景复现：模拟 SiadaClient._acompletion 的完整调用链
-        验证 _max_retries=0 时遇到 429 的行为
-        """
+    async def test_explicit_zero_retries_overrides_litellm_default(self, monkeypatch):
+        """An explicit request limit takes precedence over the global default."""
         import litellm
         from litellm.exceptions import RateLimitError
 
-        port = 19878
         Mock429Handler.request_count = 0
-        server = start_mock_server(Mock429Handler, port)
-
+        server = start_mock_server(Mock429Handler, 0)
+        monkeypatch.setattr(litellm, "num_retries", 3)
         try:
-            original_num_retries = litellm.num_retries
-            litellm.num_retries = 3
-
-            # 模拟 SiadaClient 的逻辑（_max_retries=0）
-            _max_retries = 0
-            _base_delay = 10.0
-            _t0 = time.perf_counter()
-
-            try:
-                for _attempt in range(_max_retries + 1):
-                    try:
-                        ret = await litellm.acompletion(
-                            model="anthropic/claude-sonnet-4-6",
-                            messages=[{"role": "user", "content": "Hello"}],
-                            api_key="fake-key",
-                            base_url=f"http://127.0.0.1:{port}",
-                            timeout=5,
-                        )
-                        break
-                    except RateLimitError as exc:
-                        if _attempt < _max_retries:
-                            _delay = _base_delay * (2 ** _attempt)
-                            await asyncio.sleep(_delay)
-                        else:
-                            elapsed_ms = (time.perf_counter() - _t0) * 1000
-                            print(f"\n{'='*60}")
-                            print(f"[siada_client 模拟] FINAL FAILURE")
-                            print(f"  elapsed={elapsed_ms:.0f}ms")
-                            print(f"  异常: {type(exc).__name__}: {exc}")
-                            print(f"  litellm 内部请求次数: {Mock429Handler.request_count}")
-                            print(f"{'='*60}")
-
-                            if Mock429Handler.request_count == 1:
-                                print("\n⚠️  确认：即使 litellm.num_retries=3，")
-                                print("   Anthropic 429 也只发了 1 次请求，没有重试。")
-                                print("   这与用户日志 elapsed=83ms 完全吻合。")
-                            else:
-                                print(f"\n   litellm 内部重试了 {Mock429Handler.request_count} 次")
-                            raise
-            finally:
-                litellm.num_retries = original_num_retries
+            with pytest.raises(RateLimitError):
+                await litellm.acompletion(
+                    model="anthropic/claude-sonnet-4-6",
+                    messages=[{"role": "user", "content": "Hello"}],
+                    api_key="fake-key",
+                    base_url=f"http://127.0.0.1:{server.server_port}",
+                    timeout=5,
+                    num_retries=0,
+                )
+            assert Mock429Handler.request_count == 1
         finally:
             server.shutdown()
+            server.server_close()
 
 
     @pytest.mark.asyncio

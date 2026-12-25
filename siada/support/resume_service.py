@@ -1,10 +1,14 @@
 """Session resume service."""
 
-from typing import Optional, Tuple
+from copy import copy
+from typing import TYPE_CHECKING, Callable, Optional, Tuple
 from siada.services.session_management import SessionManager, SessionData
 from siada.session.task_message_state import RealApiMessage
 from siada.agent_hub.context_filter.utils import compute_message_signature
 from siada.foundation.logging import logger
+
+if TYPE_CHECKING:
+    from siada.models.model_run_config import ModelRunConfig
 
 
 class ResumeService:
@@ -12,6 +16,56 @@ class ResumeService:
 
     def __init__(self, project_root: str):
         self.session_manager = SessionManager(project_root)
+
+    @staticmethod
+    def _restore_model_config(
+        metadata: dict, current: "ModelRunConfig", *, use_startup_model: bool = False,
+        use_startup_effort: bool = False,
+        load_fallback: Optional[Callable[[], "ModelRunConfig"]] = None,
+    ) -> "ModelRunConfig":
+        if "reasoning_effort" not in metadata:
+            return current
+        model_name = metadata.get("model_name")
+        effort = metadata["reasoning_effort"]
+        user_effort = metadata.get("user_reasoning_effort")
+        if not isinstance(model_name, str) or not model_name or any(
+            value is not None and not isinstance(value, str) for value in (effort, user_effort)
+        ):
+            return current
+
+        if use_startup_model and use_startup_effort:
+            return current
+        if use_startup_model and model_name != current.model_name:
+            if user_effort is None:
+                return current
+            from siada.models.model_base_config import coerce_reasoning_effort, supports_extra_param
+
+            restored = copy(current)
+            restored.user_reasoning_effort = user_effort
+            if supports_extra_param(restored.supports_extra_params, "reasoning_effort") is not False:
+                restored.reasoning_effort = coerce_reasoning_effort(
+                    restored.model_name, user_effort, restored.default_reasoning_effort, restored.effort_choices,
+                )
+            return restored
+        restored = copy(current)
+        if not use_startup_model:
+            from siada.models.model_run_config import ModelRunConfig
+            from siada.provider.provider_factory import resolve_provider_by_model
+
+            try:
+                candidate = ModelRunConfig(model_name)
+            except ValueError:
+                candidate = None
+            if candidate is None or candidate.model_name != model_name:
+                fallback = load_fallback() if load_fallback is not None else current
+                logger.warning(f"Saved session model {model_name!r} is unavailable; using {fallback.model_name!r}")
+                return fallback
+            if model_name != current.model_name:
+                restored = candidate
+                restored.provider = resolve_provider_by_model(model_name, current.provider)
+        restored.reasoning_effort = effort
+        restored.user_reasoning_effort = user_effort
+        return restored
 
     def list_sessions(self, scope: str = 'current') -> str:
         """Return a formatted string listing available sessions.
@@ -99,7 +153,11 @@ class ResumeService:
             logger.error(f"Failed to resume session: {e}")
             return None, f"Error: {str(e)}"
 
-    def restore_to_running_session(self, session_data: SessionData, running_session) -> None:
+    def restore_to_running_session(
+        self, session_data: SessionData, running_session, *, migrate_jsonl: bool = False,
+        use_startup_model: bool = False, use_startup_effort: bool = False,
+        use_current_model_as_fallback: bool = False,
+    ) -> None:
         """Restore session_data into a live session, reusing the original session_id and storage path."""
         try:
             from siada.services.session_runtime_state import load_state
@@ -109,10 +167,32 @@ class ResumeService:
             had_runtime_state = runtime_state is not None
             prepared_context = None
             restored_store = None
+            old_session = None
+            config = running_session.siada_config
+
+            def load_fallback() -> "ModelRunConfig":
+                from siada.config.config_loader import load_conf
+                from siada.entrypoint.helpers.model_setup import get_config_from_conf
+
+                return get_config_from_conf(config.io, load_conf())
+
+            restored_model_config = self._restore_model_config(
+                session_data.metadata, config.llm_config,
+                use_startup_model=use_startup_model, use_startup_effort=use_startup_effort,
+                load_fallback=None if use_current_model_as_fallback else load_fallback,
+            )
+            if session_data.session_path:
+                old_session = (
+                    running_session.state.openai_session_if_loaded if migrate_jsonl
+                    else running_session.state.openai_session
+                )
             if session_data.session_path and (
-                running_session.state.openai_session
+                migrate_jsonl
+                or old_session is not None
                 or session_data.context_snapshot is not None
                 or (session_data.session_path / "api_message.json").exists()
+                or (session_data.session_path / "api_history.jsonl").exists()
+                or (session_data.session_path / "api_message.jsonl").exists()
             ):
                 from siada.services.file_session import FileSession
 
@@ -130,15 +210,25 @@ class ResumeService:
 
             # Construct storage before mutating the live session.
             new_file_session = None
-            if session_data.session_path and running_session.state.openai_session:
+            if migrate_jsonl and restored_store is not None:
+                from siada.session.session_manager import RunningSessionManager
+
+                restored_store.on_items_added = (
+                    old_session.on_items_added if old_session is not None
+                    else RunningSessionManager._create_telemetry_hook(running_session, config)
+                )
+                restored_store.project_root = session_data.project_root or self.project_root
+                restored_store.model_name = restored_model_config.model_name
+                new_file_session = restored_store
+            elif session_data.session_path and old_session is not None:
                 from siada.services.file_session import FileSession
-                old_session = running_session.state.openai_session
+
                 new_file_session = FileSession(
                     session_id=session_data.session_id,
                     sessions_dir=session_data.session_path.parent,
                     on_items_added=old_session.on_items_added,
                     project_root=session_data.project_root or self.project_root,
-                    model_name=running_session.siada_config.llm_config.model_name,
+                    model_name=restored_model_config.model_name,
                 )
             from siada.services.background_task_state import stage_resume
             from siada.services.session_runtime_state import empty_state
@@ -146,9 +236,11 @@ class ResumeService:
             runtime_state, resume_note = stage_resume(
                 new_file_session or restored_store,
                 runtime_state or empty_state(session_data.session_id),
+                migrate_jsonl=migrate_jsonl,
             )
             # Step 1: adopt the restored session's ID
             running_session.session_id = session_data.session_id
+            config.llm_config = restored_model_config
             if session_data.project_root:
                 running_session.siada_config.workspace = session_data.project_root
             running_session.state.agent_context = None
@@ -359,7 +451,7 @@ class ResumeService:
         Consumed by SiadaRunner._prepare_context_for_run, which drains
         ``pending_subagent_resume_note`` into ``context.hook_pending_contexts``
         so it surfaces before the main agent's next real LLM call — the same
-        injection channel used for background ``run_subtask(async=True)``
+        injection channel used for background ``run_subtask``
         completion notices.
         """
         lines = [

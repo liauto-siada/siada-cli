@@ -8,6 +8,8 @@ import { FileSearchService } from '../services/fileSearch.js';
 import { CompletionMode } from '../types/autocomplete.js';
 import type { Suggestion, AutoCompleteState } from '../types/autocomplete.js';
 import { logger } from '../utils/logger.js';
+import { cpSlice } from '../components/Input/textUtils.js';
+import { findMentionStart, searchComposerMentions } from '../services/mentionCompletion.js';
 
 export interface UseAtCompletionOptions {
   /** Current input text */
@@ -63,6 +65,13 @@ interface CacheEntry {
 const searchCache = new Map<string, CacheEntry>();
 const CACHE_TTL_MS = 30000; // 30 seconds
 
+function mergeResources(suggestions: Suggestion[], resources: Suggestion[]): Suggestion[] {
+  const more = suggestions.at(-1);
+  return more?.nextMentionOffset
+    ? [...suggestions.slice(0, -1), ...resources, more]
+    : [...suggestions, ...resources];
+}
+
 export function useAtCompletion({
   inputText,
   cursorPosition,
@@ -87,6 +96,7 @@ export function useAtCompletion({
   const debounceTimerRef = useRef<NodeJS.Timeout | null>(null);
   const loadingDelayTimerRef = useRef<NodeJS.Timeout | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const [triggerRevision, setTriggerRevision] = useState(0);
 
   // Stabilize mcpResources to prevent infinite loops
   // Use JSON.stringify to create a stable key for comparison
@@ -124,7 +134,8 @@ export function useAtCompletion({
         value: resource.uri,
         description: resource.description || resource.mimeType || 'MCP Resource',
         type: 'resource' as const,
-        icon: ''
+        icon: '',
+        group: 'MCP',
       }))
       .slice(0, 10); // Limit MCP resources to 10
   };
@@ -155,8 +166,8 @@ export function useAtCompletion({
       abortControllerRef.current.abort();
     }
 
-    const textBefore = inputText.substring(0, cursorPosition);
-    const atPos = textBefore.lastIndexOf('@');
+    const textBefore = cpSlice(inputText, 0, cursorPosition);
+    const atPos = findMentionStart(textBefore);
 
     logger.debug('[@Completion] Checking @ position', {
       component: 'useAtCompletion',
@@ -179,7 +190,7 @@ export function useAtCompletion({
     }
 
     const pattern = textBefore.substring(atPos);
-    const textAfter = inputText.substring(cursorPosition);
+    const textAfter = cpSlice(inputText, cursorPosition);
     
     logger.debug('[@Completion] Pattern extracted', {
       component: 'useAtCompletion',
@@ -187,17 +198,6 @@ export function useAtCompletion({
       atPos,
       textAfter: textAfter.substring(0, 20)
     });
-    
-    // If pattern contains space after @, stop searching
-    // e.g., "@file.txt " - user has completed the file selection
-    if (pattern.includes(' ')) {
-      setState(prev => ({
-        ...prev,
-        showSuggestions: false,
-        mode: CompletionMode.IDLE
-      }));
-      return;
-    }
     
     // Check if cursor is in the middle of an @ command
     const spaceAfter = textAfter.indexOf(' ');
@@ -219,7 +219,7 @@ export function useAtCompletion({
     if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
       // Merge with MCP resources
       const mcpSuggestions = getMcpResourceSuggestions(pattern, mcpResources);
-      const allSuggestions = [...mcpSuggestions, ...cached.suggestions];
+      const allSuggestions = mergeResources(cached.suggestions, mcpSuggestions);
       
       setState(prev => ({
         ...prev,
@@ -228,12 +228,14 @@ export function useAtCompletion({
         showSuggestions: allSuggestions.length > 0,
         activeIndex: allSuggestions.length > 0 ? 0 : -1,
         pattern,
-        mode: CompletionMode.AT
+        mode: CompletionMode.AT,
+        visibleStartIndex: 0,
       }));
       return;
     }
 
     // Debounce the search
+    setState(prev => ({ ...prev, showSuggestions: false, isLoading: false }));
     debounceTimerRef.current = setTimeout(async () => {
       logger.debug('[@Completion] Starting file search', {
         component: 'useAtCompletion',
@@ -259,7 +261,17 @@ export function useAtCompletion({
       abortControllerRef.current = controller;
 
       try {
-        const fileSuggestions = await fileSearchRef.current!.search(pattern);
+        const remote = await searchComposerMentions(pattern, controller.signal, 0, items => {
+          if (controller.signal.aborted) return;
+          if (loadingDelayTimerRef.current) clearTimeout(loadingDelayTimerRef.current);
+          const suggestions = mergeResources(items, getMcpResourceSuggestions(pattern, mcpResources));
+          setState(prev => ({ ...prev, suggestions, activeIndex: 0, visibleStartIndex: 0,
+            showSuggestions: true, isLoading: false }));
+        });
+        if (controller.signal.aborted) return;
+        const fileSuggestions = remote ?? (await fileSearchRef.current!.search('@' + pattern.slice(1)))
+          .map(suggestion => ({ ...suggestion, group: '文件和文件夹',
+            reference: '@./' + suggestion.value.replace(/\\/g, '\\\\').replace(/ /g, '\\ ') }));
         
         logger.debug('[@Completion] File search completed', {
           component: 'useAtCompletion',
@@ -275,27 +287,29 @@ export function useAtCompletion({
 
         // Merge file suggestions with MCP resources
         const mcpSuggestions = getMcpResourceSuggestions(pattern, mcpResources);
-        const allSuggestions = [...mcpSuggestions, ...fileSuggestions];
+        const allSuggestions = mergeResources(fileSuggestions, mcpSuggestions);
 
         // Cache file results
-        searchCache.set(cacheKey, {
-          suggestions: fileSuggestions,
-          timestamp: Date.now()
-        });
+        if (remote) {
+          if (searchCache.size >= 64) searchCache.delete(searchCache.keys().next().value!);
+          searchCache.set(cacheKey, { suggestions: fileSuggestions, timestamp: Date.now() });
+        }
 
         // Clear loading delay timer
         if (loadingDelayTimerRef.current) {
           clearTimeout(loadingDelayTimerRef.current);
         }
 
-        setState(prev => ({
-          ...prev,
-          suggestions: allSuggestions,
-          isLoading: false,
-          showSuggestions: allSuggestions.length > 0,
-          activeIndex: allSuggestions.length > 0 ? 0 : -1
-        }));
+        setState(prev => {
+          const active = prev.showSuggestions ? prev.suggestions[prev.activeIndex]?.value : undefined;
+          const index = allSuggestions.findIndex(item => item.value === active);
+          return { ...prev, suggestions: allSuggestions, isLoading: false,
+            showSuggestions: allSuggestions.length > 0,
+            activeIndex: index >= 0 ? index : allSuggestions.length > 0 ? 0 : -1,
+            visibleStartIndex: index >= 0 ? prev.visibleStartIndex : 0 };
+        });
       } catch (error) {
+        if (controller.signal.aborted) return;
         // Clear loading delay timer
         if (loadingDelayTimerRef.current) {
           clearTimeout(loadingDelayTimerRef.current);
@@ -323,7 +337,7 @@ export function useAtCompletion({
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [inputText, cursorPosition, cwd, enabled, debounceMs, loadingDelayMs, mcpResourcesKey]);
+  }, [inputText, cursorPosition, cwd, enabled, debounceMs, loadingDelayMs, mcpResourcesKey, triggerRevision]);
 
   // Navigate up (previous suggestion)
   const navigateUp = useCallback(() => {
@@ -387,23 +401,54 @@ export function useAtCompletion({
     }
 
     const suggestion = state.suggestions[state.activeIndex];
+    if (suggestion.nextMentionOffset && !state.isLoading) {
+      const controller = new AbortController();
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = controller;
+      setState(prev => ({ ...prev, isLoading: true }));
+      const offset = suggestion.nextMentionOffset;
+      void searchComposerMentions(state.pattern, controller.signal, offset).then(items => {
+        if (controller.signal.aborted) return;
+        setState(prev => {
+          if (!items) return { ...prev, isLoading: false };
+          const grouped = new Map<string, Suggestion[]>();
+          const known = new Set<string>();
+          for (const row of [...prev.suggestions, ...items]) {
+            if (row.nextMentionOffset || known.has(row.value)) continue;
+            known.add(row.value);
+            const group = row.group ?? '';
+            if (!grouped.has(group)) grouped.set(group, []);
+            grouped.get(group)!.push(row);
+          }
+          const firstNew = items.find(row => row.reference && !prev.suggestions.some(old => old.value === row.value));
+          const suggestions = [...grouped.values()].flat();
+          if (items.at(-1)?.nextMentionOffset) suggestions.push(items.at(-1)!);
+          const activeIndex = firstNew ? suggestions.indexOf(firstNew) : Math.min(prev.activeIndex, suggestions.length - 1);
+          return { ...prev, suggestions, activeIndex, isLoading: false,
+            visibleStartIndex: Math.max(0, activeIndex - 7) };
+        });
+      });
+      return null;
+    }
+    if (suggestion.nextMentionOffset) return null;
     
     // Find @ position
-    const textBefore = inputText.substring(0, cursorPosition);
-    const atPos = textBefore.lastIndexOf('@');
+    const textBefore = cpSlice(inputText, 0, cursorPosition);
+    const atPos = findMentionStart(textBefore);
     
     if (atPos === -1) {
       return null;
     }
 
     // Replace from @ to cursor with completed value
-    const before = inputText.substring(0, atPos);
-    const after = inputText.substring(cursorPosition);
+    const before = textBefore.substring(0, atPos);
+    const after = cpSlice(inputText, cursorPosition);
     
     // Add space after completion for better UX
-    const completed = `${before}@${suggestion.value} ${after}`;
+    const completed = `${before}${suggestion.reference ?? `@${suggestion.value}`} ${after}`;
     
     // Reset suggestions after completion
+    abortControllerRef.current?.abort();
     setState(prev => ({
       ...prev,
       showSuggestions: false,
@@ -411,7 +456,7 @@ export function useAtCompletion({
     }));
     
     return completed;
-  }, [state.activeIndex, state.suggestions, inputText, cursorPosition]);
+  }, [state.activeIndex, state.suggestions, state.pattern, state.isLoading, inputText, cursorPosition]);
 
   // Reset autocomplete state
   const reset = useCallback(() => {
@@ -444,29 +489,8 @@ export function useAtCompletion({
       return;
     }
 
-    const textBefore = inputText.substring(0, cursorPosition);
-    const atPos = textBefore.lastIndexOf('@');
-    
-    if (atPos !== -1) {
-      const pattern = textBefore.substring(atPos);
-      
-      setState(prev => ({ ...prev, isLoading: true, pattern }));
-      
-      fileSearchRef.current.search(pattern).then(fileSuggestions => {
-        const mcpSuggestions = getMcpResourceSuggestions(pattern, mcpResources);
-        const allSuggestions = [...mcpSuggestions, ...fileSuggestions];
-        
-        setState(prev => ({
-          ...prev,
-          suggestions: allSuggestions,
-          isLoading: false,
-          showSuggestions: allSuggestions.length > 0,
-          activeIndex: allSuggestions.length > 0 ? 0 : -1,
-          mode: CompletionMode.AT
-        }));
-      });
-    }
-  }, [inputText, cursorPosition, enabled, mcpResources]);
+    setTriggerRevision(revision => revision + 1);
+  }, [enabled]);
 
   return {
     ...state,

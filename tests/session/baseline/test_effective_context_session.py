@@ -145,6 +145,147 @@ async def test_steering_during_tool_loop_is_durable_and_seen_once(baseline, stre
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("outcome", ["completed", "interrupted", "early_write_failed"])
+async def test_assistant_message_is_replayable_while_tool_runs(baseline, monkeypatch, stream, outcome):
+    from siada.agent_hub.hooks.agent_processors.context_track_processor import ContextTrackProcessor
+    from siada.services.agent_turn_runner import AgentTurnRunner
+    from siada.support.message_classifier import format_native_items_for_display
+    from test_siada_runner_display import ReplayAgent
+
+    session = baseline.session()
+    store = session.openai_session
+    await store.migrate_legacy_context(allow_history_only=True)
+    bridge = EffectiveContextSession(store)
+    tool_started, tool_release = asyncio.Event(), asyncio.Event()
+    write_started, write_release = threading.Event(), threading.Event()
+    closing = asyncio.Event()
+    message_text = "I will check the result."
+    final_text = "The check is complete."
+
+    persist = store.stage_assistant_messages_sync
+
+    def gated_persist(*args, **kwargs):
+        write_started.set()
+        assert write_release.wait(10)
+        if outcome == "early_write_failed":
+            raise OSError("synthetic early UI write failure")
+        persist(*args, **kwargs)
+
+    flush = bridge.flush_ui_history
+
+    async def observe_flush():
+        if write_started.is_set() and not write_release.is_set():
+            closing.set()
+        await flush()
+
+    monkeypatch.setattr(store, "stage_assistant_messages_sync", gated_persist)
+    monkeypatch.setattr(bridge, "flush_ui_history", observe_flush)
+
+    @function_tool
+    async def check_result() -> str:
+        """Wait until the test finishes reading the session from disk."""
+        tool_started.set()
+        await tool_release.wait()
+        return "checked"
+
+    model = baseline.model(session, [
+        [baseline.text(message_text, "before-tool"), baseline.call("check-call", "check_result", {})],
+        [baseline.text(final_text)],
+    ])
+    agent = ReplayAgent(name="baseline-agent", model=model, tools=[check_result], hooks=ContextTrackProcessor())
+    config = RunConfig(tracing_disabled=True)
+    context = baseline.context(session)
+    kwargs = dict(user_input="Check the result", context=context, openai_session=store, run_config=config)
+
+    async def configure(storage, run_config, *, agent):
+        assert storage is store
+        return bridge, bridge.configure_run(run_config, agent=agent)
+
+    monkeypatch.setattr("siada.services.effective_context_session.configure_effective_run", configure)
+
+    async def start():
+        return await agent.run_streamed(**kwargs)
+
+    async def consume(result):
+        async for _ in result.stream_events():
+            pass
+
+    async def run():
+        if stream:
+            await AgentTurnRunner.run(start, consume)
+        else:
+            await agent.run(**kwargs)
+
+    task = asyncio.create_task(run())
+    try:
+        await asyncio.wait_for(tool_started.wait(), 5)
+        assert await asyncio.to_thread(write_started.wait, 5)
+        reopened = FileSession.from_file(store.history_file)
+
+        def replayed_assistant_text():
+            return [
+                message["content"]
+                for message in format_native_items_for_display(reopened.get_history_items_sync())
+                if message["role"] == "assistant" and not message.get("subtype")
+            ]
+
+        assert replayed_assistant_text() == []
+        assert not any(item.get("role") == "assistant" for item in await reopened.get_items())
+        if outcome == "interrupted":
+            task.cancel()
+            await asyncio.wait_for(closing.wait(), 5)
+            assert not task.done()
+            write_release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 5)
+            assert replayed_assistant_text() == [message_text]
+            resumed_model = baseline.model(session, [[baseline.text(final_text)]])
+            await run_bridge(
+                baseline, session, resumed_model, stream=stream, agent_hooks=ContextTrackProcessor(),
+            )
+            assert not any(item.get("role") == "assistant" for item in resumed_model.requests[0]["input"])
+        else:
+            write_release.set()
+            await bridge.flush_ui_history()
+            assert replayed_assistant_text() == ([] if outcome == "early_write_failed" else [message_text])
+            tool_release.set()
+            await asyncio.wait_for(task, 5)
+            assert [item.get("type") for item in model.requests[1]["input"]][-3:] == [
+                "message", "function_call", "function_call_output",
+            ]
+        assert replayed_assistant_text() == [message_text, final_text]
+    finally:
+        write_release.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+def test_staged_assistant_message_survives_failed_commit_and_retry(baseline, monkeypatch):
+    store = baseline.session().openai_session
+    store.migrate_legacy_context_sync(allow_history_only=True)
+    messages = [{"role": "assistant", "content": "Already shown"}]
+    identity = "turn:request:0"
+    for _ in range(2):
+        store.stage_assistant_messages_sync(messages, request_identity=identity, expected_restore_generation=0)
+    staged = store.get_history_items_sync()
+    assert [item["content"] for item in staged] == ["Already shown"]
+
+    commit = dict(message_ids=["turn:output:1"], ui_response_identity=identity)
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_update_metadata", Mock(side_effect=OSError("synthetic metadata failure")))
+        with pytest.raises(OSError, match="synthetic metadata failure"):
+            store.append_context_items_sync(messages, **commit)
+    assert store.get_history_items_sync() == staged
+    assert store.get_context_snapshot_sync()["items"] == []
+
+    assert store.append_context_items_sync(messages, **commit) == messages
+    assert store.append_context_items_sync(messages, **commit) == []
+    assert store.get_context_snapshot_sync()["items"] == store.get_history_items_sync() == messages
+
+
+@pytest.mark.asyncio
 async def test_identified_append_survives_compaction_and_cross_instance_retry(baseline):
     store = baseline.session().openai_session
     await store.migrate_legacy_context(allow_history_only=True)
@@ -332,11 +473,17 @@ async def test_post_filter_notifications_are_durable_before_failed_model_and_ret
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("resumed", [False, True])
-async def test_turn_hook_output_survives_prepare_model_failure_and_resume(baseline, monkeypatch, stream, resumed):
+@pytest.mark.parametrize("agent_list_opened", [False, True])
+@pytest.mark.parametrize("event", ["SessionStart", "PreTurn", "UserPromptSubmit"])
+async def test_turn_hook_output_survives_prepare_model_failure_and_resume(
+    baseline, monkeypatch, stream, resumed, agent_list_opened, event,
+):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
     from siada.agent_hub.hooks.siada_run_hooks import SiadaRunHooks
+    from siada.entrypoint.interaction.controller import Controller
     from siada.entrypoint.interaction.turn_policy import TurnPolicy
+    from siada.foundation.code_agent_context import CodeAgentContext
     from siada.services.plugins.hook_runner import HookRunner
     from siada.services.plugins.types import HookEntry, HooksConfig, LoadedPlugin, PluginManifest
     from siada.services.session_runtime_state import empty_state, load_state
@@ -347,18 +494,37 @@ async def test_turn_hook_output_survives_prepare_model_failure_and_resume(baseli
     if resumed:
         session.state.pending_runtime_state = empty_state(session.session_id)
         session.state.pending_runtime_state["pending_notifications"] = ["restored notice"]
+    if agent_list_opened:
+        # The agent list can create a context before the first turn runs.
+        agent = SimpleNamespace(name="synthetic")
+        context = CodeAgentContext(root_dir=session.siada_config.workspace)
+        monkeypatch.setattr(SiadaRunner, "_build_agent_context", AsyncMock(return_value=context))
+        monkeypatch.setattr(SiadaRunner, "get_agent", AsyncMock(return_value=agent))
+        loop = asyncio.get_running_loop()
+        reply = loop.create_future()
+        controller = SimpleNamespace(
+            session=session, config=session.siada_config, _loop=loop,
+            ui=SimpleNamespace(send_notification=lambda method, payload: reply.set_result((method, payload))),
+        )
+        Controller._handle_agent_control(controller, {
+            "requestId": "list-before-first-turn", "rootId": session.session_id, "action": "list",
+        })
+        method, payload = await asyncio.wait_for(reply, timeout=2)
+        assert method == "context/agentResponse"
+        assert "result" in payload, payload
+    else:
+        context = baseline.context(session)
     runner = HookRunner(workspace=session.siada_config.workspace)
     runner.register_plugin_hooks(LoadedPlugin(
         name="synthetic", manifest=PluginManifest(name="synthetic"), path=".", source="test",
-        hooks_config=HooksConfig(PreTurn=[HookEntry(command="printf 'synthetic turn time'")]),
+        hooks_config=HooksConfig(**{event: [HookEntry(command="printf 'synthetic turn time'")]}),
     ))
     policy = TurnPolicy(session.siada_config, SimpleNamespace(hook_runner=runner), lambda *args: None)
-    responses = await runner.run_with_result("PreTurn")
-    await policy._handle_hook_responses(responses, "PreTurn", session)
+    responses = await runner.run_with_result(event)
+    await policy._handle_hook_responses(responses, event, session)
     expected = ["restored notice", "synthetic turn time"] if resumed else ["synthetic turn time"]
     assert load_state(session.openai_session.session_folder, session.session_id)["pending_notifications"] == expected
 
-    context = baseline.context(session)
     monkeypatch.setattr(SiadaRunner, "_prepare_checkpoint_with_timeout", AsyncMock())
     await SiadaRunner._prepare_context_for_run(context, session)
     assert context.hook_pending_contexts == expected

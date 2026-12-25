@@ -7,6 +7,7 @@ lifecycle, and AgentTurnRunner owns stream cancellation and iterator cleanup.
 from typing import Any, AsyncIterator, Optional
 
 from siada.entrypoint.runtime.turn_event import TurnEvent, translate_stream_events
+from siada.services.response_throughput import ThroughputTurn
 from siada.services.siada_runner import SiadaRunner
 from siada.session.session_models import RunningSession
 
@@ -23,6 +24,7 @@ class TurnOrchestrator:
         workspace: str,
         extra_mcp_servers: Optional[list[Any]] = None,
         runtime_source: Optional[str] = None,
+        throughput_turn: ThroughputTurn | None = None,
     ) -> AsyncIterator[TurnEvent]:
         """Execute ``SiadaRunner.run_agent`` and yield translated TurnEvents.
 
@@ -45,6 +47,8 @@ class TurnOrchestrator:
             kwargs["extra_mcp_servers"] = extra_mcp_servers
         if runtime_source is not None:
             kwargs["runtime_source"] = runtime_source
+        if throughput_turn is not None:
+            kwargs["throughput_turn"] = throughput_turn
         from siada.services.agent_control import get_agent_control
         from siada.services.agent_turn_runner import AgentTurnRunner
 

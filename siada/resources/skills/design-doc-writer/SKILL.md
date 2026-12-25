@@ -217,7 +217,7 @@ Key invariants that must hold in every document:
 
 ### Main agent responsibility after a delegated `run_subtask` completes
 
-1. Read the `run_subtask` output
+1. Read the sub-agent's completion notification
 2. Apply it to the document file (append the section)
 3. Verify the written content is consistent with all previous sections
 4. If an inconsistency is found, correct it directly before proceeding to the next section
@@ -263,7 +263,7 @@ Return a structured report with two sections:
 If no issues are found, return: "No issues found."
 ```
 
-**After each round completes:** read the report returned by `run_subtask` (issues found + changes made). The `run_subtask` has already applied all fixes — do not re-apply them. If any reported fix required an assumption, record it for the Phase 5 report. **Only mark a round's TODO item `✅` after the `run_subtask` has returned and its report has been reviewed** — never update the TODO list in advance.
+**After each round completes:** read the sub-agent's completion report (issues found + changes made). The sub-agent has already applied all fixes — do not re-apply them. If any reported fix required an assumption, record it for the Phase 5 report. **Only mark a round's TODO item `✅` after its completion report has been reviewed.**
 
 ---
 

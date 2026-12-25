@@ -123,6 +123,14 @@ def _merge_flushed_prompts(contents: list) -> str:
     return f"{header}\n\n{numbered}"
 
 
+def unpack_pending_injection(entry: tuple) -> tuple:
+    """Normalize 3-tuple and 4-tuple pending injection entries to `(id, content, image_paths, session_refs)`."""
+    if len(entry) >= 4:
+        return entry[0], entry[1], entry[2], entry[3]
+    item_id, content, image_paths = entry
+    return item_id, content, image_paths, None
+
+
 def set_agent_running(running: bool) -> None:
 
     """Called by Controller to mark whether an agent turn is in progress."""
@@ -141,13 +149,29 @@ def set_agent_running(running: bool) -> None:
     # user bubble even if its local preview queue was already cleared.
     flushed_items: list = []
     contents: list = []
+    flushed_image_paths: list = []
+    flushed_session_refs: list = []
+    seen_session_ref_ids: set[str] = set()
     with _pending_injections_lock:
         _agent_running = running
         if not running:
             while _pending_injections:
-                _id, content, _image_paths = _pending_injections.popleft()
+                _id, content, _image_paths, _session_refs = unpack_pending_injection(
+                    _pending_injections.popleft()
+                )
                 if content:
                     contents.append(content)
+                if isinstance(_image_paths, list):
+                    for path in _image_paths:
+                        if isinstance(path, str) and path:
+                            flushed_image_paths.append(path)
+                if isinstance(_session_refs, list):
+                    for ref in _session_refs:
+                        if isinstance(ref, dict):
+                            sid = ref.get("session_id")
+                            if isinstance(sid, str) and sid not in seen_session_ref_ids:
+                                seen_session_ref_ids.add(sid)
+                                flushed_session_refs.append(ref)
                 if _id:
                     flushed_items.append((_id, content))
 
@@ -179,8 +203,17 @@ def set_agent_running(running: bool) -> None:
         # an unframed raw string would silently be dropped and the agent would
         # never run the flushed prompt.
         merged = _merge_flushed_prompts(contents)
+        if flushed_image_paths or flushed_session_refs:
+            envelope_dict: dict = {"prompt": merged}
+            if flushed_image_paths:
+                envelope_dict["image_paths"] = flushed_image_paths
+            if flushed_session_refs:
+                envelope_dict["session_refs"] = flushed_session_refs
+            payload = json.dumps(envelope_dict, ensure_ascii=False)
+        else:
+            payload = merged
         monitor._enqueue_line("<<<SIADA_MSG_START>>>\n")
-        monitor._enqueue_line(merged + "\n")
+        monitor._enqueue_line(payload + "\n")
         monitor._enqueue_line("<<<SIADA_MSG_END>>>\n")
     for _id, content in flushed_items:
 
@@ -191,6 +224,12 @@ def set_agent_running(running: bool) -> None:
 
 
 
+
+
+def has_pending_injections() -> bool:
+    """Return True when queued prompts are waiting to be flushed or injected."""
+    with _pending_injections_lock:
+        return bool(_pending_injections)
 
 
 def drain_pending_injections() -> list:
@@ -235,7 +274,7 @@ class StdinInterruptMonitor:
         # Optional callback for /btw interception during agent turns.
         # Signature: handler(question: str) -> None  (called in a new daemon thread)
         self._btw_handler = None
-        self._effort_handler: Callable[[str], None] | None = None
+        self._effort_handler: Callable[[str, str | None], None] | None = None
         self._async_loop = None
         self._input_available = None
         self._on_eof = None
@@ -243,6 +282,8 @@ class StdinInterruptMonitor:
         self._command_cancel_handler = None
         # Per-file /diff patch requests must work while a model turn streams.
         self._diff_request_handler = None
+        self._history_operation_handler = None
+        self._pull_history_handler = None
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -373,7 +414,7 @@ class StdinInterruptMonitor:
         """
         self._btw_handler = handler
 
-    def set_effort_handler(self, handler: Callable[[str], None] | None) -> None:
+    def set_effort_handler(self, handler: Callable[[str, str | None], None] | None) -> None:
         """Handle effort settings outside the agent turn on a daemon thread."""
         self._effort_handler = handler
 
@@ -392,6 +433,13 @@ class StdinInterruptMonitor:
         handler must defer any async work to the session loop.
         """
         self._diff_request_handler = handler
+
+    def set_history_operation_handler(self, handler) -> None:
+        self._history_operation_handler = handler
+
+    def set_pull_history_handler(self, handler) -> None:
+        """Register the handler for frontend session/pullHistory notifications."""
+        self._pull_history_handler = handler
 
     def _handle_cancel_pending(self) -> None:
         """Drain _pending_injections without processing them.
@@ -462,6 +510,16 @@ class StdinInterruptMonitor:
                 control = json.loads(self._extract_message_body(msg_lines))
             except (ValueError, TypeError):
                 control = None
+            if isinstance(control, dict):
+                if control.get("method") == "ui/historyOperation":
+                    if self._history_operation_handler is not None:
+                        self._history_operation_handler(control.get("params"))
+                    return
+                meta = control.get("_meta")
+                if isinstance(meta, dict) and self._history_operation_handler is not None:
+                    operation = meta.get("historyOperation")
+                    if isinstance(operation, dict):
+                        self._history_operation_handler(operation)
             if isinstance(control, dict) and control.get("method") == "agent/control":
                 handler = getattr(self, "_agent_handler", None)
                 if handler is not None:
@@ -516,34 +574,29 @@ class StdinInterruptMonitor:
                 except Exception:
                     pass
 
-        # BUGFIX: drop control JSON-RPC *notifications* (e.g. session/pullHistory)
-        # before they can ever be mistaken for prompt text.
-        #
-        # The Node.js adapter frames BOTH real prompts and lightweight control
-        # signals (session/pullHistory, ...) identically: `<<<SIADA_MSG_START>>>`
-        # + a JSON-RPC body + `<<<SIADA_MSG_END>>>`. A JSON-RPC *notification*
-        # (has "method", no "id") that carries no "prompt" field — such as
-        # `{"jsonrpc":"2.0","method":"session/pullHistory","params":{}}` — used
-        # to fall through both the /btw-detection block below AND the mid-turn
-        # prompt_text extraction block, because both of them fell back to
-        # `body_stripped` (i.e. the RAW JSON TEXT) whenever no "prompt" field was
-        # found. That raw JSON was then treated as if the user had typed it:
-        # either injected mid-turn via _pending_injections, or queued as a brand
-        # new turn — visibly leaking `{"jsonrpc":"2.0","method":"session/..."}`
-        # into the conversation and confusing the model.
-        #
-        # Such notifications are fire-and-forget signals for the frontend (it
-        # already has its own timeout fallback, e.g. pullHistoryDone), so the
-        # safe and correct behaviour is to simply drop them here — never enqueue
-        # them, never inject them, never treat them as a /btw question.
+        # Route known control notifications (session/pullHistory, diff requests)
+        # to their dedicated handlers and drop unrecognized control notifications
+        # so they can never be mistaken for prompt text or injected mid-turn.
         if len(msg_lines) >= 3:
             body = self._extract_message_body(msg_lines)
             control = self._parse_control_notification(body)
             if control is not None:
                 method = control.get("method")
+                if method == "session/pullHistory":
+                    handler = self._pull_history_handler
+                    params = control.get("params")
+                    if handler is not None:
+                        try:
+                            handler(params if isinstance(params, dict) else {})
+                        except Exception:
+                            logger.exception(
+                                "[StdinInterruptMonitor] Pull history handler failed"
+                            )
+                    return
                 if method in ("ui/requestDiffFile", "_ui/requestDiffFile",
                               "ui/requestCommitFiles", "_ui/requestCommitFiles",
-                              "ui/requestDiffRefresh", "_ui/requestDiffRefresh"):
+                              "ui/requestDiffRefresh", "_ui/requestDiffRefresh",
+                              "ui/requestMentions"):
                     handler = self._diff_request_handler
                     params = control.get("params")
                     if handler is not None and isinstance(params, dict):
@@ -561,7 +614,7 @@ class StdinInterruptMonitor:
                 )
                 return
 
-        if (self._btw_handler or self._effort_handler) and len(msg_lines) >= 3:
+        if self._btw_handler and len(msg_lines) >= 3:
             # Content sits between the START and END marker lines
             body = self._extract_message_body(msg_lines)
             body_stripped = body.strip()
@@ -615,17 +668,6 @@ class StdinInterruptMonitor:
                 ).start()
                 return  # consumed — do not enqueue
 
-            command_parts = trimmed_prompt.split(maxsplit=1)
-            if self._effort_handler and command_parts[:1] == ["/effort"]:
-                level = command_parts[1] if len(command_parts) > 1 else ""
-                threading.Thread(
-                    target=self._effort_handler,
-                    args=(level,),
-                    daemon=True,
-                    name="effort-interceptor",
-                ).start()
-                return
-
         # When the agent is mid-turn, divert non-/btw messages to the
         # injection queue so PendingUserInputInjector can inject them before
         # the next LLM call, rather than queuing them for a new turn.
@@ -644,6 +686,7 @@ class StdinInterruptMonitor:
         # a plain-text payload, never a raw control-notification body.
         prompt_text = None
         image_paths = None
+        session_refs = None
         queue_id = None
         request_id = None
         if len(msg_lines) >= 3:
@@ -663,6 +706,12 @@ class StdinInterruptMonitor:
                             (params.get("image_paths") if isinstance(params, dict) else None)
                             or parsed.get("image_paths")
                         )
+                        raw_session_refs = (
+                            (params.get("session_refs") if isinstance(params, dict) else None)
+                            or parsed.get("session_refs")
+                        )
+                        if isinstance(raw_session_refs, list) and raw_session_refs:
+                            session_refs = raw_session_refs
                         queue_id = (
                             (params.get("queue_id") if isinstance(params, dict) else None)
                             or parsed.get("queue_id")
@@ -679,13 +728,28 @@ class StdinInterruptMonitor:
             if not prompt_text:
                 prompt_text = body_stripped
 
+        effort_handler = self._effort_handler
+        if effort_handler is not None and isinstance(prompt_text, str):
+            command_parts = prompt_text.split(maxsplit=1)
+            if command_parts[:1] == ["/effort"]:
+                level = command_parts[1].rstrip() if len(command_parts) > 1 else ""
+                threading.Thread(
+                    target=effort_handler,
+                    args=(level, request_id if isinstance(request_id, str) else None),
+                    daemon=True,
+                    name="effort-interceptor",
+                ).start()
+                return
+
         command_handler = self._command_handler
-        if (
-            command_handler is not None
-            and isinstance(prompt_text, str)
-            and command_handler(prompt_text, queue_id, request_id)
-        ):
-            return
+        if command_handler is not None and isinstance(prompt_text, str):
+            handled = (
+                command_handler(prompt_text, queue_id, request_id, session_refs)
+                if session_refs
+                else command_handler(prompt_text, queue_id, request_id)
+            )
+            if handled:
+                return
 
         if prompt_text:
             with _pending_injections_lock:
@@ -698,7 +762,12 @@ class StdinInterruptMonitor:
                             _PENDING_MAX,
                         )
                         _pending_injections.popleft()
-                    _pending_injections.append((queue_id, prompt_text, image_paths))
+                    entry = (
+                        (queue_id, prompt_text, image_paths, session_refs)
+                        if session_refs
+                        else (queue_id, prompt_text, image_paths)
+                    )
+                    _pending_injections.append(entry)
                     logger.info(
                         "[StdinInterruptMonitor] Queued mid-turn injection: %r (queue_id=%r)",
                         prompt_text[:80],

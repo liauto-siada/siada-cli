@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from agents import Agent, ModelResponse
+from agents import Agent, ModelResponse, function_tool
 
 from siada.agent_hub.context_filter import api_message_transfer_filter as transfer
 from siada.agent_hub.context_filter import compaction_strategy as shared
@@ -156,7 +156,12 @@ async def test_summary_overhead_over_budget_uses_basic_trim_without_a_summary_ca
 
 
 @pytest.mark.asyncio
-async def test_manual_compaction_quotes_current_cached_agent_instructions(baseline, monkeypatch):
+@pytest.mark.parametrize("model_name", ["gpt-4o", "oceanbase-claude-fable-5-2"])
+async def test_manual_compaction_uses_current_instructions_without_tools(baseline, monkeypatch, model_name):
+    @function_tool
+    def read_evidence(path: str) -> str:
+        return path
+
     monkeypatch.delenv("SIADA_COMPACT_MODEL", raising=False)
     monkeypatch.setattr(
         provider_factory, "get_provider",
@@ -164,7 +169,7 @@ async def test_manual_compaction_quotes_current_cached_agent_instructions(baseli
     )
     session = baseline.session()
     config = session.siada_config.llm_config
-    config.model_name, config.provider, config.context_window = "gpt-4o", "synthetic", 100_000
+    config.model_name, config.provider, config.context_window = model_name, "synthetic", 100_000
     store = session.openai_session
     original = [{"role": "user", "content": "Original task"}]
     for index in range(8):
@@ -173,11 +178,16 @@ async def test_manual_compaction_quotes_current_cached_agent_instructions(baseli
             baseline.text(f"Evidence {index}", f"manual-{index}").model_dump(),
         ])
     original.append({"role": "user", "content": "Only phase one."})
+    for call_id in ("previous", "latest"):
+        original.extend([
+            {"type": "function_call", "call_id": call_id, "name": "read_evidence", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": call_id, "output": "Synthetic evidence"},
+        ])
     await store.add_items(original)
     await store.migrate_legacy_context(allow_history_only=True)
     context = baseline.context(session)
     instructions = "# Current Constraints\nOnly phase one. Do not publish."
-    cached_agent = Agent(name="manual", instructions=instructions)
+    cached_agent = Agent(name="manual", instructions=instructions, tools=[read_evidence])
     monkeypatch.setattr(SiadaRunner, "_agent_cache", {session.siada_config.agent_name: cached_agent})
     monkeypatch.setattr(SiadaRunner, "find_session_context", lambda _: context)
     completion = AsyncMock(return_value=ModelResponse(
@@ -191,6 +201,8 @@ async def test_manual_compaction_quotes_current_cached_agent_instructions(baseli
 
     assert not io.print_error.called
     completion.assert_awaited_once()
+    assert any(item.get("call_id") == "previous" for item in completion.await_args.args[0])
+    assert "tools" not in completion.await_args.kwargs
     understanding = json.loads(
         completion.await_args.args[0][-1]["content"].split("\n# Understanding Context\n", 1)[1],
     )

@@ -543,6 +543,7 @@ def test_controller_ui_routes_diff_file_notifications_to_the_registered_handler(
     handler("_ui/requestCommitFiles", {"requestId": "r4", "commit": "def5678"})
     handler("ui/requestDiffRefresh", {"requestId": "r5", "paths": ["a.txt"]})
     handler("_ui/requestDiffRefresh", {"requestId": "r6", "paths": ["b.txt"]})
+    handler("ui/requestMentions", {"requestId": "r7", "query": "计划"})
     handler("ui/unknownNotification", {})
 
     assert received == [
@@ -552,4 +553,5 @@ def test_controller_ui_routes_diff_file_notifications_to_the_registered_handler(
         ("_ui/requestCommitFiles", {"requestId": "r4", "commit": "def5678"}),
         ("ui/requestDiffRefresh", {"requestId": "r5", "paths": ["a.txt"]}),
         ("_ui/requestDiffRefresh", {"requestId": "r6", "paths": ["b.txt"]}),
+        ("ui/requestMentions", {"requestId": "r7", "query": "计划"}),
     ]

@@ -7,7 +7,12 @@ from google import genai
 from google.genai import types
 
 from siada.provider.gemini.transport import GeminiTransport
-from siada.provider.request_config import default_credentials_scope, get_default_credentials, has_request_credentials
+from siada.provider.request_config import (
+    default_credentials_scope,
+    get_default_credentials,
+    has_request_credentials,
+    resolve_default_extra_headers,
+)
 
 
 class DefaultGeminiTransport(GeminiTransport):
@@ -22,7 +27,8 @@ class DefaultGeminiTransport(GeminiTransport):
             raise UserError("GEMINI_API_KEY or API_KEY is required for native Gemini.")
         if base_url and ("openrouter.ai" in base_url or base_url.rstrip("/").endswith("/v1")):
             raise UserError("Native Gemini requires a Gemini endpoint, not a Chat endpoint; configure GEMINI_BASE_URL or an official client.")
-        return self._client_for(base_url or None, api_key), config
+        default_headers = resolve_default_extra_headers(base_url)
+        return self._client_for(base_url, api_key, default_headers=default_headers), config
 
 
 class PinnedDefaultGeminiTransport(DefaultGeminiTransport):

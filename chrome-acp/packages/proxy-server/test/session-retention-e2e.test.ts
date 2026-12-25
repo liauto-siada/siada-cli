@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 
 class Inbox {
   messages: any[] = [];
@@ -98,6 +98,27 @@ async function runProxy(slow = false, agentArgs: string[] = []) {
 }
 
 const ID = "11111111-1111-4111-8111-111111111111";
+
+test("lists an explicit home-relative workspace before a chat and after restoring another session", async () => {
+  const proxy = await runProxy(false, ["--session-list"]);
+  try {
+    const client = await proxy.open(ID);
+    await client.next("status");
+    const request = { type: "list_sessions", payload: { cwd: "~/history-workspace" } };
+    const expected = [{ sessionId: "saved", cwd: join(homedir(), "history-workspace") }];
+
+    client.send(request);
+    expect((await client.next("session_list")).payload.sessions).toEqual(expected);
+
+    client.send({ type: "load_session", payload: { sessionId: "previous", cwd: tmpdir() } });
+    await client.next("session_loaded");
+    client.send(request);
+    expect((await client.next("session_list")).payload.sessions).toEqual(expected);
+    await client.close();
+  } finally {
+    await proxy.stop();
+  }
+});
 
 test("refresh model options in place and forward the full list on model selection", async () => {
   const proxy = await runProxy(false, ["--model-options"]);

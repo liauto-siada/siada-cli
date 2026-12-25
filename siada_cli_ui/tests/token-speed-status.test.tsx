@@ -79,6 +79,20 @@ describe('session speed status', () => {
     expect(formatTokenSpeed({ ...sample, tokens_per_second: 100000 })).toBe('100000 tok/s');
   });
 
+  it('accepts and displays a duration-weighted turn with independent TTFT samples', () => {
+    const turn = { ...sample, scope: 'turn', samples: 2, output_tokens: 300, decode_seconds: 5,
+      tokens_per_second: 60, ttft_samples: 3 };
+    expect(parseTokenSpeed(turn)).toEqual(turn);
+    expect(formatTokenSpeed(parseTokenSpeed(turn))).toBe('60 tok/s');
+    expect(parseTokenSpeed({ ...turn, tokens_per_second: 75 })).toBeNull();
+  });
+
+  it('accepts and displays speed measured over a sub-second generation window', () => {
+    const fast = { ...sample, scope: 'turn', output_tokens: 80, decode_seconds: 0.4, tokens_per_second: 200 };
+    expect(parseTokenSpeed(fast)).toEqual(fast);
+    expect(formatTokenSpeed(parseTokenSpeed(fast))).toBe('200 tok/s');
+  });
+
   it('validates TTFT independently and does not mistake older aggregates for response speed', () => {
     const { scope, ...legacy } = { ...sample, samples: 2 };
     expect(parseTokenSpeed(legacy)).toEqual(legacy);

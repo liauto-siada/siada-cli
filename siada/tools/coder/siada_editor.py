@@ -1,8 +1,4 @@
-"""
-Siada-customized file editor.
-
-This module subclasses the upstream :class:`OHEditor` (from ``openhands_aci``)
-to preserve line endings during edits and customize text-file view truncation.
+"""Workspace file editor with per-instance undo and paginated text views.
 
 Edits read and write line endings verbatim. Replacement and inserted text use
 the file's first line ending, defaulting to LF when none exists. Untouched
@@ -11,10 +7,7 @@ writes through the existing path so file permissions and identity are retained.
 
 Policy summary
 --------------
-The upstream ``OHEditor`` applies a single global 16000-character cap to
-``view`` output. That is both too small for real source files and too
-opaque for the model (cuts mid-line, no size info). The Siada policy
-replaces it with a two-layer strategy inspired by another agent codebase:
+Text views use two limits so readers can distinguish pagination and truncation.
 
 1. **Byte-size truncation (file-level)**
 
@@ -46,30 +39,85 @@ replaces it with a two-layer strategy inspired by another agent codebase:
      with a hint to continue reading.
    - Else → ``(File has N lines total.)``.
 
-Out of scope
-------------
-- Directory ``view`` and supported-binary ``view`` (PDF/DOCX → Markdown)
-  keep the upstream behavior unchanged.
-- ``str_replace`` / ``insert`` / ``undo_edit`` snippet previews keep the
-  upstream behavior unchanged.
+Directory listings, document previews and edit snippets use a separate
+character limit.
 """
 
 from __future__ import annotations
 
-import logging
 import re
+from collections import deque
+from dataclasses import asdict, dataclass
+from io import StringIO
+from itertools import islice
 from pathlib import Path
 
-# Suppress openhands_aci DEBUG noise (FileCache init, size updates, etc.)
-# before the package is imported, so it takes effect regardless of which
-# entrypoint is used.
-logging.getLogger('openhands_aci').setLevel(logging.WARNING)
+from binaryornot.check import is_binary
+from charset_normalizer import detect
 
-from openhands_aci.editor.editor import OHEditor
-from openhands_aci.editor.config import SNIPPET_CONTEXT_WINDOW
-from openhands_aci.editor.encoding import with_encoding
-from openhands_aci.editor.exceptions import EditorToolParameterInvalidError, ToolError
-from openhands_aci.editor.results import CLIResult
+from siada.tools.coder.editor_documents import DOCUMENT_EXTENSIONS, read_document
+
+
+class ToolError(Exception):
+    """A file operation failed with a message suitable for tool output."""
+
+    @property
+    def message(self) -> str:
+        return str(self)
+
+
+class EditorToolParameterMissingError(ToolError):
+    def __init__(self, command: str, parameter: str):
+        super().__init__(f"Parameter `{parameter}` is required for command: {command}.")
+
+
+class EditorToolParameterInvalidError(ToolError):
+    def __init__(self, parameter: str, value: object, hint: str):
+        super().__init__(f"Invalid `{parameter}` parameter: {value}. {hint}")
+
+
+class FileValidationError(ToolError):
+    def __init__(self, path: Path, reason: str):
+        super().__init__(f"File validation failed for {path}: {reason}")
+
+
+@dataclass
+class CLIResult:
+    output: str
+    path: str
+    error: str | None = None
+    prev_exist: bool = True
+    old_content: str | None = None
+    new_content: str | None = None
+
+    def to_dict(self, extra_field: dict | None = None) -> dict:
+        return asdict(self) | (extra_field or {})
+
+
+class _EncodingManager:
+    @staticmethod
+    def get_encoding(path: Path) -> str:
+        if path.is_file():
+            with path.open("rb") as stream:
+                guess = detect(stream.read(1024 * 1024))
+            encoding = guess.get("encoding")
+            if encoding and encoding.lower() != "ascii" and guess["confidence"] > 0.9:
+                return encoding
+        return "utf-8"
+
+
+SNIPPET_CONTEXT_WINDOW = 4
+_PREVIEW_LIMIT = 16000
+
+
+def _clip(text: str, hint: str) -> str:
+    if len(text) <= _PREVIEW_LIMIT:
+        return text
+    return (
+        text[:_PREVIEW_LIMIT]
+        + "<response clipped><NOTE>Due to the max output limit, only part of this "
+        + hint + "</NOTE>"
+    )
 
 
 # Maximum raw-content size (in UTF-8 bytes) before byte-level truncation
@@ -79,10 +127,6 @@ MAX_CONTENT_SIZE_BYTES: int = 100 * 1024
 # Default number of lines shown per ``view`` call when the caller does
 # not provide ``view_range``.
 DEFAULT_MAX_LINES: int = 1000
-
-# Byte-truncation marker prefix. Used both to build the suffix and to
-# re-detect it when splitting body vs. suffix.
-_FILE_TRUNCATED_MARKER_PREFIX = "\n\n---\n\n[FILE TRUNCATED:"
 
 
 def _format_bytes(n: int) -> str:
@@ -101,46 +145,174 @@ def _format_bytes(n: int) -> str:
     return f"{value:.1f}MB" if value < 10 else f"{int(round(value))}MB"
 
 
-class SiadaEditor(OHEditor):
+class SiadaEditor:
     """Editor with paginated views and edits that preserve file line endings."""
 
-    # ------------------------------------------------------------------
-    # Public overrides
-    # ------------------------------------------------------------------
-    @with_encoding
+    MAX_FILE_SIZE_MB = 10
+    SUPPORTED_BINARY_EXTENSIONS = DOCUMENT_EXTENSIONS
+
+    def __init__(self, max_file_size_mb: int | None = None, workspace_root: str | None = None):
+        self._cwd = Path(workspace_root) if workspace_root is not None else None
+        if self._cwd is not None and not self._cwd.is_absolute():
+            raise ValueError(f"workspace_root must be an absolute path, got: {workspace_root}")
+        self._max_file_size = (max_file_size_mb or self.MAX_FILE_SIZE_MB) * 1024**2
+        self._history: dict[Path, deque[str]] = {}
+        self._encoding_manager = _EncodingManager()
+
+    def __call__(
+        self,
+        *,
+        command: str,
+        path: str,
+        file_text: str | None = None,
+        view_range: list[int] | None = None,
+        old_str: str | None = None,
+        new_str: str | None = None,
+        insert_line: int | None = None,
+        enable_linting: bool = False,
+    ) -> CLIResult:
+        target = Path(path)
+        self.validate_path(command, target)
+        match command:
+            case "view":
+                return self.view(target, view_range)
+            case "create":
+                if file_text is None:
+                    raise EditorToolParameterMissingError(command, "file_text")
+                self.write_file(target, file_text, create=True)
+                # Undoing creation restores the initial contents, never deletes a file.
+                self._remember(target, file_text)
+                return CLIResult(
+                    output=f"File created successfully at: {target}",
+                    path=str(target), prev_exist=False, new_content=file_text,
+                )
+            case "str_replace":
+                if old_str is None:
+                    raise EditorToolParameterMissingError(command, "old_str")
+                if old_str == new_str:
+                    raise EditorToolParameterInvalidError(
+                        "new_str", new_str,
+                        "No replacement was performed. `new_str` and `old_str` must be different.",
+                    )
+                return self.str_replace(target, old_str, new_str, enable_linting)
+            case "insert":
+                if insert_line is None:
+                    raise EditorToolParameterMissingError(command, "insert_line")
+                if new_str is None:
+                    raise EditorToolParameterMissingError(command, "new_str")
+                return self.insert(target, insert_line, new_str, enable_linting)
+            case "undo_edit":
+                return self.undo_edit(target)
+            case _:
+                raise ToolError(
+                    f"Unrecognized command {command}. The allowed commands for the oh_editor "
+                    "tool are: view, create, str_replace, insert, undo_edit"
+                )
+
+    def validate_path(self, command: str, path: Path) -> None:
+        if not path.is_absolute():
+            hint = "The path should be an absolute path, starting with `/`."
+            if self._cwd and (self._cwd / path).exists():
+                hint += f" Maybe you meant {self._cwd / path}?"
+        elif command == "create" and path.exists():
+            hint = f"File already exists at: {path}. Cannot overwrite files using command `create`."
+        elif command != "create" and not path.exists():
+            hint = f"The path {path} does not exist. Please provide a valid path."
+        elif command != "view" and path.is_dir():
+            hint = f"The path {path} is a directory and only the `view` command can be used on directories."
+        elif command != "view" and self.is_supported_binary_file(path):
+            hint = (f"The path {path} points to a binary file ({path.suffix}) and only "
+                    "the `view` command can be used on supported binary files.")
+        else:
+            return
+        raise EditorToolParameterInvalidError("path", path, hint)
+
+    def is_supported_binary_file(self, path: Path) -> bool:
+        return path.suffix.lower() in self.SUPPORTED_BINARY_EXTENSIONS
+
+    def validate_file(self, path: Path) -> None:
+        if not path.exists():
+            return
+        if not path.is_file():
+            raise FileValidationError(path, "Expected a regular file.")
+        self._validate_size(path, path.stat().st_size)
+        if not self.is_supported_binary_file(path) and is_binary(str(path)):
+            raise FileValidationError(
+                path, "File appears to be binary and this file type cannot be read or edited by this tool.",
+            )
+
+    def _validate_size(self, path: Path, size: int) -> None:
+        if size > self._max_file_size:
+            raise FileValidationError(
+                path, f"File is too large ({size / 1024**2:.1f}MB). Maximum allowed "
+                f"size is {self._max_file_size // 1024**2}MB.",
+            )
+
+    def _remember(self, path: Path, content: str) -> None:
+        self._history.setdefault(path, deque(maxlen=10)).append(content)
+
+    def undo_edit(self, path: Path) -> CLIResult:
+        current, encoding = self._read_text(path)
+        history = self._history.get(path)
+        if not history:
+            raise ToolError(f"No edit history found for {path}.")
+        previous = history[-1]
+        self.write_file(path, previous, encoding=encoding)
+        history.pop()
+        return CLIResult(
+            output=f"Last edit to {path} undone successfully. " + self._make_output(previous, str(path)),
+            path=str(path), old_content=current, new_content=previous,
+        )
+
     def read_file(
         self,
         path: Path,
         start_line: int | None = None,
         end_line: int | None = None,
-        encoding: str = "utf-8",
+        encoding: str | None = None,
     ) -> str:
         """Read without universal-newline translation, including history snapshots."""
-        self.validate_file(path)
+        return self._read_text(path, encoding, start_line, end_line)[0]
+
+    def _read_text(
+        self,
+        path: Path,
+        encoding: str | None = None,
+        start_line: int | None = None,
+        end_line: int | None = None,
+    ) -> tuple[str, str]:
+        """Keep the detected codec local to this read-modify-write operation."""
         try:
+            self.validate_file(path)
+            encoding = encoding or self._encoding_manager.get_encoding(path)
             if (start_line is None) != (end_line is None):
                 raise ValueError("Both start_line and end_line must be provided together")
             with path.open("r", encoding=encoding, newline="") as file:
                 if start_line is None:
-                    return file.read()
+                    return file.read(), encoding
                 lines = []
                 for index, line in enumerate(file, 1):
                     if index > end_line:
                         break
                     if index >= start_line:
                         lines.append(line)
-                return "".join(lines)
-        except Exception as exc:
+                return "".join(lines), encoding
+        except (OSError, ValueError, LookupError) as exc:
             raise ToolError(f"Ran into {exc} while trying to read {path}") from None
 
-    @with_encoding
-    def write_file(self, path: Path, file_text: str, encoding: str = "utf-8") -> None:
+    def write_file(
+        self, path: Path, file_text: str, encoding: str | None = None, *, create: bool = False
+    ) -> None:
         """Write supplied endings verbatim and preserve the existing file identity."""
-        self.validate_file(path)
         try:
-            with path.open("w", encoding=encoding, newline="") as file:
-                file.write(file_text)
-        except Exception as exc:
+            self.validate_file(path)
+            encoding = encoding or self._encoding_manager.get_encoding(path)
+            # Encode before opening for write so an unsupported character cannot truncate the file.
+            data = file_text.encode(encoding)
+            self._validate_size(path, len(data))
+            with path.open("xb" if create else "wb") as file:
+                file.write(data)
+        except (OSError, ValueError, LookupError) as exc:
             raise ToolError(f"Ran into {exc} while trying to write to {path}") from None
 
     @staticmethod
@@ -153,39 +325,65 @@ class SiadaEditor(OHEditor):
     def _convert_newlines(content: str, newline: str) -> str:
         return content.replace("\r\n", "\n").replace("\n", newline)
 
-    @with_encoding
     def str_replace(
         self,
         path: Path,
         old_str: str,
         new_str: str | None,
         enable_linting: bool,
-        encoding: str = "utf-8",
+        encoding: str | None = None,
     ) -> CLIResult:
-        content = self.read_file(path, encoding=encoding)
+        content, encoding = self._read_text(path, encoding)
         newline = self._preferred_newline(content)
         # Keep exact matches in mixed-ending files; otherwise adapt model text
         # to the file's convention. Never normalize the untouched file content.
-        if old_str not in content:
+        offset = content.find(old_str)
+        if offset < 0:
             old_str = self._convert_newlines(old_str, newline)
+            offset = content.find(old_str)
         new_str = self._convert_newlines(new_str or "", newline)
-        return super().str_replace(
-            path, old_str, new_str, enable_linting, encoding=encoding
+        # Retry without surrounding whitespace only when the literal match failed.
+        if offset < 0:
+            old_str, new_str = old_str.strip(), new_str.strip()
+            offset = content.find(old_str)
+        if offset < 0:
+            raise ToolError(
+                f"No replacement was performed, old_str `{old_str}` did not appear verbatim in {path}."
+            )
+        line = content.count("\n", 0, offset) + 1
+        if content.find(old_str, offset + max(1, len(old_str))) >= 0:
+            # Count newlines only between matches, even for large repeated inputs.
+            numbers = [line]
+            if not old_str:
+                numbers = list(range(1, content.count("\n") + 2))
+            else:
+                while (next_offset := content.find(old_str, offset + len(old_str))) >= 0:
+                    line += content.count("\n", offset, next_offset)
+                    if line != numbers[-1]:
+                        numbers.append(line)
+                    offset = next_offset
+            raise ToolError(
+                f"No replacement was performed. Multiple occurrences of old_str `{old_str}` "
+                f"in lines {numbers}. Please ensure it is unique."
+            )
+        updated = content[:offset] + new_str + content[offset + len(old_str):]
+        return self._commit_edit(
+            path, content, updated, line, new_str,
+            encoding=encoding, enable_linting=enable_linting, insertion=False,
         )
 
-    @with_encoding
     def insert(
         self,
         path: Path,
         insert_line: int,
         new_str: str,
         enable_linting: bool,
-        encoding: str = "utf-8",
+        encoding: str | None = None,
     ) -> CLIResult:
         """Insert lines without replacing the file or rewriting unaffected endings."""
-        content = self.read_file(path, encoding=encoding)
+        content, encoding = self._read_text(path, encoding)
         # Match text-file iteration rather than splitting on Unicode separators.
-        lines = re.findall(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$", content)
+        lines = StringIO(content, newline="").readlines()
         if insert_line < 0 or insert_line > len(lines):
             raise EditorToolParameterInvalidError(
                 "insert_line",
@@ -198,23 +396,32 @@ class SiadaEditor(OHEditor):
         if before and not before.endswith(("\r", "\n")):
             before += newline
         new_content = before + inserted + "".join(lines[insert_line:])
-        self.write_file(path, new_content, encoding=encoding)
-        self._history_manager.add_history(path, content)
-
-        start_line = max(0, insert_line - SNIPPET_CONTEXT_WINDOW)
-        end_line = insert_line + SNIPPET_CONTEXT_WINDOW + inserted.count("\n")
-        snippet = self.read_file(
-            path, start_line=start_line + 1, end_line=end_line, encoding=encoding
+        return self._commit_edit(
+            path, content, new_content, insert_line, inserted,
+            encoding=encoding, enable_linting=enable_linting, insertion=True,
         )
+
+    def _commit_edit(
+        self, path: Path, content: str, new_content: str, line: int, added: str,
+        *, encoding: str, enable_linting: bool, insertion: bool,
+    ) -> CLIResult:
+        self.write_file(path, new_content, encoding=encoding)
+        self._remember(path, content)
+        start = max(0, line - SNIPPET_CONTEXT_WINDOW)
+        end = line + SNIPPET_CONTEXT_WINDOW + added.count("\n")
+        snippet = "".join(islice(StringIO(new_content, newline=""), start, end))
+        description = "a snippet of the edited file" if insertion else f"a snippet of {path}"
         output = f"The file {path} has been edited. " + self._make_output(
-            snippet, "a snippet of the edited file", start_line + 1
+            snippet, description, start + 1
         )
         if enable_linting:
-            output += "\n" + self._run_linting(content, new_content, path) + "\n"
-        output += (
-            "Review the changes and make sure they are as expected "
-            "(correct indentation, no duplicate lines, etc). Edit the file again if necessary."
-        )
+            from siada.tools.coder.editor_lint import lint_changes
+
+            output += "\n" + lint_changes(path, content, new_content) + "\n"
+        output += "Review the changes and make sure they are as expected"
+        if insertion:
+            output += " (correct indentation, no duplicate lines, etc)"
+        output += ". Edit the file again if necessary."
         return CLIResult(
             output=output,
             prev_exist=True,
@@ -231,23 +438,73 @@ class SiadaEditor(OHEditor):
         is_converted_markdown: bool = False,
     ) -> str:
         # Terminal previews use LF; persisted content retains its original endings.
-        return super()._make_output(
-            snippet_content.replace("\r\n", "\n"),
-            snippet_description,
-            start_line,
-            is_converted_markdown,
+        text = snippet_content.replace("\r\n", "\n")
+        if is_converted_markdown:
+            body = _clip(
+                text, "file has been shown to you. Please use Python libraries to view "
+                "the entire file or search for specific content within the file.",
+            )
+            return f"Here's the content of the file {snippet_description} displayed in Markdown format:\n{body}\n"
+        body = _clip(
+            text, "file has been shown to you. You should retry this tool after you have "
+            "searched inside the file with `grep -n` in order to find the line numbers "
+            "of what you are looking for.",
         )
+        numbered = "".join(
+            f"{i:6}\t{line}\n" for i, line in enumerate(body.split("\n"), start_line)
+        )
+        return f"Here's the result of running `cat -n` on {snippet_description}:\n{numbered}"
+
+    def _view_directory(self, path: Path) -> CLIResult:
+        # Walk exactly two levels without interpolating user paths into shell commands.
+        entries = [str(path)]
+        hidden = 0
+        try:
+            for child in path.iterdir():
+                if child.name.startswith("."):
+                    hidden += 1
+                    continue
+                entries.append(str(child))
+                if child.is_dir():
+                    entries.extend(str(p) for p in child.iterdir() if not p.name.startswith("."))
+        except OSError as exc:
+            raise ToolError(f"Ran into {exc} while trying to read {path}") from None
+        listing = _clip(
+            "\n".join(sorted(entries)) + "\n",
+            "directory has been shown to you. You should use `ls -la` instead "
+            "to view large directories incrementally.",
+        )
+        lines = [f"Here's the files and directories up to 2 levels deep in {path}, excluding hidden items:"]
+        for name in listing.strip().split("\n"):
+            lines.append(name + "/" if Path(name).is_dir() else name)
+        if hidden:
+            lines.append(
+                f"\n{hidden} hidden files/directories in this directory are excluded. "
+                f"You can use 'ls -la {path}' to see them."
+            )
+        return CLIResult(output="\n".join(lines), error="", path=str(path))
+
+    def read_file_markdown(self, path: Path) -> str:
+        try:
+            return read_document(path)
+        except Exception as exc:
+            raise ToolError(
+                f"Error in converting file to Markdown: {exc}. Please use Python code to read {path}"
+            ) from exc
 
     def view(self, path: Path, view_range: list[int] | None = None) -> CLIResult:
-        # Non-text-file cases are delegated to the upstream implementation
-        # (directory listing, PDF/DOCX-to-Markdown conversion, etc.).
         if path.is_dir():
-            return super().view(path, view_range)
-
-        self.validate_file(path)
+            if view_range:
+                raise EditorToolParameterInvalidError(
+                    "view_range", view_range,
+                    "The `view_range` parameter is not allowed when `path` points to a directory.",
+                )
+            return self._view_directory(path)
 
         if self.is_supported_binary_file(path):
-            return super().view(path, view_range)
+            self.validate_file(path)
+            output = self._make_output(self.read_file_markdown(path), str(path), is_converted_markdown=True)
+            return CLIResult(output=output, path=str(path))
 
         # ------------------------------------------------------------------
         # Step 1: read the full raw content and apply byte-level truncation.
@@ -378,10 +635,7 @@ class SiadaEditor(OHEditor):
         * Explicit ``[start, end]`` → honored, but each bound is clamped
           to ``[1, total_lines]`` and swapped if ``start > end``.
         * Malformed inputs (wrong length or non-integers) fall back to
-          the "no range" default; they are not raised as errors here
-          because the upstream ``view`` would have already returned
-          earlier on such inputs in most call sites, and downgrading is
-          friendlier to the agent.
+          the "no range" default.
         """
         default_start = 1
         default_end = min(DEFAULT_MAX_LINES, total_lines)

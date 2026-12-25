@@ -1,5 +1,9 @@
-import { describe, it, expect } from 'vitest';
-import { stripTaskTags } from '../src/services/sessionLoader.js';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, it, expect, vi } from 'vitest';
+import { loadCurrentProjectSessions, stripTaskTags } from '../src/services/sessionLoader.js';
 
 // Mirrors the Python-side wrap_user_input / strip_user_input tests
 // (tests/services/memory/holographic/test_marker.py) — the backend wraps
@@ -39,4 +43,32 @@ describe('stripTaskTags', () => {
   it('trims surrounding whitespace', () => {
     expect(stripTaskTags('  <user_input>padded</user_input>  ')).toBe('padded');
   });
+});
+
+it('projects JSONL messages for the session list when metadata is missing', () => {
+  const home = mkdtempSync(join(tmpdir(), 'siada-session-list-'));
+  vi.stubEnv(process.platform === 'win32' ? 'USERPROFILE' : 'HOME', home);
+  try {
+    const workspace = join(home, 'workspace');
+    const hash = createHash('sha256').update(workspace).digest('hex');
+    const folder = join(home, '.siada-cli', 'data', 'tmp', hash, 'sessions', 'sample');
+    mkdirSync(folder, { recursive: true });
+    const records = [
+      { type: 'header', view: 'history', session_id: 'sample', jsonl_format_version: 1,
+        record_count: 3, has_context_snapshot: false },
+      { type: 'message', item_index: 1, payload: { role: 'assistant', content: 'reply' } },
+      { type: 'ui.panel_toggled', payload: { panel: 'diff', open: true } },
+      { type: 'message', item_index: 0,
+        payload: { role: 'user', content: [{ type: 'input_text', text: 'migrated prompt' }] } },
+    ];
+    writeFileSync(join(folder, 'api_history.jsonl'), records.map(row => JSON.stringify(row)).join('\n') + '\n');
+    writeFileSync(join(folder, 'api_history.json'), '{"items":[{"role":"user","content":"old backup"}]}');
+
+    expect(loadCurrentProjectSessions(workspace)).toMatchObject([
+      { firstUserMessage: 'migrated prompt', messageCount: 2 },
+    ]);
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
+  }
 });

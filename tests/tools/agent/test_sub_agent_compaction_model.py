@@ -85,11 +85,11 @@ def default_route(monkeypatch):
             True, False, None, None, False, id="definition",
         ),
         pytest.param(
-            "kivy-kimi-k3", "gpt-6-luna", None, "gpt-6-luna", "alternate",
+            "kivy-kimi-k3", "gpt-6-luna", None, "gpt-6-luna", "default",
             False, False, None, None, False, id="configured",
         ),
         pytest.param(
-            "gpt-6-luna", "kivy-kimi-k3", "gpt-6-luna", "gpt-6-luna", "alternate",
+            "gpt-6-luna", "kivy-kimi-k3", "gpt-6-luna", "gpt-6-luna", "default",
             False, False, None, None, False, id="definition-priority",
         ),
         pytest.param(
@@ -102,7 +102,7 @@ def default_route(monkeypatch):
         ),
         pytest.param(
             "gpt-6-luna", "kivy-kimi-k3", "unknown-synthetic-model", "kivy-kimi-k3",
-            "alternate", True, False, None, None, False, id="unknown-definition-fallback",
+            "default", True, False, None, None, False, id="unknown-definition-fallback",
         ),
         pytest.param(
             "gpt-6-luna", None, "kivy-kimi-k3", "kivy-kimi-k3", "default",
@@ -579,7 +579,7 @@ async def test_real_runner_uses_selected_model_for_fork_compaction(tmp_path, mon
     provider = Provider()
 
     def get_provider(name):
-        assert name == "alternate"
+        assert name == "default"
         return provider
 
     monkeypatch.setattr(sub_agent_run_config, "get_provider", get_provider)
@@ -601,7 +601,7 @@ async def test_real_runner_uses_selected_model_for_fork_compaction(tmp_path, mon
     assert counting_models[0] == "kivy-kimi-k3"
     completion.assert_awaited_once()
     assert completion.await_args.kwargs["model"] == "kivy-kimi-k3"
-    assert completion.await_args.kwargs["provider"] == "alternate"
+    assert completion.await_args.kwargs["provider"] == "default"
     assert any(
         "synthetic summary" in str(item.get("content", ""))
         for item in model.received_inputs[0]

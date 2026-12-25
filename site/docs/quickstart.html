@@ -9,7 +9,7 @@
 <meta name="description" content="在项目中开始使用 Siada，对话、脚本任务、文件引用和图片输入。">
 <link rel="stylesheet" href="../landing.css?v=15">
 <link rel="stylesheet" href="docs.css?v=3">
-<script src="i18n-start.js?v=3" defer></script>
+<script src="i18n-start.js?v=5" defer></script>
 <script src="i18n-daily.js?v=1" defer></script>
 <script src="i18n-workflows.js?v=3" defer></script>
 <script src="i18n-integrations.js?v=1" defer></script>
@@ -64,6 +64,7 @@
       <hr class="docs-rule">
       <section id="install">
         <h2>安装 __CLI_VERSION__ 正式版</h2>
+        <p>以下命令仅安装 CLI。要安装 Mac 桌面客户端或使用本地代码，请直接跳到 <a href="#source-install">从源码安装并启动</a>。</p>
         <p>使用 uv 安装当前正式版本。安装命令会选择 Python 3.12；终端界面需要 Node.js 24 LTS。</p>
         <ol>
           <li>先按 <a href="https://docs.astral.sh/uv/getting-started/installation/" target="_blank" rel="noopener noreferrer">uv 官方安装指南</a> 安装 uv，然后打开新终端。</li>
@@ -80,6 +81,34 @@ uv tool update-shell</code></pre>
           <pre><code>siada-cli --version</code></pre>
         </div>
         <p>安装完成后，按下面步骤启动，再到 <a href="configuration.html#conf-yaml">API Key 配置</a> 填写自己的服务信息。需要 Chrome 扩展时，继续阅读 <a href="browser.html#setup">浏览器安装与连接</a>。</p>
+      </section>
+      <section id="source-install">
+        <h2>从源码安装并启动</h2>
+        <p>首次安装请准备 Git、curl 和网络连接。脚本会按需下载 uv、Python 3.12 和 Node.js 24。使用已有源码时，直接在仓库根目录运行所选的安装命令。</p>
+        <div class="docs-code">
+          <div class="docs-code-label">TERMINAL · 首次获取源码</div>
+          <pre><code>git clone https://github.com/liauto-siada/siada-cli.git
+cd siada-cli</code></pre>
+        </div>
+        <h3>macOS · 安装 CLI 和桌面客户端</h3>
+        <p>Apple 芯片和 Intel Mac 均支持。先安装带 Swift 6 或更高版本的 Xcode。请保存当前工作，脚本会退出已安装的客户端，替换 ~/.local/bin 下的 Siada 命令和 ~/Applications/Siada.app。</p>
+        <div class="docs-code">
+          <div class="docs-code-label">TERMINAL · 安装并自动启动</div>
+          <pre><code>bash scripts/local_install.sh</code></pre>
+        </div>
+        <p>脚本会启用 client.enabled，重启并验证本地服务，然后打开客户端。终端会显示服务地址和旧文件的备份路径。请保留 ~/.local/share/siada-source 下正在使用的版本目录。</p>
+        <p>用以下命令检查版本和服务地址。地址应与安装时打印的一致。</p>
+        <div class="docs-code">
+          <div class="docs-code-label">TERMINAL · 验证安装</div>
+          <pre><code>~/.local/bin/siada-cli --version
+~/.local/bin/siada-cli --web-url</code></pre>
+        </div>
+        <h3>只安装一个组件</h3>
+        <ul>
+          <li><code>bash scripts/local_install.sh --only-cli</code> 在 macOS 或 Linux 上只安装 CLI，保留客户端和运行中的服务。安装后在项目目录运行 <code>~/.local/bin/siada-cli</code>。</li>
+          <li><code>bash scripts/local_install.sh --only-app</code> 在 macOS 上只安装并打开客户端，沿用已有的 <code>~/.local/bin/siada-cli</code>，保留服务配置。</li>
+        </ul>
+        <p>如果终端找不到 siada-cli，请将 ~/.local/bin 加入 PATH。</p>
       </section>
       <section id="project">
         <h2>在项目目录启动</h2>
@@ -142,6 +171,7 @@ siada-cli --model MODEL_ID -p "创建一个 REST API 端点并运行相关测试
   <aside class="docs-toc" aria-label="本页目录">
     <div class="docs-toc-title">本页内容</div>
     <a href="#install">安装正式版本</a>
+    <a href="#source-install">从源码安装并启动</a>
     <a href="#project">在项目目录启动</a>
     <a href="#first-prompt">写清目标和验收方式</a>
     <a href="#one-shot">执行一次性任务</a>

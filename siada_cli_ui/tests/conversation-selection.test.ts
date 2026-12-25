@@ -1,7 +1,8 @@
 import { Range, Selection } from '@jrichman/ink';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  ConversationSelectionLayout, ConversationTextSelection, createSelectionFrame, SELECTION_FRAME_MS,
+  ConversationSelectionLayout, ConversationTextSelection, DiffTextSelection,
+  createSelectionFrame, SELECTION_FRAME_MS,
 } from '../src/utils/conversationSelection.js';
 
 const textNode = (nodeValue: string): any => ({ nodeName: '#text', nodeValue });
@@ -109,5 +110,71 @@ describe('selection frame and visible projection', () => {
     frame.queue({ x: 3, y: 2 }); frame.cancel();
     vi.advanceTimersByTime(SELECTION_FRAME_MS);
     expect(update).toHaveBeenCalledTimes(2);
+  });
+
+  it('DiffTextSelection.paint only highlights selected rows and never borrows a foreign range', () => {
+    const mkEntry = (id: string, text: string, y: number) => {
+      const leaf = textNode(text);
+      const domNode: any = { nodeName: 'ink-text', childNodes: [leaf] };
+      return {
+        id,
+        domNode,
+        entry: {
+          text,
+          fragments: [{
+            id,
+            node: domNode,
+            start: 0,
+            text,
+            bounds: { x: 0, y, width: text.length, height: 1 },
+            leaves: [{ node: leaf, start: 0, end: text.length }],
+          }],
+        },
+      };
+    };
+
+    const row0 = mkEntry('0', 'M src/a.ts +1', 0);
+    const row1 = mkEntry('1', '-const alpha = 1;', 1);
+    const row2 = mkEntry('2', '+const beta = 2;', 2);
+    const row3 = mkEntry('3', 'M src/b.ts +1', 3);
+
+    const layout = new ConversationSelectionLayout();
+    (layout as any).clip = { x: 0, y: 0, width: 40, height: 10 };
+    for (const r of [row0, row1, row2, row3]) layout.entries.set(r.id, r.entry);
+
+    const visibleRows = new Map([
+      [0, { visStart: 0, visLen: row0.entry.text.length }],
+      [1, { visStart: 0, visLen: row1.entry.text.length }],
+      [2, { visStart: 0, visLen: row2.entry.text.length }],
+      [3, { visStart: 0, visLen: row3.entry.text.length }],
+    ]);
+
+    const selection = new Selection();
+    const texts = [row0.entry.text, row1.entry.text, row2.entry.text, row3.entry.text];
+    const diffSel = new DiffTextSelection({ row: 1, offset: 7 }, 'character', row => texts[row] ?? '');
+    diffSel.extend({ row: 1, offset: 12 });
+
+    const painted = diffSel.paint(layout, visibleRows, selection);
+    expect(painted).not.toBeNull();
+    expect(selection.isCollapsed).toBe(false);
+    expect(selection.textRanges?.size).toBe(1);
+    expect(selection.textRanges?.get(row1.domNode)).toEqual({ start: 7, end: 12 });
+    expect(selection.textRanges?.has(row0.domNode)).toBe(false);
+    expect(selection.textRanges?.has(row2.domNode)).toBe(false);
+    expect(selection.textRanges?.has(row3.domNode)).toBe(false);
+
+    // A foreign range already held on Ink Selection must not be borrowed when nothing is visible.
+    const foreignNode = textNode('foreign text');
+    const foreignRange = new Range();
+    foreignRange.setStart(foreignNode, 0);
+    foreignRange.setEnd(foreignNode, 6);
+    selection.setRange(foreignRange);
+
+    const offscreenSel = new DiffTextSelection({ row: 10, offset: 0 }, 'character', () => 'offscreen line');
+    offscreenSel.extend({ row: 10, offset: 9 });
+    const offscreenPainted = offscreenSel.paint(layout, visibleRows, selection);
+    expect(offscreenPainted?.range).toBeUndefined();
+    expect(selection.rangeCount).toBe(0);
+    expect(selection.isCollapsed).toBe(true);
   });
 });

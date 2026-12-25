@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text, type DOMElement } from '@jrichman/ink';
 import { ConversationViewport, conversationBlocks, estimateBlockRows, useMeasuredHeight, type ConversationViewState } from '../Chat/ConversationViewport.js';
+import { ConversationSearch, isConversationSearchKey } from '../Chat/ConversationSearch.js';
 import { NativeHistoryOutput } from '../Chat/NativeHistoryOutput.js';
 import { useNativeHistory } from '../../hooks/useNativeHistory.js';
 import { useNoAltScreen } from '../../contexts/TerminalModeContext.js';
@@ -51,10 +52,15 @@ export interface MainLayoutProps {
   onSelectManagedAgent?: (id: string | null) => Promise<void>;
   onRefreshManagedAgents?: () => Promise<void>;
   onRetryManagedAgent?: () => void;
+  onLoadOlderAgentHistory?: (forNativeReplay?: boolean) => Promise<boolean>;
+  nativeLiveMessages?: Message[];
   agentNotice?: string | null;
   onManagedPickerChange?: (open: boolean) => void;
+  onConversationSearchChange?: (open: boolean) => void;
   demoOverlay?: React.ReactNode;
   demoOverlayHeight?: number;
+  /** Whether ConversationViewport provides selection for demoOverlay (false when the overlay owns selection). */
+  demoOverlaySelectable?: boolean;
   /** Docked right pane renderer (the /diff file list); receives its inner size. */
   diffPane?: (size: { width: number; height: number }) => React.ReactNode;
   diffPaneWidth?: number;
@@ -88,12 +94,18 @@ export interface MainLayoutProps {
   /** Current agent activity step while loading — labels the thinking indicator */
   activeStep?: ThinkingStep | null;
   isReady?: boolean;
+  submissionPending?: boolean;
   tokenUsage?: {
     contextSize: number;
     contextMax: number;
     message: string;
   } | null;
-  onSendMessage: (message: string, imagePaths?: string[]) => void;
+  onSendMessage: (
+    message: string,
+    imagePaths?: string[],
+    sessionRefs?: import('../../types/index.js').SessionRefHint[],
+  ) => void;
+  onSubagentPanelToggle?: (open: boolean) => void;
   onAddMessage?: (message: Message) => void;
   onUpdateMessage?: (id: string, updates: Partial<Message>) => void;
   onStopExecution?: () => void;
@@ -176,8 +188,10 @@ export const MainLayout: React.FC<MainLayoutProps> = React.memo(({
   loading = false,
   activeStep = null,
   isReady = true,
+  submissionPending,
   tokenUsage = null,
   onSendMessage,
+  onSubagentPanelToggle,
   onAddMessage,
   onUpdateMessage,
   onStopExecution,
@@ -210,8 +224,9 @@ export const MainLayout: React.FC<MainLayoutProps> = React.memo(({
   cacheHitRate,
   tokenSpeed = null,
   demoPresentation = false,
-  demoOverlay,
-  demoOverlayHeight,
+  demoOverlay: externalOverlay,
+  demoOverlayHeight: externalOverlayHeight,
+  demoOverlaySelectable: externalOverlaySelectable = true,
   diffPane,
   diffPaneWidth,
   onToggleDiff,
@@ -225,8 +240,11 @@ export const MainLayout: React.FC<MainLayoutProps> = React.memo(({
   onSelectManagedAgent,
   onRefreshManagedAgents,
   onRetryManagedAgent,
+  onLoadOlderAgentHistory,
+  nativeLiveMessages,
   agentNotice,
   onManagedPickerChange,
+  onConversationSearchChange,
 }) => {
   const uiLanguage = useUiLanguage();
   const legacySubAgentItems = subAgentItems.filter(item =>
@@ -259,14 +277,16 @@ export const MainLayout: React.FC<MainLayoutProps> = React.memo(({
   }, [onSelectManagedAgent, managedAgents]);
   const selectManagedAgent = useCallback((id: string) => {
     setAgentError(null);
+    if (agentPickerOpen) onSubagentPanelToggle?.(false);
     setAgentPickerOpen(false);
     onSelectManagedAgent?.(id)
       .catch(error => setAgentError(String(error)));
-  }, [onSelectManagedAgent]);
+  }, [agentPickerOpen, onSelectManagedAgent, onSubagentPanelToggle]);
   const closeAgents = useCallback(() => {
     agentPickerGeneration.current++;
+    if (agentPickerOpen) onSubagentPanelToggle?.(false);
     setAgentPickerOpen(false);
-  }, []);
+  }, [agentPickerOpen, onSubagentPanelToggle]);
   const openAgents = useCallback((id?: string) => {
     const generation = ++agentPickerGeneration.current;
     setAgentBrowseId(id ?? focusedAgentId ?? sessionId ?? '');
@@ -274,11 +294,16 @@ export const MainLayout: React.FC<MainLayoutProps> = React.memo(({
       if (generation === agentPickerGeneration.current) setAgentPickerOpen(true);
     };
     open();
+    if (!agentPickerOpen) onSubagentPanelToggle?.(true);
     onRefreshManagedAgents?.().catch(error => {
       if (generation === agentPickerGeneration.current) setAgentError(String(error));
     });
-  }, [onRefreshManagedAgents, focusedAgentId, sessionId]);
-  const submitInput = useCallback((text: string, images?: string[]) => {
+  }, [agentPickerOpen, onRefreshManagedAgents, focusedAgentId, onSubagentPanelToggle, sessionId]);
+  const submitInput = useCallback((
+    text: string,
+    images?: string[],
+    sessionRefs?: import('../../types/index.js').SessionRefHint[],
+  ) => {
     if (text.trim() === '/agents') { openAgents(); return; }
     if (text.trim() === '/agent parent') {
       setAgentError(null);
@@ -286,7 +311,11 @@ export const MainLayout: React.FC<MainLayoutProps> = React.memo(({
       onSelectManagedAgent?.(parent ?? null).catch(error => setAgentError(String(error)));
       return;
     }
-    onSendMessage(text, images);
+    if (sessionRefs && sessionRefs.length > 0) {
+      onSendMessage(text, images, sessionRefs);
+    } else {
+      onSendMessage(text, images);
+    }
   }, [openAgents, managedAgents, focusedAgentId, onSelectManagedAgent, onSendMessage]);
   const [historyDirectoryOpen, setHistoryDirectoryOpen] = useState(false);
   const [demoWorkSection, setDemoWorkSection] = useState<string | null>(null);
@@ -320,6 +349,36 @@ export const MainLayout: React.FC<MainLayoutProps> = React.memo(({
   // Use reactive terminal size hook that updates on resize events
   const { columns, rows } = useTerminalSize();
   const noAltScreen = useNoAltScreen();
+  const [searchTarget, setSearchTarget] = useState<string | null>(null);
+  const searchKeyOwner = useRef(false);
+  const searchBlocked = !isReady || Boolean(externalOverlay || demoWorkOpen || subAgentDetailId ||
+    todoDetailTodo || completionDialog || agentPickerOpen || historyDirectoryOpen ||
+    showSideQuestionPanel || interactiveInput || paneFocused);
+  const searchActive = !searchBlocked && searchTarget === viewKey;
+  const closeSearch = useCallback(() => {
+    setSearchTarget(null);
+    onConversationSearchChange?.(false);
+  }, [onConversationSearchChange]);
+  useLayoutEffect(() => {
+    searchKeyOwner.current = searchActive;
+    if (searchTarget !== null && !searchActive) closeSearch();
+  }, [searchTarget, searchActive, closeSearch]);
+  useEffect(() => () => onConversationSearchChange?.(false), [onConversationSearchChange]);
+  const routeConversationSearchKey = useCallback((key: Key) => {
+    // Reserve keys immediately, even before React commits the overlay.
+    if (searchKeyOwner.current) return true;
+    if (searchBlocked || !isConversationSearchKey(key)) return false;
+    searchKeyOwner.current = true;
+    setSearchTarget(viewKey);
+    onConversationSearchChange?.(true);
+    return true;
+  }, [searchBlocked, viewKey, onConversationSearchChange]);
+  const searchHeight = Math.max(1, rows - (noAltScreen ? 2 : 1));
+  const demoOverlay = searchActive
+    ? <ConversationSearch messages={messages} width={columns} height={searchHeight} onClose={closeSearch} />
+    : externalOverlay;
+  const demoOverlayHeight = searchActive ? searchHeight : externalOverlayHeight;
+  const demoOverlaySelectable = searchActive || externalOverlaySelectable;
   const dockWidth = diffPane
     ? clampDiffPaneWidth(diffPaneWidth ?? DIFF_PANE_DEFAULT_WIDTH, columns)
     : 0;
@@ -334,6 +393,8 @@ export const MainLayout: React.FC<MainLayoutProps> = React.memo(({
   const [nativeReading, setNativeReading] = useState(false);
   const [nativeNavigation, setNativeNavigation] = useState<{ sequence: number; key: Key }>();
   const navigationSequence = useRef(0);
+  const nativeReplayCompleted = useRef(new Set<string>());
+  const [nativeReplayFailure, setNativeReplayFailure] = useState<string>();
   const [nativeDraftRows, setNativeDraftRows] = useState(1);
   const themeVersion = useThemeVersion();
   const previousView = useRef({ sessionId, isCollapsed, themeVersion });
@@ -348,11 +409,18 @@ export const MainLayout: React.FC<MainLayoutProps> = React.memo(({
       setNativeNavigation(current => previous.sessionId !== sessionId ? navigation : current ?? navigation);
     }
   }, [noAltScreen, sessionId, isCollapsed, themeVersion]);
+  useLayoutEffect(() => {
+    setNativeReading(false);
+    setNativeNavigation(undefined);
+  }, [focusedAgentId]);
   useKeypress(key => {
     if (!noAltScreen || !isReady || showSideQuestionPanel || interactiveInput ||
         demoOverlay || demoWorkOpen || subAgentDetailId || todoDetailTodo || demoCompletion ||
         agentPickerOpen) return;
-    if ((key.ctrl && key.name === 'end') ||
+    if (key.ctrl && !key.alt && !key.shift && !key.cmd && key.name === 't') {
+      setNativeReading(!nativeReading);
+      setNativeNavigation(undefined);
+    } else if ((key.ctrl && key.name === 'end') ||
         (key.name === 'escape' && nativeReading && !historyDirectoryOpen)) {
       setNativeReading(false);
       setNativeNavigation(undefined);
@@ -361,10 +429,14 @@ export const MainLayout: React.FC<MainLayoutProps> = React.memo(({
       setNativeNavigation({ sequence: ++navigationSequence.current, key });
     }
   });
-  const sendFromComposer = useCallback((content: string, imagePaths?: string[]) => {
+  const sendFromComposer = useCallback((
+    content: string,
+    imagePaths?: string[],
+    sessionRefs?: import('../../types/index.js').SessionRefHint[],
+  ) => {
     setNativeReading(false);
     setNativeNavigation(undefined);
-    submitInput(content, imagePaths);
+    submitInput(content, imagePaths, sessionRefs);
   }, [submitInput]);
   const [demoInputRef, demoInputHeight] = useMeasuredHeight();
   const [demoPreludeRef, demoPreludeHeight] = useMeasuredHeight(0);
@@ -378,10 +450,11 @@ export const MainLayout: React.FC<MainLayoutProps> = React.memo(({
   const completionOverlayRef = useRef<DOMElement | null>(null);
   const demoTodos = todoItems.some(item => item.status !== 'completed') ? todoItems : [];
   const demoGoal = goalState;
+  const showGoalSection = Boolean(demoGoal?.goal || demoGoal?.results?.length);
   const todoPreviewHeight = Number(demoTodos.length > 0) + Math.min(MAX_VISIBLE_TODOS, demoTodos.length);
-  const demoTreeHeight = Number(Boolean(demoGoal?.goal || goalNotice)) + todoPreviewHeight +
+  const demoTreeHeight = Number(showGoalSection || Boolean(goalNotice)) + todoPreviewHeight +
     2 * Number(legacySubAgentItems.length > 0);
-  const demoAboveHeight = Number(Boolean(demoGoal?.goal || goalNotice)) + todoPreviewHeight;
+  const demoAboveHeight = Number(showGoalSection || Boolean(goalNotice)) + todoPreviewHeight;
   const showAgentBar = !demoOverlay && !showSideQuestionPanel &&
     (Boolean(focusedAgentId) || managedAgents.some(agent => Boolean(agent.parentId)));
   const connectionUnconfirmed = Boolean(focusedAgentId && agentConnection?.status !== undefined
@@ -418,11 +491,34 @@ export const MainLayout: React.FC<MainLayoutProps> = React.memo(({
   const nativeComposerRows = Math.max(composerHeight,
     Math.max(6, demoInputHeight + 2, Math.min(nativeDraftRows, inputMaxLines) + 5) +
       agentBarHeight + demoTreeHeight + demoPreludeHeight + sidePanelHeight);
+  const loadOlderHistory = agentConnection?.status === 'connected' && currentManagedAgent.historyBefore != null
+    ? onLoadOlderAgentHistory : undefined;
+  const replayMessages = nativeLiveMessages ?? messages;
+  const nativeReplayStarting = noAltScreen && Boolean(focusedAgentId) && !nativeReplayCompleted.current.has(viewKey);
+  // Ink's native history is append-only. Collect the recent prefix before printing
+  // any of it so the terminal receives the restored messages in timestamp order.
+  const nativeReplayTargetRows = 1000;
+  const nativeReplayNeedsPage = nativeReplayStarting && Boolean(loadOlderHistory) &&
+    nativeReplayFailure !== viewKey && conversationBlocks(replayMessages, demoPresentation)
+      .reduce((total, block) => total + estimateBlockRows(block, columns, isCollapsed), 0) < nativeReplayTargetRows;
+  const nativeReplayWaiting = nativeReplayStarting &&
+    (agentConnection?.status !== 'connected' || nativeReplayNeedsPage);
+  useLayoutEffect(() => {
+    if (nativeReplayStarting && !nativeReplayWaiting) nativeReplayCompleted.current.add(viewKey);
+  }, [viewKey, nativeReplayStarting, nativeReplayWaiting]);
+  useEffect(() => {
+    if (!nativeReplayNeedsPage || !loadOlderHistory) return;
+    let cancelled = false;
+    void loadOlderHistory(true).then(loaded => {
+      if (!cancelled && !loaded) setNativeReplayFailure(viewKey);
+    });
+    return () => { cancelled = true; };
+  }, [viewKey, currentManagedAgent.historyBefore, nativeReplayNeedsPage, loadOlderHistory]);
   // A full-height pager holds terminal history while model messages keep arriving.
-  const nativeHistory = useNativeHistory(noAltScreen, messages, viewKey,
+  const nativeHistory = useNativeHistory(noAltScreen, replayMessages, viewKey,
     loading, columns, Math.max(4, rows - 2 - nativeComposerRows - 3), isReady,
-    nativeReading || Boolean(demoOverlay && (demoOverlayHeight ?? 0) >= rows - 2));
-  const visibleMessages = nativeReading && noAltScreen ? messages : nativeHistory.pending;
+    nativeReplayWaiting || nativeReading || Boolean(demoOverlay && (demoOverlayHeight ?? 0) >= rows - 2));
+  const visibleMessages = noAltScreen && !nativeReading && !nativeReplayWaiting ? nativeHistory.pending : messages;
   const latestQuestion = noAltScreen ? [...messages].reverse().find(message =>
     message.type === 'user' && !message.metadata?.sendPending && !message.metadata?.sendFailed) : undefined;
   const nativeRows = noAltScreen ? conversationBlocks(visibleMessages, demoPresentation)
@@ -454,7 +550,7 @@ export const MainLayout: React.FC<MainLayoutProps> = React.memo(({
       : Math.max(5, demoInputHeight) + agentBarHeight + 2 * Number(legacySubAgentItems.length > 0) + demoAboveHeight +
         Math.min(8, Math.max(3, safeHeight - viewportComposerHeight))
     : 0;
-  const selectablePanelOpen = Boolean(demoOverlay || demoCompletion && completionDialog ||
+  const selectablePanelOpen = Boolean((demoOverlay && demoOverlaySelectable) || demoCompletion && completionDialog ||
     demoPresentation && demoWorkOpen && !subAgentDetailId && !todoDetailTodo || agentPickerOpen);
   // The /diff handle must not act underneath a pane that owns the screen; its
   // column keeps its place so opening a picker never shifts the layout.
@@ -557,7 +653,10 @@ export const MainLayout: React.FC<MainLayoutProps> = React.memo(({
               footerOffset={demoPresentation && !coveredHeight ? demoAboveHeight + demoPreludeHeight +
                 sidePanelHeight + 1 + Math.max(0, viewportComposerHeight - composerHeight) : 0}
               keepMouseTracking
+              wheelActive={!paneFocused}
               mouseScrollBottom={coveredHeight ? safeHeight - coveredHeight : undefined}
+              historyBefore={currentManagedAgent.historyBefore}
+              onLoadOlderHistory={nativeReplayWaiting ? undefined : loadOlderHistory}
               activityLabel={demoPresentation && (loading || promptQueue.length > 0) && !interactiveInput
                 ? activeStep === 'tool_execution' ? t('正在执行工具…', 'Executing tools…')
                   : activeStep === 'compaction' ? t('正在压缩上下文…', 'Compacting context…') : t('正在思考…', 'Thinking…')
@@ -566,11 +665,14 @@ export const MainLayout: React.FC<MainLayoutProps> = React.memo(({
               active={!agentPickerOpen && !showSideQuestionPanel && !interactiveInput && !demoOverlay && !demoWorkOpen && !subAgentDetailId && !todoDetailTodo && !demoCompletion && !paneFocused}
               mouseActive={!agentPickerOpen && !showSideQuestionPanel && !demoOverlay && !demoWorkOpen && !subAgentDetailId && !todoDetailTodo && !(demoCompletion && completionDialog) && !paneFocused}
               mouseOverlayRef={completionOverlayRef}
-              composerActive={selectablePanelOpen || isReady && !showSideQuestionPanel && !historyDirectoryOpen && !demoOverlay && !demoWorkOpen && !subAgentDetailId && !todoDetailTodo && !paneFocused}
+              composerActive={!paneFocused && (selectablePanelOpen || isReady && !showSideQuestionPanel && !historyDirectoryOpen && !demoOverlay && !demoWorkOpen && !subAgentDetailId && !todoDetailTodo)}
               onDirectoryChange={setHistoryDirectoryOpen}
               onCtrlC={onCtrlC}
               interruptNotice={interruptNotice}
-              inputTip={agentInputTip ?? inputTip}
+              inputTip={agentInputTip ?? inputTip ?? (noAltScreen && !nativeReading && loadOlderHistory
+                ? nativeReplayNeedsPage ? t('正在恢复近期历史…', 'Restoring recent history…')
+                  : t('Ctrl+T 查看更早的历史', 'Ctrl+T for earlier history')
+                : undefined)}
               externalHoverTip={aboveHoverTip || belowHoverTip}
               composerSelection={selectablePanelOpen ? panelSelection : composerSelection}
             />
@@ -670,6 +772,7 @@ export const MainLayout: React.FC<MainLayoutProps> = React.memo(({
             <Box ref={demoPresentation ? demoInputRef : undefined} flexDirection="column" flexGrow={0} flexShrink={0}>
               <InputPromptWithWrapUseKPC
                 draftKey={viewKey}
+                hashCompletionEnabled={!focusedAgentId}
                 onSubmit={interactiveInput && onSendInteractiveInput
                   ? (value: string) => { onSendInteractiveInput(value); }
                   : sendFromComposer}
@@ -680,6 +783,7 @@ export const MainLayout: React.FC<MainLayoutProps> = React.memo(({
                 onCtrlC={onCtrlC}
                 onFlushQueueAndRun={onFlushQueueAndRun}
                 onCancelPendingQueue={onCancelPendingQueue}
+                submissionPending={submissionPending}
                 disabled={!isReady || connectionUnconfirmed || showSideQuestionPanel || managedAgents.some(item => item.agent_id === focusedAgentId && item.status === 'closed')}
                 preserveLayoutWhenDisabled={connectionUnconfirmed}
                 disabledMessage={
@@ -694,17 +798,18 @@ export const MainLayout: React.FC<MainLayoutProps> = React.memo(({
                 placeholder={interactiveInput
                   ? (interactiveInput.isPassword ? t('请输入密码…', 'Enter password…') : t('请输入内容…', 'Enter input…'))
                   : placeholder}
-                focus={!agentPickerOpen && !showSideQuestionPanel && !historyDirectoryOpen && !paneFocused &&
+                focus={!searchActive && !agentPickerOpen && !showSideQuestionPanel && !historyDirectoryOpen && !paneFocused &&
                   (demoPresentation || !demoOverlay && !demoWorkOpen)}
                 interactionActive={!agentPickerOpen && !demoOverlay && !demoWorkOpen && !subAgentDetailId && !todoDetailTodo && !demoStatusFocus && !paneFocused}
                 onDemoReturnFocus={demoStatusFocus === 'tasks' && !demoOverlay && !demoWorkOpen &&
                   !subAgentDetailId && !todoDetailTodo ? () => setDemoStatusFocus(null) : undefined}
                 onDemoFocusStatus={demoPresentation ? () => managedAgents.some(item => item.parentId)
-                  ? openAgents() : setDemoStatusFocus(demoGoal?.goal ? 'goal'
+                  ? openAgents() : setDemoStatusFocus(showGoalSection ? 'goal'
                   : demoTodos.length ? 'tasks' : legacySubAgentItems.length ? 'agents' : null) : undefined}
                 maxLines={inputMaxLines}
                 onInputRowsChange={noAltScreen ? setNativeDraftRows : undefined}
                 conversationNavigation
+                onConversationSearchKey={routeConversationSearchKey}
                 historyReading={noAltScreen && nativeReading}
                 demoPresentation={demoPresentation}
                 fullStatusBar={fullStatusBar}
@@ -821,7 +926,7 @@ export const MainLayout: React.FC<MainLayoutProps> = React.memo(({
       </Box>}
       {demoOverlay && <Box position="absolute" width={columns} height={safeHeight}
         flexDirection="column" justifyContent="flex-end">
-        <Box ref={setPanelSelectionRoot} height={demoOverlayHeight ?? demoPanelHeight} width={columns} flexDirection="column" backgroundColor={colors.content.surface}
+        <Box ref={demoOverlaySelectable ? setPanelSelectionRoot : undefined} height={demoOverlayHeight ?? demoPanelHeight} width={columns} flexDirection="column" backgroundColor={colors.content.surface}
           overflowY="hidden">{demoOverlay}</Box>
       </Box>}
     </Box>

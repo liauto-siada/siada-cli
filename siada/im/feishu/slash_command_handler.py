@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Optional
 from siada.im.feishu.card_sender import LarkCardSender
 from siada.im.feishu.verbose_config import VerboseConfig
 from siada.im.models import IMMessage
+from siada.services.background_task_state import ActiveSessionError
 
 if TYPE_CHECKING:
     from siada.entrypoint.interaction.lark_controller import LarkController
@@ -232,6 +233,8 @@ class LarkSlashCommandHandler:
         # Intercept /help to only show IM-allowed commands (including skills)
         if cmd_name == "help":
             help_text = self._build_im_help(session)
+            if msg.chat_type == "p2p":
+                help_text += "\n/mode              查看或切换 Agent / 随手记模式。"
             await self._card_sender.send_im(
                 msg.request_id, msg.chat_id, help_text, content_type="text",
             )
@@ -415,9 +418,19 @@ class LarkSlashCommandHandler:
         # correct table (P2P vs group) based on the chat type.
         is_single_chat = msg.chat_type == "p2p"
         running_config = self._controller._build_running_config()
-        session = await self._controller._session_resolver._switch_and_notify(
-            msg, target_session_id, running_config, is_single_chat=is_single_chat,
-        )
+        try:
+            session = await self._controller._session_resolver._switch_and_notify(
+                msg, target_session_id, running_config,
+                is_single_chat=is_single_chat, raise_on_active=True,
+            )
+        except ActiveSessionError:
+            await self._card_sender.send_im(
+                msg.request_id, msg.chat_id,
+                f"⚠️ Session `{target_session_id}` is currently in use by another Siada runtime. "
+                "Continue in the original window or retry after that runtime closes.",
+                content_type="text",
+            )
+            return
         if not session:
             await self._card_sender.send_im(
                 msg.request_id, msg.chat_id,

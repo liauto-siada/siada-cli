@@ -13,6 +13,7 @@ from siada.agent_hub.siada_agent import SiadaAgent
 from siada.foundation.code_agent_context import CodeAgentContext
 from siada.services.file_session import FileSession
 from siada.support.message_classifier import format_native_items_for_display
+from tests.session.baseline.conftest import baseline
 
 
 PAGE = "<browser-context>\nCurrent tab: Example\nURL: https://example.com/guide\nPage content excerpt:\nRead @page-data\n</browser-context>"
@@ -67,7 +68,7 @@ async def test_browser_turn_passes_three_separate_items_to_runner(monkeypatch, t
 
 
 @pytest.mark.asyncio
-async def test_separate_items_reach_real_sdk_and_file_history(monkeypatch, tmp_path):
+async def test_separate_items_reach_real_sdk_and_file_history(monkeypatch, tmp_path, baseline):
     runner, session = make_runner(monkeypatch, tmp_path)
     model = ScriptedModel([[]])
     # Keep the production coding-agent input pipeline and SDK streaming;
@@ -78,8 +79,10 @@ async def test_separate_items_reach_real_sdk_and_file_history(monkeypatch, tmp_p
     monkeypatch.setattr(agent, "get_system_prompt", AsyncMock(return_value="Offline input-boundary fixture."))
     monkeypatch.setattr(agent, "_maybe_prepend_git_snapshot", AsyncMock(side_effect=lambda items, *_args: items))
     monkeypatch.setattr(agent, "_attach_plugin_guardrails", lambda starting_agent: starting_agent)
-    monkeypatch.setattr("siada.agent_hub.siada_agent.SiadaRunHooks", lambda: None)
-    context = CodeAgentContext(root_dir=str(tmp_path), interactive_mode=False)
+    monkeypatch.setattr("siada.agent_hub.siada_agent.SiadaRunHooks", lambda **_: None)
+    sdk_session = baseline.session(session.session_id)
+    sdk_session.state.openai_session = session.openai_session
+    context = CodeAgentContext(session=sdk_session, root_dir=str(tmp_path), interactive_mode=False)
 
     async def run_agent(**kwargs):
         return await agent.run_streamed(kwargs["user_input"], context=context, openai_session=session.openai_session,

@@ -53,8 +53,8 @@ import siada.config.conf_store as conf_store
 from agents import Model
 from agents.tracing.processor_interface import TracingProcessor
 
-from siada.provider import client_factory, fast_llm
-from siada.provider.default.default_provider import DefaultClient, DefaultProvider
+from siada.provider import fast_llm
+from siada.provider.default.default_provider import DefaultProvider
 from siada.services.input_processor import process_input
 from siada.services.model_wrapper import ModelProviderWrapper, ModelWrapper
 
@@ -77,7 +77,7 @@ async def test_native_gemini_fast_model_keeps_pinned_credentials(monkeypatch):
     assert isinstance(model, GeminiModel)
     captured = []
     sentinel = object()
-    def client_for(base_url, api_key):
+    def client_for(base_url, api_key, *, default_headers=None):
         captured.append((base_url, api_key))
         return sentinel
     monkeypatch.setattr(model._transport, "_client_for", client_for)
@@ -183,31 +183,6 @@ def _forbid_private_imports():
         sys.meta_path.remove(finder)
 
 
-@contextlib.asynccontextmanager
-async def _captured_litellm_calls():
-    """Patch the single LiteLLM network entry point and collect its kwargs."""
-    import litellm
-    from litellm.types.utils import Choices, Message
-    from litellm.types.utils import ModelResponse as LitellmModelResponse
-
-    captured: list[dict[str, Any]] = []
-
-    async def fake_acompletion(**kwargs):
-        captured.append(kwargs)
-        return LitellmModelResponse(
-            id="test",
-            choices=[
-                Choices(
-                    message=Message(content="ok", role="assistant"),
-                    finish_reason="stop",
-                )
-            ],
-        )
-
-    with unittest_mock.patch.object(litellm, "acompletion", fake_acompletion):
-        yield captured
-
-
 def _chat_completion(model: str) -> Any:
     """A real ``ChatCompletion`` for the mocked SDK entry point to return."""
     from openai.types.chat import ChatCompletion
@@ -269,10 +244,7 @@ def _endpoint_of(model_or_client: Any) -> str | None:
 async def _wire_kwargs_for(model, model_settings) -> dict[str, Any]:
     """Return the kwargs the model would hand to its network entry point.
 
-    Chat Completions models call the OpenAI SDK (``chat.completions.create``),
-    where the credentials live on the ``AsyncOpenAI`` client built for them; the
-    retained LiteLLM routes still go through ``litellm.acompletion`` and carry
-    ``api_base`` / ``api_key`` in its kwargs.
+    Chat Completions credentials live on the SDK client.
     """
     from agents.models.interface import ModelTracing
     from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
@@ -290,17 +262,11 @@ async def _wire_kwargs_for(model, model_settings) -> dict[str, Any]:
             stream=False,
         )
 
-    if isinstance(model, OpenAIChatCompletionsModel):
-        async with _captured_chat_completion_calls() as recorded:
-            await fetch_response()
-        assert recorded, "chat.completions.create was not called"
-        return recorded[-1][1]
-
-    async with _captured_litellm_calls() as captured:
+    assert isinstance(model, OpenAIChatCompletionsModel)
+    async with _captured_chat_completion_calls() as recorded:
         await fetch_response()
-
-    assert captured, "litellm.acompletion was not called"
-    return captured[-1]
+    assert recorded, "chat.completions.create was not called"
+    return recorded[-1][1]
 
 
 # --------------------------------------------------------------------------- #
@@ -531,31 +497,24 @@ def test_responses_only_model_with_matching_credentials_is_allowed(
 
 
 # --------------------------------------------------------------------------- #
-# DefaultClient / fast_completion precedence
+# Native provider / fast_completion precedence
 # --------------------------------------------------------------------------- #
 @pytest.mark.asyncio
 async def test_default_client_env_fills_only_missing_per_call_kwargs(monkeypatch):
     monkeypatch.setenv("BASE_URL", _MAIN_BASE_URL)
     monkeypatch.setenv("API_KEY", _MAIN_API_KEY)
-    client = DefaultClient()
-
-    async with _captured_litellm_calls() as captured:
-        await client.completion(
-            model="main-model", messages=[{"role": "user", "content": "hi"}]
+    provider = DefaultProvider()
+    try:
+        main = provider.get_model("main-model")
+        override = provider.get_model_with_credentials(
+            "main-model", base_url="https://other.example/v1", api_key="sk-other",
         )
-        await client.completion(
-            model="main-model",
-            messages=[{"role": "user", "content": "hi"}],
-            api_base="https://other.example/v1",
-            api_key="sk-other",
-        )
-
-    # Env fills the gaps…
-    assert captured[0]["api_base"] == _MAIN_BASE_URL
-    assert captured[0]["api_key"] == _MAIN_API_KEY
-    # …but never overwrites explicit per-call kwargs.
-    assert captured[1]["api_base"] == "https://other.example/v1"
-    assert captured[1]["api_key"] == "sk-other"
+        assert _endpoint_of(main) == _MAIN_BASE_URL
+        assert main.api_key == _MAIN_API_KEY
+        assert _endpoint_of(override) == "https://other.example/v1"
+        assert override.api_key == "sk-other"
+    finally:
+        await provider.aclose()
 
 
 @pytest.mark.asyncio
@@ -642,19 +601,18 @@ async def test_fast_completion_override_never_mutates_process_credentials(
 
     monkeypatch.setattr("siada.provider.one_shot.one_shot_completion", completion)
 
-    async with _captured_litellm_calls() as captured:
-        await fast_llm.fast_completion("write a slug")
-        # A main-endpoint request issued straight after the override call: it
-        # must still resolve the environment pair, not the fast one.
-        await DefaultClient().completion(
-            model=fast_model, messages=[{"role": "user", "content": "hi"}]
-        )
+    await fast_llm.fast_completion("write a slug")
+    provider = DefaultProvider()
+    try:
+        main = provider.get_model(fast_model)
+        assert _endpoint_of(main) == _MAIN_BASE_URL
+        assert main.api_key == _MAIN_API_KEY
+    finally:
+        await provider.aclose()
 
     assert fast_calls[0]["model"] == fast_model
     assert fast_calls[0]["api_base"] == _FAST_BASE_URL.rstrip("/")
     assert fast_calls[0]["api_key"] == _FAST_API_KEY
-    assert captured[0]["api_base"] == _MAIN_BASE_URL
-    assert captured[0]["api_key"] == _MAIN_API_KEY
     # No credential env var was created, changed or removed…
     assert _credential_env_snapshot() == before
     # …in particular neither vendor var (both used to be set to the main key
@@ -880,8 +838,8 @@ def test_override_paths_stay_inside_the_public_boundary(temp_user_home, monkeypa
     with _forbid_private_imports() as attempted:
         run_config = fast_llm.build_fast_run_config()
         fast_llm.get_fast_model()
-        client = DefaultClient()
+        client = DefaultProvider()
 
     assert attempted == []
     assert _endpoint_of(run_config.model.wrapped_model) == _FAST_BASE_URL
-    assert isinstance(client, DefaultClient)
+    assert isinstance(client, DefaultProvider)

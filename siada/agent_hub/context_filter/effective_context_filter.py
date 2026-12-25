@@ -21,15 +21,17 @@ from .compaction_threshold import get_compaction_token_threshold, get_compaction
 if TYPE_CHECKING:
     from agents.run import CallModelData, ModelInputData
     from siada.foundation.code_agent_context import CodeAgentContext
+    from siada.services.compaction_event import CompactionEvent
 
 
 async def effective_context_filter(
     data: CallModelData[CodeAgentContext], *, on_basic_compaction: Callable[[BasicCompactionStats], None] | None = None,
+    compaction_event: CompactionEvent | None = None,
 ) -> ModelInputData:
     """Repair and compact authoritative input without falling back to SDK history."""
     model_data = data.model_data
     context = data.context
-    transfer = ApiMessageTransferFilter()
+    transfer = ApiMessageTransferFilter(compaction_event)
     try:
         transfer._resolve_effective_context_window(context)
     except Exception as error:
@@ -64,17 +66,21 @@ async def effective_context_filter(
         )
     # Background memory work owns a detached pre-compaction snapshot, never a
     # handle that could later read the compacted current session file.
-    try:
-        from siada.services.memory.memory_update import get_memory_scheduler
+    # Check the master switch before building the scheduler: the lazy factory
+    # imports the memory stack (including tokenizer dependencies), which must
+    # not run when memory is disabled.
+    if getattr(context, "memory_tools_enabled", True):
+        try:
+            from siada.services.memory.memory_update import get_memory_scheduler
 
-        scheduler = get_memory_scheduler(context.session_id)
-        if scheduler is not None:
-            await scheduler.run(
-                context=context, tokens_count=tokens_count,
-                real_api_messages=copy.deepcopy(model_data.input),
-            )
-    except Exception as error:
-        logger.warning("Pre-compaction memory update failed: %s", error)
+            scheduler = get_memory_scheduler(context.session_id)
+            if scheduler is not None:
+                await scheduler.run(
+                    context=context, tokens_count=tokens_count,
+                    real_api_messages=copy.deepcopy(model_data.input),
+                )
+        except Exception as error:
+            logger.warning("Pre-compaction memory update failed: %s", error)
 
     original = model_data.input
     compacted, instructions, basic_stats = await transfer.compact_with_fallback(

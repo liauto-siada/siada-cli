@@ -6,11 +6,14 @@ import asyncio
 import copy
 import json
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from siada.services.cache_usage import CacheUsage
 from siada.services.session_storage import write_json
 from siada.tools.agent.sub_agent_compaction_filter import InMemorySession
+
+if TYPE_CHECKING:
+    from siada.foundation.code_agent_context import CodeAgentContext
 
 
 class ManagedAgentSession(InMemorySession):
@@ -119,6 +122,48 @@ class ManagedAgentSession(InMemorySession):
 
     async def add_items(self, items: list) -> None:
         await self._mutate(super().add_items, items)
+
+    async def admit_notifications(self, context: CodeAgentContext) -> None:
+        """Move a recursive parent's notifications into its next model input."""
+        pending = context.hook_pending_contexts
+        if not pending:
+            return
+        async with self._operation_lock:
+            notes = pending.copy()
+            start = len(self._items)
+            self._items.extend({"role": "system", "content": note} for note in notes)
+            pending.clear()
+            delivered = [
+                task_id for task_id, record in context.background_tasks.items()
+                if record.get("notification_status") == "pending" and record.get("notification_text") in notes
+            ]
+            for task_id in delivered:
+                context.background_tasks[task_id]["notification_status"] = "delivered"
+
+            def snapshot_notifications() -> None:
+                if self.context_state:
+                    self.context_state["pending_notifications"] = pending.copy()
+                    self.context_state["background_tasks"] = copy.deepcopy(context.background_tasks)
+
+            snapshot_notifications()
+            commit = asyncio.create_task(self.save())
+            cancellation = None
+            try:
+                while not commit.done():
+                    try:
+                        await asyncio.shield(commit)
+                    except asyncio.CancelledError as error:
+                        cancellation = error
+                commit.result()
+            except Exception:
+                del self._items[start:]
+                pending[:0] = notes
+                for task_id in delivered:
+                    context.background_tasks[task_id]["notification_status"] = "pending"
+                snapshot_notifications()
+                raise
+            if cancellation is not None:
+                raise cancellation
 
     async def admit_input(self, admission_id: str, items: list) -> None:
         previous = self.meta.get("admittedRequest")

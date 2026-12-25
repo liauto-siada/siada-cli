@@ -76,13 +76,27 @@ async def test_staging_failure_prevents_turn_execution(monkeypatch):
 async def test_session_start_output_is_staged_and_session_end_is_display_only(monkeypatch):
     policy, session, _, io = make_policy(monkeypatch, {
         "SessionStart": [HookResponse(additional_context="startup")],
-        "SessionEnd": [HookResponse(message="finished")],
+        "SessionEnd": [HookResponse(additional_context="finished")],
     })
     monkeypatch.setattr(policy, "_pause_goal_on_interrupt", Mock())
     await policy.start_session(session)
     await policy.end_session(session, "normal")
     assert session.state.pending_runtime_state["pending_notifications"] == ["startup"]
     assert [call.args[0] for call in io.print_hook.call_args_list] == ["startup", "finished"]
+
+
+@pytest.mark.asyncio
+async def test_on_error_output_is_display_only(monkeypatch):
+    policy, session, _, io = make_policy(monkeypatch, {
+        "OnError": [HookResponse(additional_context="failure notice")],
+    })
+    turn = SimpleNamespace(execute=AsyncMock(side_effect=RuntimeError("synthetic turn failure")))
+
+    with pytest.raises(RuntimeError, match="synthetic turn failure"):
+        await policy.execute(turn, "hello", session)
+
+    assert session.state.pending_runtime_state is None
+    assert [call.args[0] for call in io.print_hook.call_args_list] == ["failure notice"]
 
 
 @pytest.mark.asyncio

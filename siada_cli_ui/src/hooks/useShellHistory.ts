@@ -96,7 +96,13 @@ export function useShellHistory(options: ShellHistoryOptions = {}) {
   const historyFile = opts.historyFile || getDefaultHistoryPath();
   
   const [history, setHistory] = useState<ShellHistoryEntry[]>([]);
-  const [currentIndex, setCurrentIndex] = useState<number>(-1);
+  const [currentIndex, setRenderedIndex] = useState(-1);
+  // Multiple history keys can arrive in one PTY read before React renders.
+  const indexRef = useRef(-1);
+  const setCurrentIndex = useCallback((index: number) => {
+    indexRef.current = index;
+    setRenderedIndex(index);
+  }, []);
   const saveTimeoutRef = useRef<NodeJS.Timeout | undefined>(undefined);
 
   // Load history on mount
@@ -110,7 +116,7 @@ export function useShellHistory(options: ShellHistoryOptions = {}) {
       operation: 'init',
       count: entries.length,
     });
-  }, [historyFile]);
+  }, [historyFile, setCurrentIndex]);
 
   // Save history with debounce
   const scheduleSave = useCallback(() => {
@@ -167,39 +173,28 @@ export function useShellHistory(options: ShellHistoryOptions = {}) {
       operation: 'add',
       command: command.substring(0, 50),
     });
-  }, [history, opts.maxEntries, scheduleSave]);
+  }, [history, opts.maxEntries, scheduleSave, setCurrentIndex]);
 
   /**
    * Navigate history (UP arrow)
    */
   const navigateUp = useCallback((): string | null => {
     if (history.length === 0) return null;
-    
-    const newIndex = currentIndex < history.length - 1 
-      ? currentIndex + 1 
-      : currentIndex;
-    
+
+    const newIndex = Math.min(indexRef.current + 1, history.length - 1);
     setCurrentIndex(newIndex);
-    
-    const entry = history[history.length - 1 - newIndex];
-    return entry ? entry.command : null;
-  }, [history, currentIndex]);
+    return history[history.length - 1 - newIndex]?.command ?? null;
+  }, [history, setCurrentIndex]);
 
   /**
    * Navigate history (DOWN arrow)
    */
   const navigateDown = useCallback((): string | null => {
-    if (currentIndex <= 0) {
-      setCurrentIndex(-1);
-      return ''; // Return empty string to clear input
-    }
-    
-    const newIndex = currentIndex - 1;
+    const newIndex = Math.max(indexRef.current - 1, -1);
     setCurrentIndex(newIndex);
-    
-    const entry = history[history.length - 1 - newIndex];
-    return entry ? entry.command : '';
-  }, [history, currentIndex]);
+    if (newIndex === -1) return '';
+    return history[history.length - 1 - newIndex]?.command ?? '';
+  }, [history, setCurrentIndex]);
 
   /**
    * Search history by text
@@ -235,7 +230,7 @@ export function useShellHistory(options: ShellHistoryOptions = {}) {
         error,
       });
     }
-  }, [historyFile]);
+  }, [historyFile, setCurrentIndex]);
 
   /**
    * Get last N commands
@@ -256,7 +251,7 @@ export function useShellHistory(options: ShellHistoryOptions = {}) {
    */
   const resetIndex = useCallback(() => {
     setCurrentIndex(-1);
-  }, []);
+  }, [setCurrentIndex]);
 
   return {
     history,

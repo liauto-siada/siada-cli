@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Optional
 
 from siada.foundation.logging import logger
+from siada.agent_hub.proactive.instance_lock import is_daemon_command, owns_other_data_directory
 
 
 class DaemonManager:
@@ -25,6 +26,19 @@ class DaemonManager:
         """
         self.daemon_script = daemon_script
 
+    def _find_daemon_matches(self) -> list[tuple[int, int]]:
+        import psutil
+
+        matches: list[tuple[int, int]] = []
+        for proc in psutil.process_iter(['pid', 'ppid', 'cmdline']):
+            try:
+                cmdline = proc.info.get('cmdline')
+                if cmdline and is_daemon_command(cmdline) and not owns_other_data_directory(proc):
+                    matches.append((proc.info['pid'], proc.info.get('ppid') or 0))
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+        return matches
+
     def _find_daemon_process(self) -> Optional[int]:
         """
         Find the daemon process via its command line.
@@ -32,17 +46,18 @@ class DaemonManager:
         Returns:
             The daemon PID, or None if none exists.
         """
-        import psutil
-
         try:
-            for proc in psutil.process_iter(['pid', 'cmdline']):
-                try:
-                    cmdline = proc.info.get('cmdline')
-                    if cmdline and 'siada.agent_hub.proactive' in ' '.join(cmdline):
-                        return proc.info['pid']
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    continue
-            return None
+            matches = self._find_daemon_matches()
+            if not matches:
+                return None
+            # On Windows venvs, Scripts/python.exe is a launcher shim that spawns
+            # the real interpreter as a child with the same cmdline. Prefer the
+            # leaf process (not a parent of another matched daemon process).
+            parent_pids = {ppid for _, ppid in matches}
+            for pid, _ in matches:
+                if pid not in parent_pids:
+                    return pid
+            return matches[0][0]
         except Exception:
             return None
 
@@ -64,7 +79,7 @@ class DaemonManager:
         """
         return self._find_daemon_process()
 
-    def start_daemon(self) -> bool:
+    def start_daemon(self, *, _skip_running_check: bool = False) -> bool:
         """
         Start daemon process in background.
 
@@ -75,7 +90,7 @@ class DaemonManager:
             RuntimeError: If daemon script doesn't exist
         """
         # Check if already running
-        if self.is_running():
+        if not _skip_running_check and self.is_running():
             return False
 
         # Verify daemon script exists
@@ -123,9 +138,11 @@ class DaemonManager:
 
             # Verify process is still running
             if process.poll() is None:
+                self._last_started_pid = process.pid
                 # Process started successfully
                 return True
             else:
+                self._last_started_pid = None
                 return False
 
         except Exception as e:
@@ -145,6 +162,20 @@ class DaemonManager:
         if pid is None:
             return False
 
+        import psutil
+
+        # Track any parent venv launcher shim that shares the daemon cmdline so
+        # callers (e.g. --restart-daemon) do not race its exit after the leaf stops.
+        watched_pids = {pid}
+        try:
+            matches = self._find_daemon_matches()
+            matched_pids = {p for p, _ in matches}
+            for proc_pid, ppid in matches:
+                if proc_pid == pid and ppid in matched_pids:
+                    watched_pids.add(ppid)
+        except Exception:
+            pass
+
         try:
             # Send SIGTERM for graceful shutdown
             try:
@@ -152,18 +183,19 @@ class DaemonManager:
             except (ProcessLookupError, PermissionError, OSError):
                 return False
 
-            # Wait for process to terminate
+            # Wait for process (and any parent venv shim) to terminate.
+            # Note: on Windows, os.kill(pid, 0) raises OSError(WinError 87)
+            # instead of ProcessLookupError when the process is gone; psutil
+            # handles termination checks portably across POSIX and Windows.
             for _ in range(timeout * 10):  # Check every 0.1s
-                try:
-                    os.kill(pid, 0)  # Check if process still exists
-                    time.sleep(0.1)
-                except ProcessLookupError:
-                    # Process terminated
+                if all(not psutil.pid_exists(p) for p in watched_pids):
                     return True
+                time.sleep(0.1)
 
             # Process didn't terminate - force kill
+            force_sig = getattr(signal, "SIGKILL", signal.SIGTERM)
             try:
-                os.kill(pid, signal.SIGKILL)
+                os.kill(pid, force_sig)
             except (ProcessLookupError, PermissionError, OSError):
                 pass
             time.sleep(0.5)
@@ -171,6 +203,30 @@ class DaemonManager:
 
         except Exception:
             return False
+
+    def _resolve_started_leaf_pid(self, started_pid: int) -> Optional[int]:
+        """Resolve the leaf daemon PID from a freshly spawned process without scanning all OS processes."""
+        import psutil
+
+        try:
+            proc = psutil.Process(started_pid)
+            if not proc.is_running():
+                return None
+            # On Windows venvs, Scripts/python.exe is a launcher shim that spawns
+            # the real interpreter as a child with the same daemon cmdline.
+            for child in proc.children():
+                try:
+                    cmdline = child.cmdline()
+                    if cmdline and is_daemon_command(cmdline):
+                        return child.pid
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+            cmdline = proc.cmdline()
+            if cmdline and is_daemon_command(cmdline):
+                return proc.pid
+        except (psutil.NoSuchProcess, psutil.AccessDenied, Exception):
+            return None
+        return None
 
     def ensure_daemon(self) -> tuple[bool, Optional[int]]:
         """
@@ -185,10 +241,22 @@ class DaemonManager:
         if pid is not None:
             return False, pid
 
-        # Start daemon
-        success = self.start_daemon()
+        # Start daemon (skip redundant full-system scan since we just checked)
+        self._last_started_pid = None
+        success = self.start_daemon(_skip_running_check=True)
         if not success:
             return False, None
+
+        started_pid = getattr(self, "_last_started_pid", None)
+        if started_pid is not None:
+            for _ in range(20):  # Wait up to 2 seconds for venv shim child if any
+                leaf = self._resolve_started_leaf_pid(started_pid)
+                if leaf is not None and (sys.platform != "win32" or leaf != started_pid):
+                    return True, leaf
+                time.sleep(0.1)
+            leaf = self._resolve_started_leaf_pid(started_pid)
+            if leaf is not None:
+                return True, leaf
 
         # Wait for process to appear in process list
         for _ in range(50):  # Wait up to 5 seconds

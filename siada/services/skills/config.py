@@ -15,7 +15,8 @@ SKILL_FILENAME = "SKILL.md"
 
 # Field length limits
 MAX_NAME_LENGTH = 64
-MAX_DESCRIPTION_LENGTH = 1024
+# Allow longer descriptions from third-party skills.
+MAX_DESCRIPTION_LENGTH = 2048
 
 # Default directory names
 SKILLS_DIR_NAME = "skills"

@@ -162,83 +162,29 @@ class TestChatCompletionsRegression:
         }
 
     @pytest.mark.asyncio
-    async def test_default_legacy_model_accepts_rewritten_history(self):
-        """The retained DefaultProvider LiteLLM model must get past conversion.
+    @pytest.mark.parametrize("provider", ["li", "default"])
+    async def test_native_claude_accepts_rewritten_history(self, monkeypatch, provider):
+        import json
+        import httpx
+        from siada.provider.one_shot import one_shot_completion
 
-        ``litellm.acompletion`` is patched with a sentinel: reaching it proves
-        the SDK's item->message conversion (the step that used to raise
-        ``UserError``) succeeded for the rewritten history.
-        """
-        from unittest.mock import AsyncMock, patch
+        if provider == "li":
+            from siada.internal.provider.li import siada_client
 
-        import litellm
-        from agents import ModelSettings
-        from agents.models.interface import ModelTracing
-
-        from siada.provider.default.effort_channel import get_default_litellm_model_cls
-
-        model_cls = get_default_litellm_model_cls()
-        model = model_cls(
-            model="kimi-k2-0905-preview",
-            base_url="https://example.invalid",
-            api_key="sk-test",
-        )
-        wrapper = ModelWrapper(model, input_processor=None)
-        rewritten = wrapper._process_input(_history())
-
-        class _SentinelReached(Exception):
-            pass
-
-        with patch.object(
-            litellm, "acompletion", new=AsyncMock(side_effect=_SentinelReached())
-        ):
-            with pytest.raises(_SentinelReached):
-                await model._fetch_response(
-                    system_instructions=None,
-                    input=rewritten,
-                    model_settings=ModelSettings(),
-                    tools=[],
-                    output_schema=None,
-                    handoffs=[],
-                    span=None,
-                    tracing=ModelTracing.DISABLED,
-                    stream=False,
-                )
-
-    @pytest.mark.asyncio
-    async def test_li_provider_chat_model_accepts_rewritten_history(self):
-        """The li provider's own ``_fetch_response`` must get past conversion.
-
-        ``LiModel._fetch_response`` calls ``Converter.items_to_messages``
-        directly on the raw input, so the wrapper rewrite is what protects this
-        path.  ``_client.chat_complete`` is patched with a sentinel: reaching
-        it proves the conversion succeeded.
-        """
-        from unittest.mock import AsyncMock
-
-        from agents import ModelSettings
-        from agents.models.interface import ModelTracing
-
-        from siada.internal.provider.li.li_provider import LiModel
-
-        model = LiModel(model="claude-sonnet-4.6")
-        wrapper = ModelWrapper(model, input_processor=None)
-        rewritten = wrapper._process_input(_history())
-
-        class _SentinelReached(Exception):
-            pass
-
-        model._client.chat_complete = AsyncMock(side_effect=_SentinelReached())
-
-        with pytest.raises(_SentinelReached):
-            await model._fetch_response(
-                system_instructions=None,
-                input=rewritten,
-                model_settings=ModelSettings(),
-                tools=[],
-                output_schema=None,
-                handoffs=[],
-                span=None,
-                tracing=ModelTracing.DISABLED,
-                stream=False,
-            )
+            monkeypatch.setattr(siada_client, "get_base_url_by_model", lambda _: ("https://synthetic.invalid", "anthropic"))
+            monkeypatch.setattr(siada_client, "_build_extra_headers", lambda uid: {"uuid": uid})
+            monkeypatch.setattr(siada_client, "_resolve_external_proxy_override", lambda *_: None)
+        monkeypatch.setenv("BASE_URL", "https://synthetic.invalid")
+        monkeypatch.setenv("API_KEY", "synthetic")
+        async def send(client, request, **kwargs):
+            body = json.loads(request.content)
+            assert any(block["type"] == "tool_use" and block["name"] == "apply_patch"
+                       for message in body["messages"] for block in message["content"])
+            return httpx.Response(200, request=request, json={
+                "id": "msg_synthetic", "type": "message", "role": "assistant", "model": body["model"],
+                "stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}],
+                "usage": {"input_tokens": 10, "output_tokens": 1},
+            })
+        monkeypatch.setattr(httpx.AsyncClient, "send", send)
+        response = await one_shot_completion(_history(), model="claude-sonnet-4-6", provider=provider, stream=False)
+        assert response.output[0].content[0].text == "done"

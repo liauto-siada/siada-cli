@@ -103,6 +103,31 @@ describe('SGR pointer input', () => {
     expect(test.events[3].ctrl).toBe(true);
   });
 
+  it.each(['vscode', 'Apple_Terminal', 'JetBrains-JediTerm'])(
+    'only dispatches paired releases and distinguishes hover from left drag (%s)', program => {
+      vi.stubEnv('TERM_PROGRAM', program);
+      const test = input();
+      const hover = program === 'JetBrains-JediTerm' ? 7 : 39;
+      test.feed('\x1b[<32;2;3M\x1b[<0;2;3m' + // Orphan motion and release.
+        '\x1b[<0;2;3M\x1b[<36;3;3M' + // Real modified drag.
+        `\x1b[<${hover};4;3M` + // Lost release: pointer now reports no button.
+        '\x1b[<36;5;3M\x1b[<0;5;3m' + // Cannot resume the old drag or activate a target.
+        '\x1b[<0;2;3M\x1b[<0;2;3m\x1b[<64;2;3M\x1b[<65;2;3M');
+      expect(test.events.map(({ name, sequence }) => [name, sequence])).toEqual([
+        ['mousemove', '\x1b[<32;2;3M'],
+        ['mouseclick', '\x1b[<0;2;3M'],
+        ['mousemove', '\x1b[<36;3;3M'],
+        ['mousemove', '\x1b[<39;4;3M'],
+        ['mousemove', '\x1b[<36;5;3M'],
+        ['mouseclick', '\x1b[<0;2;3M'],
+        ['mouserelease', '\x1b[<0;2;3m'],
+        ['wheelup', '\x1b[<64;2;3M'],
+        ['wheeldown', '\x1b[<65;2;3M'],
+      ]);
+      expect(test.events[4]).toMatchObject({ shift: true, insertable: false });
+    },
+  );
+
   it('keeps button presses, motion and wheel events distinct and filters releases', () => {
     const test = input();
     test.feed('\x1b[<0;2;3M\x1b[<0;2;3m\x1b[<1;2;3M\x1b[<2;2;3M' +

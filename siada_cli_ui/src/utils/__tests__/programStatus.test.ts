@@ -5,10 +5,10 @@ import {
 
 afterEach(() => vi.useRealTimers());
 
-function harness(mode?: string, tty = true) {
+function harness(mode?: string, tty = true, env: NodeJS.ProcessEnv = {}) {
   const writes: string[] = [];
   const reporter = new TerminalStatusReporter(
-    sequence => writes.push(sequence), { SIADA_PROGRAM_STATUS: mode }, () => tty,
+    sequence => writes.push(sequence), { ...env, SIADA_PROGRAM_STATUS: mode }, () => tty,
   );
   return { reporter, writes, output: () => writes.join('') };
 }
@@ -51,6 +51,24 @@ describe('OSC 7501 encoding', () => {
 });
 
 describe('terminal capability negotiation', () => {
+  it('honors partial capabilities and clears unsupported transitions without switching protocols', () => {
+    const { reporter, output } = harness(undefined, true, { TERM_PROGRAM: 'Orca' });
+    reporter.startProbe();
+    reporter.acceptResponse('7501;?:states=working,blocked:kinds=permission');
+    reporter.acceptDA1();
+    reporter.beginTurn();
+    reporter.report({ state: 'blocked', kind: 'question' });
+    reporter.report({ state: 'blocked', kind: 'permission' });
+    reporter.resumeInput();
+    reporter.finishTurn();
+    reporter.close();
+    expect(reports(output())).toEqual([
+      '?', 'state=working:app=siada', 'state=blocked:app=siada',
+      'state=blocked:kind=permission:app=siada', 'state=working:app=siada', 'state=clear',
+    ]);
+    expect(output()).not.toContain('9999;');
+  });
+
   it('waits for a reply and publishes the latest state with its title in one write', () => {
     const { reporter, writes, output } = harness();
     reporter.setTitle('Review');
@@ -113,6 +131,53 @@ describe('terminal capability negotiation', () => {
 });
 
 describe('agent lifecycle and record ownership', () => {
+  it('keeps progress through activity and input changes and drops it at turn boundaries', () => {
+    const { reporter, output } = harness('1');
+    reporter.startProbe();
+    reporter.beginTurn();
+    reporter.setTodoProgress(1, 3);
+    reporter.setActivity('Thinking');
+    const thinking = output();
+    expect(reports(thinking).at(-1)).toBe('state=working:progress=33:app=siada:msg=VGhpbmtpbmc=');
+    reporter.setActivity('Thinking');
+    expect(output()).toBe(thinking);
+    reporter.report({ state: 'blocked', kind: 'permission' });
+    reporter.setActivity('Writing response');
+    reporter.finishTurn();
+    expect(reports(output()).at(-1)).toBe('state=blocked:kind=permission:progress=33:app=siada');
+    reporter.resumeInput();
+    expect(reports(output()).at(-1)).toBe('state=working:progress=33:app=siada');
+    reporter.setTodoProgress(0, 0);
+    expect(reports(output()).at(-1)).toBe('state=working:app=siada');
+    reporter.setTodoProgress(1, 2);
+    reporter.finishTurn();
+    reporter.setTodoProgress(2, 3);
+    reporter.beginTurn();
+    expect(reports(output()).slice(-2)).toEqual(['state=done:app=siada', 'state=working:app=siada']);
+    reporter.close();
+  });
+
+  it('prioritizes live children, clears cancelled ones and ignores updates after interruption', () => {
+    const { reporter, output } = harness('1');
+    reporter.startProbe();
+    reporter.beginTurn();
+    const live = { id: 'sa_12345678', status: 'running', title: 'Private task' } as const;
+    reporter.setSubAgents([
+      ...Array.from({ length: 40 }, (_, i) => ({ id: `old${i}`, title: 'old', status: 'completed' as const })),
+      live,
+    ]);
+    const children = reports(output()).filter(row => row.includes('id=agents/'));
+    expect(children).toHaveLength(32);
+    expect(children).toContain('state=working:id=agents/sa_12345678:app=siada');
+    reporter.setSubAgents([{ ...live, status: 'cancelled' }]);
+    expect(reports(output())).toContain('state=clear:id=agents/sa_12345678');
+    reporter.interruptTurn();
+    const interrupted = output();
+    reporter.setSubAgents([live]);
+    expect(output()).toBe(interrupted);
+    reporter.close();
+  });
+
   it('preserves error and interrupt outcomes at the final input_ready boundary', () => {
     const { reporter, output } = harness('1');
     reporter.startProbe();
@@ -178,10 +243,31 @@ describe('agent lifecycle and record ownership', () => {
   it('clears children and resets the outcome on session change', () => {
     const { reporter, output } = harness('1');
     reporter.startProbe();
-    reporter.report({ state: 'error' });
+    reporter.beginTurn();
     reporter.setSubAgents([{ id: 'old', title: 'Old', status: 'running' }]);
+    reporter.finishTurn();
     reporter.resetSession();
     expect(reports(output()).slice(-2)).toEqual(['state=clear', 'state=idle:app=siada']);
+    reporter.close();
+  });
+
+  it('retries a failed session clear before publishing new work without replaying old data', () => {
+    const writes: string[] = [];
+    let broken = false;
+    const reporter = new TerminalStatusReporter(sequence => {
+      if (broken) throw Error('EPIPE');
+      writes.push(sequence);
+    }, { SIADA_PROGRAM_STATUS: '1' }, () => true);
+    reporter.startProbe();
+    reporter.beginTurn();
+    reporter.setTodoProgress(1, 2);
+    reporter.setActivity('Thinking');
+    reporter.setSubAgents([{ id: 'old', title: 'Old', status: 'running' }]);
+    broken = true;
+    reporter.resetSession();
+    broken = false;
+    reporter.beginTurn();
+    expect(reports(writes.at(-1)!)).toEqual(['state=clear', 'state=working:app=siada']);
     reporter.close();
   });
 
@@ -197,5 +283,72 @@ describe('agent lifecycle and record ownership', () => {
     reporter.report({ state: 'idle' });
     expect(writes[0]).toContain('state=idle');
     reporter.close();
+  });
+});
+
+describe('direct Orca fallback', () => {
+  const orca = { TERM_PROGRAM: 'Orca' };
+  function frames(output: string) {
+    return [...output.matchAll(/\x1b\]9999;([^\x07]*)\x07/g)].map(match => JSON.parse(match[1]));
+  }
+
+  it.each(['DA1', 'timeout'])('uses one protocol after %s and preserves child timing and outcomes', reason => {
+    vi.useFakeTimers();
+    const { reporter, output } = harness(undefined, true, orca);
+    reporter.startProbe();
+    reporter.beginTurn();
+    if (reason === 'DA1') reporter.acceptDA1();
+    else vi.advanceTimersByTime(1501);
+    reporter.acceptResponse('7501;?');
+    reporter.setActivity('Running tools');
+    reporter.setTodoProgress(1, 4);
+    const child = { id: 'sa_12345678', title: 'private task', status: 'running' } as const;
+    reporter.setSubAgents([child]);
+    const first = frames(output()).at(-1);
+    expect(first).toMatchObject({
+      state: 'working', agentType: 'siada', prompt: '', toolInput: 'Running tools 25%',
+      subagents: [{ id: 'agents/sa_12345678', startedAt: Date.now() }],
+    });
+    vi.advanceTimersByTime(10);
+    reporter.setSubAgents([child]);
+    expect(frames(output()).at(-1)).toEqual(first);
+    reporter.report({ state: 'blocked', kind: 'question', msg: 'private question' });
+    expect(frames(output()).at(-1).state).toBe('waiting');
+    reporter.resumeInput();
+    reporter.finishTurn();
+    expect(frames(output()).at(-1)).toMatchObject({ state: 'working', mainAgent: { state: 'done', outcome: 'success' } });
+    reporter.setSubAgents([]);
+    expect(frames(output()).at(-1).state).toBe('done');
+    reporter.beginTurn();
+    reporter.report({ state: 'blocked', kind: 'auth', msg: 'private credentials' });
+    expect(frames(output()).at(-1).state).toBe('blocked');
+    reporter.interruptTurn();
+    expect(frames(output()).at(-1)).toMatchObject({ state: 'done', interrupted: true, mainAgent: { outcome: 'cancellation' } });
+    reporter.beginTurn();
+    reporter.report({ state: 'error', msg: 'private failure' });
+    reporter.finishTurn();
+    expect(frames(output()).at(-1).mainAgent.outcome).toBe('failure');
+    reporter.resetSession();
+    expect(frames(output()).at(-1).sessionBoundary).toBe(true);
+    reporter.beginTurn();
+    reporter.close();
+    expect(frames(output()).at(-1).sessionBoundary).toBe(true);
+    expect(reports(output())).toEqual(['?']);
+    expect(output()).not.toContain('private');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    [undefined, true, { ...orca, TMUX: 'tmux' }], [undefined, true, { ...orca, STY: 'screen' }],
+    [undefined, true, { ...orca, TERM: 'dumb' }], [undefined, false, orca],
+    ['0', true, orca], ['1', true, orca], [undefined, true, { TERM_PROGRAM: 'Other' }],
+  ] as const)('skips fallback for mode %s, tty %s, env %j', (mode, tty, env) => {
+    const { reporter, output } = harness(mode, tty, env);
+    reporter.startProbe();
+    reporter.acceptDA1();
+    reporter.beginTurn();
+    reporter.close();
+    expect(frames(output())).toEqual([]);
+    expect(output().includes('state=working')).toBe(mode === '1');
   });
 });

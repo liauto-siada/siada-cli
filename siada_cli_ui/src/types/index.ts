@@ -90,10 +90,13 @@ export interface ShellExecution {
   isBinary?: boolean;
 }
 
+import type { SessionRefHint } from './session.js';
+
 export interface PromptQueueItem {
   id: string;
   content: string;
   imagePaths?: string[];
+  sessionRefs?: SessionRefHint[];
   addedAt: string;
 }
 

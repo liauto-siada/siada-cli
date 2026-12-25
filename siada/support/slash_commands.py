@@ -352,6 +352,7 @@ class SlashCommands:
 
     def cmd_compact(self, session, args):
         """Manually compact conversation history to reduce context window usage"""
+        import asyncio
         import threading
 
         # 1. Read the current session's effective history before loading an agent.
@@ -370,10 +371,12 @@ class SlashCommands:
         from contextvars import copy_context
         from uuid import uuid4
         from siada.foundation.log_context import log_scope
+        from siada.services.compaction_event import CompactionEvent
         from siada.services.compaction_recovery import log_recovery_event
         from siada.support.context_usage import publish_context_usage
 
         manual_request = "compact:" + uuid4().hex
+        event = CompactionEvent.for_snapshot(store, snapshot, trigger="manual") if snapshot is not None else None
 
         def recovery_log(stage: str, **fields: Any) -> None:
             with log_scope(session_id=session.session_id, request_id=manual_request):
@@ -389,8 +392,6 @@ class SlashCommands:
         error: list = [None]
 
         def _run_compact():
-            import asyncio
-
             async def _do_compact():
                 nonlocal context
                 from siada.agent_hub.context_filter.api_message_transfer_filter import ApiMessageTransferFilter
@@ -458,13 +459,28 @@ class SlashCommands:
                     )
                     return result, messages
 
+                if event is not None:
+                    event.start(type(strategy).__name__)
                 result, messages = await retry_compaction_on_budget(attempt, context=context, path="manual")
                 return result, messages, current_instructions, instruction_status, agent_tools
 
+            async def _compact_and_close_runtime():
+                from siada.provider.provider_factory import shutdown_provider_runtime
+                from siada.services.agent_control import close_loop_agent_controls
+
+                try:
+                    return await _do_compact()
+                finally:
+                    # A cold resume can bind its root lease on this worker loop.
+                    try:
+                        await close_loop_agent_controls()
+                    finally:
+                        await shutdown_provider_runtime()
+
             try:
                 with log_scope(session_id=session.session_id, request_id=manual_request):
-                    compacted[0] = asyncio.run(_do_compact())
-            except Exception as exc:
+                    compacted[0] = asyncio.run(_compact_and_close_runtime())
+            except (Exception, asyncio.CancelledError) as exc:
                 error[0] = exc
 
         self.io.print_compaction_notice("Compacting context...")
@@ -474,6 +490,8 @@ class SlashCommands:
         t.join()
 
         if error[0]:
+            if event is not None:
+                event.fail(error[0])
             recovery_log(
                 "reconstruction_aborted", status="failed", failed_stage="context_or_reconstruction",
                 error_type=type(error[0]).__name__, action="retain_existing_context", published=False,
@@ -487,6 +505,8 @@ class SlashCommands:
         # (CompactionStrategy.compact(), see compaction_strategy.py) rather
         # than a list-identity guess.
         if not result.compacted:
+            if event is not None:
+                event.finish("skipped", "no_replacement")
             recovery_log("reconstruction_skipped", reason=result.reason or "unspecified_noop")
             self.io.print_compaction_notice(
                 "Nothing to compact (conversation too short or already compact)."
@@ -501,8 +521,13 @@ class SlashCommands:
                 version_before=snapshot["context_version"], restore_generation=snapshot.get("restore_generation", 0),
             )
             try:
-                version = store.replace_context_items_sync(new_messages, expected_version=snapshot["context_version"])
+                if event is not None:
+                    version = event.commit(new_messages)
+                else:
+                    version = store.replace_context_items_sync(new_messages, expected_version=snapshot["context_version"])
             except Exception as exc:
+                if event is not None:
+                    event.fail(exc)
                 recovery_log(
                     "context_commit_aborted", status="failed", error_type=type(exc).__name__,
                     version_before=snapshot["context_version"], publication="unconfirmed",
@@ -593,41 +618,27 @@ class SlashCommands:
         # 不返回任何 SwitchEvent —— controller 不进入下一轮，主对话状态零变更
 
     def _render_btw_answer(self, question: str, answer: str):
-        """渲染 /btw 答案：ACP 模式发通知，终端模式用 rich Panel。"""
-        if hasattr(self.io, "acp_adapter") and self.io.acp_adapter is not None:
-            try:
-                from siada.io.acp.message_builder import ACPMessageBuilder
-                msg = ACPMessageBuilder().build_custom_notification(
-                    method="ui/showSideQuestion",
-                    params={"question": question, "answer": answer},
-                )
-                if (
-                    self.io.acp_adapter.transport
-                    and self.io.acp_adapter.transport.is_connected
-                ):
-                    self.io.acp_adapter.transport.send_sync(msg)
-                    logger.info("[btw] ui/showSideQuestion sent via ACP")
-                    return
-                else:
-                    logger.warning("[btw] ACP transport not connected, fallback to terminal")
-            except Exception as e:
-                logger.warning(f"[btw] ACP notification failed, fallback to terminal: {e}")
-
-        # 终端渲染：黄色 Panel + Markdown
-        try:
-            from rich.panel import Panel
-            from rich.markdown import Markdown
-            self.io.console.print(
-                Panel(
-                    Markdown(answer),
-                    title=f"[bold yellow]/btw[/bold yellow]  {question}",
-                    border_style="yellow",
-                    padding=(1, 2),
-                )
-            )
-        except Exception:
-            # 最后兜底：纯文本
+        """Send the side answer through ACP or write it to a direct terminal."""
+        adapter = getattr(self.io, "acp_adapter", None)
+        if adapter is None and not getattr(self.io, "acp_enabled", False):
             self.io.print_info(f"[/btw] {question}\n\n{answer}")
+            return
+
+        transport = getattr(adapter, "transport", None)
+        if not transport or not transport.is_connected:
+            logger.warning("[btw] ACP transport not connected")
+            return
+
+        try:
+            from siada.io.acp.message_builder import ACPMessageBuilder
+            msg = ACPMessageBuilder().build_custom_notification(
+                method="ui/showSideQuestion",
+                params={"question": question, "answer": answer},
+            )
+            transport.send_sync(msg)
+            logger.info("[btw] ui/showSideQuestion sent via ACP")
+        except Exception as e:
+            logger.warning(f"[btw] ACP notification failed: {e}")
 
     def cmd_status(self, session, args):
         "Show the current status"
@@ -1276,6 +1287,11 @@ class SlashCommands:
             )
             return
 
+        from siada.services.file_session import FileSession
+
+        store = getattr(session, "openai_session", None)
+        if isinstance(store, FileSession):
+            store.save_model_settings(model_name, level, level)
         llm_config.set_reasoning_effort(level)
 
         # Persist to conf.yaml so restarts also pick it up
@@ -1424,10 +1440,10 @@ class SlashCommands:
 
         if not args_stripped:
             # No model name provided - show model selector UI or list
+            models = ModelInfoService.get_selectable_model_names()
             if hasattr(self.io, 'acp_adapter') and self.io.acp_adapter is not None:
                 try:
                     from siada.io.acp.message_builder import ACPMessageBuilder
-                    models = ModelInfoService.get_model_names()
                     current_model = session.siada_config.llm_config.model_name
 
                     message = ACPMessageBuilder().build_custom_notification(
@@ -1444,14 +1460,14 @@ class SlashCommands:
                         logger.info(f"Sent ui/showModelSelector notification to frontend")
                     else:
                         logger.warning("ACP transport not connected, falling back to text mode")
-                        self._print_models_list(session)
+                        self._print_models_list(session, models)
                 except Exception as e:
                     logger.error(f"Failed to send ModelSelector notification: {e}")
                     import traceback
                     logger.error(traceback.format_exc())
-                    self._print_models_list(session)
+                    self._print_models_list(session, models)
             else:
-                self._print_models_list(session)
+                self._print_models_list(session, models)
             return
 
         # Switch to the specified model
@@ -1496,13 +1512,6 @@ class SlashCommands:
                 session.siada_config.llm_config
             )
             session.siada_config.llm_config = new_llm_config
-
-            # Keep the resolved provider available to shared request callbacks.
-            try:
-                from siada.entrypoint import set_current_provider
-                set_current_provider(new_llm_config.provider or "")
-            except Exception:
-                pass
 
             # Reset real API messages to force fresh context with new model
             # This avoids stale context issues when switching models
@@ -1689,10 +1698,9 @@ class SlashCommands:
             if self.verbose:
                 logger.error(f"Failed to persist model to conf.yaml")
 
-    def _print_models_list(self, session):
+    def _print_models_list(self, session, models: list[str]):
         """Print available models list to output"""
         current_model = session.siada_config.llm_config.model_name
-        models = ModelInfoService.get_model_names()
         model_notes = ModelInfoService.get_model_notes()
         lines = [f"Available models (current: {current_model}):"]
         for m in models:
@@ -2146,20 +2154,6 @@ class SlashCommands:
 
         res += "\n"
         return res
-
-    # def cmd_map(self, args):
-    #     "Print out the current repository map"
-    #     repo_map = self.coder.get_repo_map()
-    #     if repo_map:
-    #         self.io.print_info(repo_map)
-    #     else:
-    #         self.io.print_info("No repository map available.")
-
-    # def cmd_map_refresh(self, args):
-    #     "Force a refresh of the repository map"
-    #     repo_map = self.coder.get_repo_map(force_refresh=True)
-    #     if repo_map:
-    #         self.io.print_info("The repo map has been refreshed, use /map to view it.")
 
     # def cmd_multiline_mode(self, args):
     #     "Toggle multiline mode (swaps behavior of Enter and Meta+Enter)"
@@ -2984,10 +2978,6 @@ Write the complete content to the `SIADA.md` file. The output must be well-forma
     def cmd_compare(self, session, args: str):
         "Compare files between working directory and checkpoint"
 
-        from rich.syntax import Syntax
-        from rich.panel import Panel
-        from rich import box
-
         # Parse checkpoint filename from args
         checkpoint_filename = args.strip()
         if not checkpoint_filename:
@@ -3016,76 +3006,16 @@ Write the complete content to the `SIADA.md` file. The output must be well-forma
                 None  # None means compare with working directory
             )
 
-            # Check if pretty output is enabled
-            if self.io.pretty and False:
-                # Pretty output with Rich formatting
-                # Create a header panel
-                header_text = f"[bold cyan]Comparing with checkpoint:[/bold cyan] [yellow]{checkpoint_filename}[/yellow]"
-                header_panel = Panel(
-                    header_text,
-                    box=box.DOUBLE_EDGE,
-                    border_style="bright_blue",
-                    padding=(0, 2)
-                )
-
-                # Use io.console to print Rich components
-                self.io.console.print(header_panel)
-                self.io.console.print()
-
-                # Print the diff hunks with syntax highlighting
-                if diff_hunks.strip():
-                    # Get code theme from running config
-                    code_theme = session.siada_config.running_color_settings.code_theme or "monokai"
-
-                    # Create a diff syntax object with highlighting
-                    syntax = Syntax(
-                        diff_hunks,
-                        "diff",
-                        theme=code_theme,  # Use theme from running config
-                        line_numbers=True,
-                        word_wrap=True,
-                        background_color="default"
-                    )
-
-                    # Wrap the syntax-highlighted diff in a panel
-                    diff_panel = Panel(
-                        syntax,
-                        title="[bold]Differences between checkpoint and working directory[/bold]",
-                        border_style="green",
-                        box=box.ROUNDED,
-                        padding=(1, 2)
-                    )
-
-                    # Use io.console to print the diff panel
-                    self.io.console.print(diff_panel)
-                else:
-                    # No differences found - display a friendly message
-                    no_diff_panel = Panel(
-                        "[green]✓[/green] No differences found between checkpoint and working directory",
-                        border_style="green",
-                        box=box.ROUNDED,
-                        padding=(0, 2)
-                    )
-                    # Use io.console to print the panel
-                    self.io.console.print(no_diff_panel)
+            output_lines = [f"Comparing with checkpoint: {checkpoint_filename}", ""]
+            if diff_hunks.strip():
+                output_lines.extend([
+                    "Differences between checkpoint and working directory:",
+                    "=" * 60,
+                    diff_hunks,
+                ])
             else:
-                # Simple text output for non-pretty mode
-                # Combine all output into a single print_info call to reduce lifecycle events
-                output_lines = [
-                    f"Comparing with checkpoint: {checkpoint_filename}",
-                    ""
-                ]
-                
-                if diff_hunks.strip():
-                    output_lines.extend([
-                        "Differences between checkpoint and working directory:",
-                        "=" * 60,
-                        diff_hunks
-                    ])
-                else:
-                    output_lines.append("No differences found between checkpoint and working directory")
-                
-                self.io.print_info("\n".join(output_lines))
+                output_lines.append("No differences found between checkpoint and working directory")
+            self.io.print_info("\n".join(output_lines))
 
         except Exception as e:
             self.io.print_error(f"Failed to compare with checkpoint: {str(e)}")
@@ -3210,7 +3140,10 @@ Write the complete content to the `SIADA.md` file. The output must be well-forma
             last_signature=last_signature,
         )
 
-    def _manage_session_and_restore(self, session, target_commit_hash, restore_history, checkpoint_data):
+    def _manage_session_and_restore(
+        self, session, target_commit_hash, restore_history, checkpoint_data, *,
+        action="restore", checkpoint_id=None,
+    ):
         """
         Manage OpenAI session clearing and project state restoration with rollback.
 
@@ -3270,11 +3203,16 @@ Write the complete content to the `SIADA.md` file. The output must be well-forma
                     if rollback_hash is not None:
                         git_service.restore_project_from_snapshot(rollback_hash)
 
+                from siada.foundation.context import get_context_var
+                from siada.foundation.log_context import REQUEST_ID
+
                 store.restore_checkpoint_sync(
                     restore_history, restored_context, expected_version=live["context_version"],
                     before_commit=restore_project,
                     rollback_project=rollback_project if not isinstance(git_service, GitService) else None,
                     structured_state=checkpoint_data.data,
+                    history_records=getattr(checkpoint_data, "history_records", None),
+                    action=action, request_id=get_context_var(REQUEST_ID), checkpoint_id=checkpoint_id,
                 )
                 session.task_message_state.reset_message_history([])
                 session.task_message_state.reset_real_messages()
@@ -3290,6 +3228,15 @@ Write the complete content to the `SIADA.md` file. The output must be well-forma
                     session.state.pending_runtime_state = restored_state
                     session.state.pending_goal = goal_storage.load_goal(store.session_folder)
                     session.state.pending_goal_loaded = True
+                if getattr(self.io, "acp_adapter", None) is not None:
+                    from siada.services.session_jsonl import HISTORY_JSONL
+
+                    if store.history_file.name == HISTORY_JSONL:
+                        try:
+                            self._send_session_history_to_ui(session, restore_history)
+                            self._push_current_goal_state_to_ui(session)
+                        except Exception as error:
+                            logger.warning(f"Failed to send restored history to UI: {error}")
                 return True
             except Exception as error:
                 self.io.print_error(f"Failed to restore prepared checkpoint: {error}")
@@ -3407,7 +3354,7 @@ Write the complete content to the `SIADA.md` file. The output must be well-forma
             /resume <index>      - Resume session by index number
             /resume <session_id> - Resume session by ID
         """
-        from siada.services.background_task_state import ActiveSessionError
+        from siada.services.session_storage import SessionStorageError
         from siada.support.resume_service import ResumeService
 
         resume_service = ResumeService(session.siada_config.workspace)
@@ -3499,8 +3446,8 @@ Write the complete content to the `SIADA.md` file. The output must be well-forma
                         siada_config=session.siada_config, session_id=session_data.session_id,
                     )
                 else:
-                    resume_service.restore_to_running_session(session_data, session)
-            except ActiveSessionError as exc:
+                    resume_service.restore_to_running_session(session_data, session, migrate_jsonl=True)
+            except (SessionStorageError, OSError, ValueError) as exc:
                 self.io.print_error(str(exc))
                 return
 
@@ -3513,7 +3460,7 @@ Write the complete content to the `SIADA.md` file. The output must be well-forma
 
     def publish_resume(self, session, session_data, *, live: bool = False) -> None:
         if getattr(self.io, "acp_adapter", None) is not None:
-            self._send_history_to_ui(session_data.items)
+            self._send_session_history_to_ui(session, session_data.items)
         if live:
             from siada.services.siada_runner import SiadaRunner
 
@@ -3635,7 +3582,19 @@ Write the complete content to the `SIADA.md` file. The output must be well-forma
 
         publish_restored_context_usage(session, session_data)
 
-    def _send_history_to_ui(self, items: list):
+    def _send_session_history_to_ui(self, session, items: list) -> None:
+        from siada.services.file_session import FileSession
+        from siada.support.history_display import format_history_snapshot
+
+        store = getattr(getattr(session, "state", None), "openai_session", None)
+        if isinstance(store, FileSession):
+            snapshot = store.read_history_events()
+            if snapshot is not None:
+                self._send_history_to_ui(items, snapshot=format_history_snapshot(*snapshot))
+                return
+        self._send_history_to_ui(items)
+
+    def _send_history_to_ui(self, items: list, *, snapshot: dict | None = None):
         """Send history messages to frontend UI via ui/loadHistory notification.
 
         Uses shared format_native_items_for_display() to convert native items
@@ -3645,16 +3604,16 @@ Write the complete content to the `SIADA.md` file. The output must be well-forma
             from siada.io.acp.message_builder import ACPMessageBuilder
             from siada.support.message_classifier import format_native_items_for_display
 
-            messages = format_native_items_for_display(items)
+            payload = snapshot if snapshot is not None else {"messages": format_native_items_for_display(items)}
             
             batch_notification = ACPMessageBuilder().build_custom_notification(
                 method="ui/loadHistory",
-                params={"messages": messages},
+                params=payload,
             )
 
             if self.io.acp_adapter.transport and self.io.acp_adapter.transport.is_connected:
                 self.io.acp_adapter.transport.send_sync(batch_notification)
-                logger.info(f"Sent {len(messages)} history messages to UI (batch)")
+                logger.info(f"Sent {len(payload['messages'])} history messages to UI (batch)")
                 
         except Exception as e:
             logger.warning(f"Failed to send history to UI: {e}")
@@ -3689,7 +3648,10 @@ Write the complete content to the `SIADA.md` file. The output must be well-forma
                 return
 
             # Manage session and restore project state
-            if not self._manage_session_and_restore(session, previous_commit_hash, restored_history, checkpoint_data):
+            if not self._manage_session_and_restore(
+                session, previous_commit_hash, restored_history, checkpoint_data,
+                action="undo", checkpoint_id=checkpoint_filename,
+            ):
                 return
 
             self.io.print_info(f"Successfully undone checkpoint '{checkpoint_filename}'")
@@ -3725,7 +3687,10 @@ Write the complete content to the `SIADA.md` file. The output must be well-forma
                 return
 
             # Manage session and restore project state
-            if not self._manage_session_and_restore(session, checkpoint_data.last_commit_hash, restored_history, checkpoint_data):
+            if not self._manage_session_and_restore(
+                session, checkpoint_data.last_commit_hash, restored_history, checkpoint_data,
+                checkpoint_id=checkpoint_filename,
+            ):
                 return
 
             self.io.print_info(f"Successfully restored from checkpoint '{checkpoint_filename}'")
@@ -3830,8 +3795,7 @@ Write the complete content to the `SIADA.md` file. The output must be well-forma
                     desc = skill.description
                     if len(desc) > 100:
                         desc = desc[:97] + "..."
-                    self.io.print_info(f"    {desc}")
-                    self.io.print_info("")
+                    output_lines.append(f"    {desc}")
                 else:
                     desc = skill.description
                     if len(desc) > 50:
@@ -3879,9 +3843,9 @@ Write the complete content to the `SIADA.md` file. The output must be well-forma
             # Collect all output
             output_lines = []
             if error_count > 0:
-                output_lines.append(f"✓ Skills reloaded ({skill_count} loaded, {error_count} errors)")
+                output_lines.append(f"Skills reloaded ({skill_count} loaded, {error_count} errors)")
             else:
-                output_lines.append(f"✓ Skills reloaded ({skill_count} loaded)")
+                output_lines.append(f"Skills reloaded ({skill_count} loaded)")
             
             # List skills
             if outcome.skills:

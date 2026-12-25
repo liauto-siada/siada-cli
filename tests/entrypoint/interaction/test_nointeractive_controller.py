@@ -70,7 +70,6 @@ class SyntheticStream:
 
 @pytest.fixture
 def headless(tmp_path, monkeypatch):
-    monkeypatch.setattr(siadahub, "_ensure_litellm_ready", lambda: None)
     monkeypatch.setattr(siadahub, "_ensure_agents_ready", lambda: None)
     monkeypatch.setattr(SiadaRunner, "find_session_context", lambda session: None)
     io = SimpleNamespace(
@@ -351,7 +350,8 @@ def test_blocked_goal_reports_failure_and_nonzero_exit(headless, monkeypatch, fa
     context = SimpleNamespace(goal=goal, goal_max_turns=1)
     monkeypatch.setattr(SiadaRunner, "find_session_context", lambda _: context)
     check = AsyncMock(return_value=GoalVerdict(
-        passed=False, reason="Synthetic checks did not pass",
+        passed=False,
+        reason="A human must grant access" if failure == "no_next_action" else "Synthetic checks did not pass",
         nextAction="" if failure == "no_next_action" else "Fix the synthetic checks",
         systemError=failure == "system_error",
     ))
@@ -383,6 +383,9 @@ def test_blocked_goal_reports_failure_and_nonzero_exit(headless, monkeypatch, fa
     assert any("Goal not achieved" in message and "Finish the synthetic goal" in message for message in messages)
     assert "completed" not in [call.args[-1] for call in ended.call_args_list]
     check.assert_awaited_once()
+    if failure == "no_next_action":
+        assert goal.verification_results[-1]["nextAction"] == ""
+        assert goal.verification_results[-1]["reason"] == "A human must grant access"
 
 
 def test_forced_goal_verifier_error_retries_real_controller_without_more_user_input(headless, monkeypatch):

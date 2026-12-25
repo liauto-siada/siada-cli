@@ -137,19 +137,22 @@ describe('Mermaid horizontal navigation in actual Ink output', () => {
   });
 
   it('keeps chat text selection collapsed when an arrow is clicked', async () => {
+    const columns = 42;
+    const diagramWidth = columns - 1 - 3; // Scrollbar and message indentation.
+    const step = diagramWidth - 4;
     let selection: ReturnType<typeof useApp>['selection'];
     function Probe() { selection = useApp().selection; return null; }
     const view = await mount(<><Probe /><ConversationViewport messages={[{
       id: 'diagram', type: 'agent', author: 'Synthetic', content: fenced,
       timestamp: '2026-01-01T00:00:00Z', metadata: { subtype: 'answer' },
-    }]} width={42} height={30} isCollapsed active presentation /></>);
-    await vi.waitFor(() => expect(view.output()).toContain('1–39'));
+    }]} width={columns} height={30} isCollapsed active presentation /></>, columns);
+    await vi.waitFor(() => expect(view.output()).toContain(`1–${diagramWidth} /`));
     const lines = view.output().split('\n');
     const y = lines.findIndex(line => line.includes('◀') && line.includes('▶'));
     const x = stringWidth(lines[y].slice(0, lines[y].indexOf('▶')));
     expect(isMermaidControlAt(view.stdout, { x, y })).toBe(true);
     await view.click('▶');
-    expect(view.output()).toContain('36–74');
+    expect(view.output()).toContain(`${step + 1}–${step + diagramWidth} /`);
     expect(selection?.isCollapsed).toBe(true);
     view.app.unmount();
     expect(isMermaidControlAt(view.stdout, { x, y })).toBe(false);

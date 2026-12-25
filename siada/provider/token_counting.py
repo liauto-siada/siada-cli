@@ -38,7 +38,7 @@ def project_request_schemas(info: TokenCountingInfo, tools: list, handoffs: list
     elif info.protocol == "responses":
         wire_tools = ResponsesConverter.convert_tools(tools, handoffs, model=model_name or info.model_name).tools
         if info.input_projection == "siada_responses":
-            wire_tools = sanitize_responses_tools_for_openai(wire_tools)
+            wire_tools = sanitize_responses_tools_for_openai(wire_tools, tools)
         wire_output = ResponsesConverter.get_response_format(output_schema)
     else:
         wire_tools = [Converter.tool_to_openai(tool) for tool in tools]
@@ -68,7 +68,9 @@ def estimate_provider_input_tokens(
     if info is not None and info.protocol == "gemini":
         from siada.provider.gemini.counting import estimate_input_tokens
 
-        return estimate_input_tokens(items, tools, diagnostics=diagnostics), "google-genai:litellm-token-counter"
+        raw = estimate_input_tokens(items, tools, diagnostics=diagnostics)
+        source = (diagnostics or {}).get("tokenizer_source", "google-genai")
+        return raw, source
     return None
 
 

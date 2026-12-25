@@ -10,16 +10,19 @@ from openai import AsyncOpenAI
 
 from siada.foundation.constants import LLM_API_POST_TIMEOUT
 from siada.provider.chat_completions import (
-    ChatCompletionsClient,
+    ChatCompletionsClient as SharedChatCompletionsClient,
     RefreshingOpenAIClientMixin,
 )
-from siada.provider.default.coverter import covert_to_litellm_model_name
 from siada.provider.lifecycle import EventLoopOwnership
-from siada.provider.request_config import get_default_credentials, has_request_credentials
 from siada.provider.free_trial import is_free_trial_endpoint
+from siada.provider.request_config import (
+    get_default_credentials,
+    has_request_credentials,
+    merge_default_openai_headers,
+)
 
 
-_LITELLM_ROUTING_PREFIXES = frozenset(
+_CHAT_PREFIXES = frozenset(
     {"openai", "deepseek", "moonshot", "moonshotai", "moonshotai-cn", "minimax"}
 )
 _NATIVE_ONLY_PREFIXES = frozenset(
@@ -27,30 +30,21 @@ _NATIVE_ONLY_PREFIXES = frozenset(
 )
 
 
-class AnonymousTrialOpenAI(ChatCompletionsClient):
-    """Authentication-free SDK client, created only for the exact trial endpoint."""
-
-    def _validate_headers(self, headers, custom_headers) -> None:
-        return
-
-
 def get_default_chat_wire_model(model_name: str, base_url: str | None) -> str:
     """Resolve a configured/default model name to the endpoint's model ID."""
     if is_free_trial_endpoint(base_url):
         return model_name
-    converted = covert_to_litellm_model_name(model_name)
+    converted = model_name
+    if model_name.startswith("deepseek-"):
+        alias = {"deepseek-v3.1": "deepseek-chat-v3.1", "deepseek-v3-0324": "deepseek-chat-v3-0324"}
+        converted = "deepseek/" + alias.get(model_name, model_name)
+    elif model_name.startswith("kimi-"):
+        converted = "moonshot/" + model_name
 
     if "openrouter.ai" in (base_url or ""):
-        if converted.startswith("openrouter/"):
-            converted = converted.removeprefix("openrouter/")
-        return converted
-
+        return converted.removeprefix("openrouter/")
     if converted.startswith("openrouter/"):
-        raise ValueError(
-            "An openrouter/ model requires BASE_URL to point to an OpenRouter "
-            "OpenAI-compatible Chat Completions endpoint."
-        )
-
+        raise ValueError("An openrouter/ model requires BASE_URL to point to OpenRouter.")
     if converted.startswith("openai/responses/") or converted.startswith("responses/"):
         raise ValueError(
             f"Model {model_name!r} is configured for the Responses protocol and "
@@ -64,7 +58,7 @@ def get_default_chat_wire_model(model_name: str, base_url: str | None) -> str:
             "not supported by the default Chat Completions transport. Configure "
             "an OpenAI-compatible Chat Completions endpoint/model instead."
         )
-    if separator and prefix in _LITELLM_ROUTING_PREFIXES:
+    if separator and prefix in _CHAT_PREFIXES:
         if prefix != "openai" and not base_url:
             raise ValueError(
                 f"BASE_URL is required for the {prefix!r} model route. Configure an "
@@ -73,12 +67,28 @@ def get_default_chat_wire_model(model_name: str, base_url: str | None) -> str:
         return model_id
     if separator:
         raise ValueError(
-            f"Model {model_name!r} uses the {prefix!r} LiteLLM routing namespace, "
-            "which is not sufficient to identify an OpenAI Chat Completions "
-            "wire model. Configure a Chat-compatible model ID (or use OpenRouter "
-            "with its matching BASE_URL)."
+            f"Unsupported model namespace {prefix!r} for {model_name!r}. Configure a Chat-compatible model ID."
         )
     return converted
+
+
+class ChatCompletionsClient(SharedChatCompletionsClient):
+    """Apply default-provider request headers, including on SDK-created copies."""
+
+    async def post(self, path: str, *, body: object | None = None, **kwargs: Any) -> Any:
+        if path == "/chat/completions":
+            options = kwargs.get("options") or {}
+            headers = merge_default_openai_headers(self, options.get("headers"))
+            if headers is not None:
+                kwargs["options"] = {**options, "headers": headers}
+        return await super().post(path, body=body, **kwargs)
+
+
+class AnonymousTrialOpenAI(ChatCompletionsClient):
+    """Authentication-free SDK client, created only for the exact trial endpoint."""
+
+    def _validate_headers(self, headers, custom_headers) -> None:
+        return
 
 
 class DefaultOpenAIChatCompletionsModel(
@@ -110,7 +120,7 @@ class DefaultOpenAIChatCompletionsModel(
 
 
 class DefaultChatClientFactory:
-    """Reuse default-provider clients until BASE_URL/API_KEY changes."""
+    """Reuse default-provider clients by endpoint and credentials."""
 
     def __init__(self, base_url: str | None = None, api_key: str | None = None) -> None:
         # Explicit configuration is immutable for the lifetime of this factory.
@@ -123,6 +133,18 @@ class DefaultChatClientFactory:
         self._lock = threading.Lock()
         self._loop_ownership = EventLoopOwnership()
         self._closed = False
+
+    @staticmethod
+    def _new_client(*, api_key: str, base_url: str | None) -> AsyncOpenAI:
+        anonymous = is_free_trial_endpoint(base_url) and not api_key
+        client_type = AnonymousTrialOpenAI if anonymous else ChatCompletionsClient
+        return client_type(
+            api_key=api_key,
+            base_url=base_url,
+            timeout=LLM_API_POST_TIMEOUT,
+            max_retries=0,
+            **({"_enforce_credentials": False, "admin_api_key": ""} if anonymous else {}),
+        )
 
     def get_client(self) -> AsyncOpenAI:
         if self._pinned_api_key is not None:
@@ -137,11 +159,6 @@ class DefaultChatClientFactory:
             )
 
         key = (base_url, api_key)
-        anonymous_options = (
-            {"_enforce_credentials": False, "admin_api_key": ""}
-            if is_free_trial_endpoint(base_url) and not api_key else {}
-        )
-        client_type = AnonymousTrialOpenAI if anonymous_options else ChatCompletionsClient
         with self._lock:
             if self._closed:
                 raise RuntimeError("DefaultChatClientFactory is closed")
@@ -149,25 +166,13 @@ class DefaultChatClientFactory:
             if self._pinned_api_key is None and has_request_credentials():
                 client = self._request_clients.get(key)
                 if client is None:
-                    client = client_type(
-                        api_key=api_key or "",
-                        base_url=base_url,
-                        timeout=LLM_API_POST_TIMEOUT,
-                        max_retries=0,
-                        **anonymous_options,
-                    )
+                    client = self._new_client(api_key=api_key, base_url=base_url)
                     self._request_clients[key] = client
                 return client
             if self._client is None or self._client_key != key:
                 if self._client is not None:
                     self._retired_clients.append(self._client)
-                self._client = client_type(
-                    api_key=api_key or "",
-                    base_url=base_url,
-                    timeout=LLM_API_POST_TIMEOUT,
-                    max_retries=0,
-                    **anonymous_options,
-                )
+                self._client = self._new_client(api_key=api_key, base_url=base_url)
                 self._client_key = key
             return self._client
 

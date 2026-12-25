@@ -175,6 +175,17 @@ def test_reasoning_item_drops_stray_content_array():
     assert item["summary"][0]["text"] == "thinking"
 
 
+def test_claude_reasoning_is_not_replayed_as_openai_store_state():
+    openai = _reasoning("rs_openai", extra={"encrypted_content": "openai-state"})
+    legacy = _reasoning("old", extra={"provider_data": {"model": "claude-sonnet-4-6"},
+                                     "encrypted_content": "claude-signature"})
+    redacted = _reasoning("new", extra={"provider_data": {"thinking_blocks": [
+        {"type": "redacted_thinking", "data": "opaque"},
+    ]}})
+    message = {"role": "assistant", "content": "Finished"}
+    assert sanitize_input_reasoning_items([legacy, redacted, message, openai]) == [message, openai]
+
+
 def test_non_empty_summary_is_not_overwritten():
     (item,) = sanitize_input_reasoning_items(
         [_reasoning(summary=[{"type": "summary_text", "text": "real summary"}])]

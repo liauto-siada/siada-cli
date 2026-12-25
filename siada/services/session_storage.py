@@ -150,6 +150,7 @@ def _recover_project(folder: Path, project: dict, before: dict) -> None:
 
 STORAGE_FILES = (
     "api_history.json", "api_message.json", "api_messages.json",
+    "api_history.jsonl", "api_message.jsonl",
     "metadata.json", "signature.json", "inject_info.json",
     "runtime_state.json", "goal.json",
 )

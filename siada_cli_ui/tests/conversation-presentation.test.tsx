@@ -501,6 +501,35 @@ describe('conversation summaries and detail surfaces', () => {
     } finally { test.close(); }
   });
 
+  it.each([
+    ['Skills (1):\n  alpha [USER] - Alpha description', 'Skills (1):', '  alpha [USER] - Alpha description'],
+    ['Skills (1):\n  alpha [USER]\n    Path: /skills/alpha/SKILL.md', 'Skills (1):', '    Path: /skills/alpha/SKILL.md'],
+    ['No skills found.\n\nTips:\n- Create a skill.', 'No skills found.', 'Tips:'],
+    ['Skills reloaded (1 loaded, 1 errors)\n  alpha [USER]\nErrors:\n  Invalid frontmatter',
+      'Skills reloaded (1 loaded, 1 errors)', '  Invalid frontmatter'],
+    ['✓ Skills reloaded (1 loaded)\n  alpha [USER]', 'Skills reloaded (1 loaded)', '  alpha [USER]'],
+  ])('renders skill output as plain command results (%s)', async (content, heading, detail) => {
+    const test = harness([message('skill-output', content, 'tool_use')], 80, true);
+    try {
+      await pause();
+      expect(test.frame).toContain(`● ${heading}`);
+      expect(test.frame.split(heading)).toHaveLength(2);
+      expect(test.frame).toContain(detail);
+      expect(test.frame).not.toMatch(/Todo List|[╭╮╰╯│]/);
+    } finally { test.close(); }
+  });
+
+  it('keeps skill output separate from adjacent tool groups', () => {
+    const blocks = conversationBlocks([
+      command('before', 'pwd'),
+      message('skill-output', '✓ Skills reloaded (1 loaded)\n  alpha [USER]', 'tool_use'),
+      command('after', 'echo done'),
+    ], true);
+
+    expect(blocks.map(block => block.id)).toEqual(['before', 'skill-output', 'after']);
+    expect(blocks.every(block => !block.toolTree)).toBe(true);
+  });
+
   it('keeps intermediate plan snapshots out of the conversation until completion', async () => {
     const test = harness([
       message('read', 'Read the file `src/example.ts`', 'tool_use'),
@@ -566,13 +595,17 @@ describe('conversation summaries and detail surfaces', () => {
     } finally { test.close(); }
   });
 
-  it('uses the full row for a grouped command without timeout metadata at narrow width', async () => {
+  it('folds and expands a grouped command without timeout metadata at 40 columns', async () => {
     const test = harness([command('run', 'find prototypes -type f | head -50'),
       message('read', 'Read the file `src/example.ts`', 'tool_use')], 40, true);
     try {
       await pause();
       const line = test.frame.split('\n').find(row => row.includes('find prototypes'));
-      expect(line).toContain('find prototypes -type f | head -50');
+      expect(line).toContain('├─ find prototypes -type f | head… ›');
+      expect(test.frame.split('\n').every(row => stringWidth(row) < 40)).toBe(true);
+      expect(test.frame).not.toContain('timeout:60s');
+      await test.click('find prototypes');
+      expect(test.frame).toMatch(/find prototypes -type f \| head *⌄ *\n +-50/);
       expect(test.frame.split('\n').every(row => stringWidth(row) < 40)).toBe(true);
       expect(test.frame).not.toContain('timeout:60s');
     } finally { test.close(); }
@@ -609,26 +642,26 @@ describe('conversation summaries and detail surfaces', () => {
     const messages = grouped ? [command('run', body), message('read', 'Read the file `src/example.ts`', 'tool_use')]
       : [command('run', body)];
     const test = harness(messages, 48, true);
+    const unfoldedFrame = () => test.frame.replace(/ *\n */g, '');
+    const trailingPath = 'src/components/Chat/ConversationViewport.tsx';
     try {
       await pause();
       const preview = test.frame.split('\n').find(row => row.includes('git status'));
       if (!grouped) expect(preview).toContain('● Run git status');
       expect(preview).toContain('›');
       expect(preview).not.toContain('timeout:60s');
-      expect(test.frame).not.toContain('ConversationViewport.tsx');
+      expect(unfoldedFrame()).not.toContain(trailingPath);
       expect(test.frame.split('\n').every(row => stringWidth(row) < 48)).toBe(true);
       await test.click('git status');
-      // The heading shows the opening command line once; soft wrapping may
-      // split the long trailing path, so assert on the path components.
       expect(test.frame).toContain('git status --short');
-      expect(test.frame).toContain('src/components/Chat/Message.tsx');
-      expect(test.frame).toContain('ConversationViewport');
+      expect(unfoldedFrame()).toContain('src/components/Chat/Message.tsx');
+      expect(unfoldedFrame()).toContain(trailingPath);
       expect(test.frame.match(/git status --short/g)).toHaveLength(1);
       expect(test.frame).not.toContain('timeout:60s');
       expect(test.frame.split('\n').find(row => row.includes('git status'))).toContain('⌄');
       if (!grouped) expect(test.frame.split('\n').find(row => row.includes('git status'))).toContain('● Run git status');
       await test.click('git status');
-      expect(test.frame).not.toContain('src/components/Chat/ConversationViewport');
+      expect(unfoldedFrame()).not.toContain(trailingPath);
       expect(test.frame).toContain('INPUT DRAFT');
     } finally { test.close(); }
   });

@@ -9,8 +9,11 @@ import asyncio
 import copy
 import inspect
 import uuid
-from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from contextlib import contextmanager
+from contextvars import ContextVar, copy_context
+from dataclasses import dataclass, replace
+from functools import partial
+from typing import TYPE_CHECKING, Any, Iterator
 
 from agents import Agent, Model, RunConfig
 from agents.memory.session import SessionABC
@@ -18,6 +21,7 @@ from agents.models.fake_id import FAKE_RESPONSES_ID
 
 from siada.foundation.logging import logger
 from siada.provider.token_counting import TokenCountingInfo, provider_token_counting_info, token_counting_info_from_model
+from siada.services.compaction_event import CompactionEvent, wait_for_compaction_write
 from siada.services.file_session import FileSession
 from siada.services.model_wrapper import ModelProviderWrapper, ModelWrapper
 from siada.services.response_throughput import ResponseTimingSample
@@ -42,6 +46,28 @@ def _native_item(item: dict) -> dict:
     return result
 
 
+@dataclass
+class _EffectiveRunCapture:
+    storage: FileSession
+    bridge: EffectiveContextSession | None = None
+
+
+_effective_run_capture: ContextVar[_EffectiveRunCapture | None] = ContextVar(
+    "effective_run_capture", default=None,
+)
+
+
+@contextmanager
+def capture_effective_run(storage: FileSession) -> Iterator[_EffectiveRunCapture]:
+    """Expose the root attempt's bridge to the caller that owns stream recovery."""
+    capture = _EffectiveRunCapture(storage)
+    token = _effective_run_capture.set(capture)
+    try:
+        yield capture
+    finally:
+        _effective_run_capture.reset(token)
+
+
 async def configure_effective_run(storage, config: RunConfig, *, agent: Agent):
     """Install the default bridge, rebuilding legacy history when needed."""
     if not isinstance(storage, FileSession):
@@ -53,6 +79,9 @@ async def configure_effective_run(storage, config: RunConfig, *, agent: Agent):
     if not storage.has_prepared_context:
         await storage.migrate_legacy_context(allow_history_only=True)
     bridge = EffectiveContextSession(storage)
+    capture = _effective_run_capture.get()
+    if capture is not None and capture.storage is storage and capture.bridge is None:
+        capture.bridge = bridge
     return bridge, bridge.configure_run(config, agent=agent)
 
 
@@ -68,6 +97,7 @@ class EffectiveContextSession(SessionABC):
         if not isinstance(self.admission_id, str) or not self.admission_id:
             raise ValueError("Admission ID must be a nonempty string")
         self._input: list[dict] | None = None
+        self._input_message_ids: list[str] = []
         self._input_save_pending = False
         self._batch_index = 0
         self._request_input: list[dict] | None = None
@@ -90,16 +120,25 @@ class EffectiveContextSession(SessionABC):
         self._restore_generation: int | None = None
         self._response_index = 0
         self._pending_response: tuple[Any, RequestTokenBaseline | None, list[dict]] | None = None
+        self._ui_history_write: asyncio.Future[None] | None = None
         self._response_timing: tuple[str | None, ResponseTimingSample] | None = None
         self._throughput_run: Any = None
 
     def observe_response_timing(self, response_id: str | None, tokens: int | None,
-                                request_seconds: float | None, ttft_seconds: float | None = None) -> None:
-        """Stage model request timing only; response persistence owns sample admission."""
+                                request_seconds: float | None, ttft_seconds: float | None = None,
+                                generation_seconds: float | None = None) -> None:
+        """Stage model request timing only; response persistence owns sample admission.
+
+        ``ttft_seconds`` is the first user-visible output. ``generation_seconds``
+        is the first output-bearing event (including a reasoning item start) and
+        starts the decode interval, so the two can differ for reasoning models.
+        """
         self._response_timing = None
         run = self._throughput_run
         if run is not None and run.is_current():
-            sample = ResponseTimingSample.from_observation(tokens, request_seconds, ttft_seconds)
+            sample = ResponseTimingSample.from_observation(
+                tokens, request_seconds, ttft_seconds, generation_seconds,
+            )
             if sample is not None:
                 self._response_timing = (response_id, sample)
 
@@ -176,7 +215,8 @@ class EffectiveContextSession(SessionABC):
         )
 
     async def response_received(self, response: Any) -> None:
-        """Stage response metadata after usage commits, before SDK message saves."""
+        """Schedule visible messages for persistence alongside tool execution."""
+        await self.flush_ui_history()
         self._log_response_budget(response)
         timing = self._response_timing
         self._response_timing = None
@@ -185,9 +225,21 @@ class EffectiveContextSession(SessionABC):
             if wire_id == getattr(response, "response_id", None):
                 response._siada_output_sample = sample
                 response._siada_output_sample_owner = self._throughput_run
+        response_items = [_native_item(item) for item in response.to_input_items()]
+        messages = [
+            item for item in response_items
+            if item.get("role") == "assistant"
+            and item.get("type", "message") == "message"
+            and item.get("content")
+        ]
+        if messages:
+            self._ui_history_write = asyncio.get_running_loop().run_in_executor(
+                None, copy_context().run, self._write_ui_history,
+                messages, self.request_identity, self._restore_generation or 0,
+            )
         self._pending_response = (
             response, self.token_baseline_from_response(response),
-            [_native_item(item) for item in response.to_input_items()],
+            response_items,
         )
         logger.debug(
             "[CTX-BUILD][anchor] session=%s request=%s stage=response_staged "
@@ -200,6 +252,35 @@ class EffectiveContextSession(SessionABC):
         # durable, so confirm that boundary while retaining reported total usage.
         if not self._pending_response[2]:
             await self.add_items([])
+
+    def _write_ui_history(self, messages: list[dict], request_identity: str, restore_generation: int) -> None:
+        try:
+            self.storage.stage_assistant_messages_sync(
+                messages, request_identity=request_identity, expected_restore_generation=restore_generation,
+            )
+        except Exception:
+            # The SDK's authoritative save can still persist the response.
+            logger.warning(
+                "Early UI history write failed for session %s, request %s",
+                self.session_id, request_identity, exc_info=True,
+            )
+
+    async def flush_ui_history(self) -> None:
+        """Wait for the submitted write before formal admission or turn cleanup."""
+        write = self._ui_history_write
+        if write is None:
+            return
+        cancellation = None
+        while not write.done():
+            try:
+                await asyncio.shield(write)
+            except asyncio.CancelledError as error:
+                cancellation = error
+        if self._ui_history_write is write:
+            self._ui_history_write = None
+        write.result()
+        if cancellation is not None:
+            raise cancellation
 
     def _durable_response_baseline(self, snapshot: dict) -> RequestTokenBaseline | None:
         """Use the actual persisted prefix, excluding tool results and later input."""
@@ -253,9 +334,18 @@ class EffectiveContextSession(SessionABC):
         if self._input is not None and self._input != native:
             raise SessionStorageError("An effective-context bridge cannot be reused for different input")
         await self.get_items()
+        self._input_message_ids = [f"{self.admission_id}:input:{index}" for index in range(len(native))]
+        from siada.services.session_jsonl import input_submission
+
+        submission = input_submission.get()
+        submission_id = (
+            submission[1] if submission and submission[0] is self.storage
+            and len(native) == 1 and native[0].get("role") == "user" else None
+        )
         await self.storage.append_context_items(
-            native, message_ids=[f"{self.admission_id}:input:{index}" for index in range(len(native))],
+            native, message_ids=self._input_message_ids,
             expected_restore_generation=self._restore_generation,
+            submission_id=submission_id,
         )
         self._input = native
         self._input_save_pending = bool(native)
@@ -263,8 +353,21 @@ class EffectiveContextSession(SessionABC):
         # compaction. The SDK still identifies the new-input persistence subset.
         return await self.get_items()
 
+    async def input_was_committed(self) -> bool:
+        """Check this attempt's durable input receipts, including compacted input."""
+        if self._restore_generation is None:
+            return False
+        snapshot = await self.storage.get_context_snapshot()
+        self._check_restore_generation(snapshot)
+        receipts = snapshot.get("message_receipts", {})
+        committed_count = sum(identity in receipts for identity in self._input_message_ids)
+        if committed_count and committed_count != len(self._input_message_ids):
+            raise SessionStorageError("SDK input admission receipts are incomplete")
+        return committed_count > 0
+
     async def add_items(self, items: list) -> None:
         """Accept SDK saves, suppressing only this run's already admitted input."""
+        await self.flush_ui_history()
         await self.get_items()
         native = [_native_item(item) for item in items]
         consumed_input = False
@@ -300,6 +403,7 @@ class EffectiveContextSession(SessionABC):
                 with self.storage._mutation():
                     added = self.storage.append_context_items_sync(
                         native, message_ids=identities, expected_restore_generation=self._restore_generation,
+                        ui_response_identity=request if native else None,
                     )
                     snapshot = self.storage.get_context_snapshot_sync()
                     self._check_restore_generation(snapshot)
@@ -599,10 +703,25 @@ class EffectiveContextSession(SessionABC):
                 nonlocal basic_stats
                 basic_stats = stats
 
+            compaction_event = None
             if original_filter is effective_context_filter:
-                model_data = await effective_context_filter(
-                    replace(data, model_data=model_data), on_basic_compaction=record_basic_compaction,
-                )
+                if getattr(data.context, "auto_compact", False):
+                    compaction_event = CompactionEvent.for_snapshot(self.storage, snapshot, trigger="automatic")
+                try:
+                    model_data = await effective_context_filter(
+                        replace(data, model_data=model_data), on_basic_compaction=record_basic_compaction,
+                        **({"compaction_event": compaction_event} if compaction_event is not None else {}),
+                    )
+                    if (compaction_event is not None and compaction_event.strategy is not None
+                            and not compaction_event.prepared):
+                        reason = compaction_event.failure_reason
+                        await wait_for_compaction_write(partial(
+                            compaction_event.finish, "failed" if reason else "skipped", reason or "no_replacement",
+                        ))
+                except BaseException as error:
+                    if compaction_event is not None and compaction_event.strategy is not None:
+                        await wait_for_compaction_write(partial(compaction_event.fail, error))
+                    raise
             elif original_filter is not None:
                 filtered = original_filter(replace(data, model_data=model_data))
                 model_data = await filtered if inspect.isawaitable(filtered) else filtered
@@ -615,10 +734,15 @@ class EffectiveContextSession(SessionABC):
                     restore_generation=snapshot.get("restore_generation", 0), output_items=len(model_data.input),
                 )
             try:
-                version = await self.storage.replace_context_items(
-                    model_data.input, expected_version=snapshot["context_version"],
-                )
+                if compaction_event is not None and compaction_event.prepared:
+                    version = await wait_for_compaction_write(partial(compaction_event.commit, model_data.input))
+                else:
+                    version = await self.storage.replace_context_items(
+                        model_data.input, expected_version=snapshot["context_version"],
+                    )
             except BaseException as error:
+                if compaction_event is not None and compaction_event.prepared:
+                    await wait_for_compaction_write(partial(compaction_event.fail, error))
                 if changed:
                     log_recovery_event(
                         data.context, "context_commit_aborted",
@@ -635,6 +759,12 @@ class EffectiveContextSession(SessionABC):
                 )
                 if basic_stats is not None:
                     basic_stats.notify_committed(data.context, path="automatic")
+                elif compaction_event is not None and compaction_event.prepared:
+                    from siada.agent_hub.context_filter.api_message_transfer_filter import ApiMessageTransferFilter
+
+                    ApiMessageTransferFilter.notify_compaction_committed(
+                        data.context, input_items, len(model_data.input),
+                    )
             self._request_input = [_native_item(item) for item in model_data.input]
             self._request_agent = data.agent
             self._request_instructions = model_data.instructions
@@ -649,16 +779,18 @@ class EffectiveContextSession(SessionABC):
                     instructions=model_data.instructions, tools=getattr(data.agent, "tools", None),
                 )
             logger.info(
-                "[effective-context][request] session=%s mode=prepared source=api_message.json "
+                "[effective-context][request] session=%s mode=prepared source=%s "
                 "admission_id=%s request_index=%d version_before=%d version=%d input_items=%d items=%d "
                 "stage=filter_committed",
-                self.session_id, self.admission_id, self._response_index,
+                self.session_id, self.storage.context_file.name, self.admission_id, self._response_index,
                 snapshot["context_version"], version, input_items, len(self._request_input),
             )
             return model_data
 
         model_provider = config.model_provider
         if isinstance(selected_model, Model):
+            # A nested ModelWrapper forwards this callback to the wrapper that
+            # owns retry and stream buffering, so timing sees raw attempt events.
             selected_model = ModelWrapper(
                 selected_model, before_request=self.finalize_request_input, verify_model=self.verify_request_model,
                 response_timing=self.observe_response_timing,

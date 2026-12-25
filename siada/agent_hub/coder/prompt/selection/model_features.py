@@ -3,19 +3,22 @@
 import re
 from typing import Optional
 
-from siada.models.model_base_config import is_glm_5_2_or_newer
+from siada.models.model_base_config import get_gpt_model_version, is_glm_5_2_or_newer
 from siada.services.skills.models import SkillUsageProfile
 
 
-_GPT_MAIN_VERSION_PATTERN = re.compile(r"(?:^|[^a-z0-9])gpt[-_]?([0-9]+)(?:[^0-9]|$)")
-
-
 def _gpt_main_version(model_name: Optional[str]) -> int | None:
-    """Extract a numbered GPT generation from a provider-qualified name."""
-    if not model_name:
-        return None
-    match = _GPT_MAIN_VERSION_PATTERN.search(str(model_name).lower())
-    return int(match.group(1)) if match else None
+    version = get_gpt_model_version(model_name)
+    return version[0] if version is not None else None
+
+
+def is_gpt63_or_newer_model(model_name: str | None) -> bool:
+    version = get_gpt_model_version(model_name)
+    return version is not None and version >= (6, 3)
+
+
+def uses_gpt63_template(model_name: str | None) -> bool:
+    return is_gpt63_or_newer_model(model_name)
 
 
 def is_gpt5_model(model_name: str) -> bool:
@@ -43,7 +46,7 @@ def is_gpt6_model(model_name: Optional[str]) -> bool:
 
 
 def is_gpt6_or_newer_model(model_name: Optional[str]) -> bool:
-    """Identify GPT-6+ generations and the Astra alias for delegation policy."""
+    """Identify GPT-6+ generations and the unnumbered Astra alias."""
     version = _gpt_main_version(model_name)
     return (version is not None and version >= 6) or is_astra_model(model_name)
 
@@ -110,5 +113,56 @@ def uses_repeated_tool_reminder(model_name: Optional[str]) -> bool:
     return uses_glm_repeated_tool_reminder(model_name) or is_deepseek_profile_model(model_name)
 
 
+_CLAUDE_FAMILY_VERSION_PATTERN = re.compile(
+    r"(?:^|[^a-z0-9])claude[-_./](?:(\d{1,2})(?:[._-](\d{1,2}))?[-_./])?"
+    r"(opus|fable|mythos|sonnet|haiku)"
+    r"(?:[-_./](\d{1,2})(?:[._-](\d{1,2}))?)?(?=$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _claude_family_version(model_name: Optional[str]) -> tuple[str, tuple[int, int]] | None:
+    """Parse Claude family and (major, minor) version without capturing date suffixes."""
+    if not model_name:
+        return None
+    match = _CLAUDE_FAMILY_VERSION_PATTERN.search(str(model_name))
+    if not match:
+        return None
+    leading_major, leading_minor, family, trailing_major, trailing_minor = match.groups()
+    major = trailing_major or leading_major
+    if major is None:
+        return None
+    minor = trailing_minor or leading_minor or "0"
+    return family.lower(), (int(major), int(minor))
+
+
+def is_claude_opus_5_5_or_newer_model(model_name: Optional[str]) -> bool:
+    parsed = _claude_family_version(model_name)
+    return parsed is not None and parsed[0] == "opus" and parsed[1] >= (5, 5)
+
+
+def is_claude_fable_5_1_model(model_name: Optional[str]) -> bool:
+    parsed = _claude_family_version(model_name)
+    return parsed is not None and parsed[0] in {"fable", "mythos"} and parsed[1] == (5, 1)
+
+
+def is_claude_fable_5_2_or_newer_model(model_name: Optional[str]) -> bool:
+    parsed = _claude_family_version(model_name)
+    return parsed is not None and parsed[0] in {"fable", "mythos"} and parsed[1] >= (5, 2)
+
+
+def is_claude_5_prompt_model(model_name: str | None) -> bool:
+    """Route Claude Opus 5.5+ and Fable/Mythos 5.1+ to the dedicated Claude prompt profile."""
+    if not model_name or _gpt_main_version(model_name) is not None:
+        return False
+    return (
+        is_claude_opus_5_5_or_newer_model(model_name)
+        or is_claude_fable_5_1_model(model_name)
+        or is_claude_fable_5_2_or_newer_model(model_name)
+    )
+
+
 def resolve_skill_usage_profile(model_name: Optional[str]) -> SkillUsageProfile:
-    return SkillUsageProfile.GPT6 if is_gpt6_model(model_name) else SkillUsageProfile.STRICT
+    if is_gpt6_or_newer_model(model_name) or is_claude_5_prompt_model(model_name):
+        return SkillUsageProfile.GPT6
+    return SkillUsageProfile.STRICT

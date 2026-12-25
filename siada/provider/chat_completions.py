@@ -10,6 +10,8 @@ from agents.models.chatcmpl_converter import Converter
 from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
 from openai import AsyncOpenAI
 
+from siada.provider.request_config import sdk_retries
+
 
 def _install_tool_output_image_adapter() -> None:
     """Preserve tool-result images for every model, installing once across reloads."""
@@ -154,12 +156,15 @@ class ChatCompletionsClient(AsyncOpenAI):
     """Apply Kimi tool-result pairing to converted Chat Completions messages."""
 
     async def post(self, path: str, *, body: object | None = None, **kwargs: Any) -> Any:
-        if path == "/chat/completions" and isinstance(body, dict):
-            messages = body.get("messages")
-            if is_kimi_chat_model(body.get("model")) and isinstance(messages, list):
-                repaired = repair_kimi_tool_message_ordering(messages)
-                if repaired is not messages:
-                    body = {**body, "messages": repaired}
+        if path == "/chat/completions":
+            if (retries := sdk_retries()) is not None:
+                kwargs["options"] = {**(kwargs.get("options") or {}), "max_retries": retries}
+            if isinstance(body, dict):
+                messages = body.get("messages")
+                if is_kimi_chat_model(body.get("model")) and isinstance(messages, list):
+                    repaired = repair_kimi_tool_message_ordering(messages)
+                    if repaired is not messages:
+                        body = {**body, "messages": repaired}
         return await super().post(path, body=body, **kwargs)
 
 

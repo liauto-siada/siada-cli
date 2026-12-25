@@ -12,7 +12,7 @@ import siada.session  # noqa: F401
 import siada.support.checkpoint_tracker  # noqa: F401
 
 from siada.support.slash_commands import SlashCommands, SwitchEvent
-from siada.services.skills.models import SkillMetadata, SkillScope, SkillLoadOutcome
+from siada.services.skills.models import SkillError, SkillMetadata, SkillScope, SkillLoadOutcome
 
 
 def _make_session(workspace: str = "/tmp/ws") -> MagicMock:
@@ -188,3 +188,49 @@ class TestDoRunSkillExecution:
 
         sc.io.print_info.assert_called()
         assert result is None
+
+
+def test_skill_list_verbose_groups_descriptions_with_their_skills():
+    sc = SlashCommands(io=MagicMock())
+    session = _make_session()
+    outcome = SkillLoadOutcome(
+        skills=[_make_skill("beta", "Beta description"), _make_skill("alpha", "Alpha description")],
+    )
+
+    with patch("siada.services.skills.SkillsManager") as manager:
+        manager.get_instance.return_value.get_skills.return_value = outcome
+        sc.do_run(session, "skill-list", "--verbose")
+
+    sc.io.print_info.assert_called_once_with(
+        "Skills (2):\n"
+        "  alpha [USER]\n"
+        "    Path: /fake/alpha/SKILL.md\n"
+        "    Alpha description\n"
+        "  beta [USER]\n"
+        "    Path: /fake/beta/SKILL.md\n"
+        "    Beta description"
+    )
+
+
+@pytest.mark.parametrize(("args", "invalidated"), [("", (Path("/tmp/ws"),)), ("--all", ())])
+def test_skill_reload_reports_loaded_skills_and_errors(args, invalidated):
+    sc = SlashCommands(io=MagicMock())
+    session = _make_session()
+    outcome = _make_outcome("alpha")
+    error_path = Path("/fake/bad/SKILL.md")
+    outcome.errors.append(SkillError(error_path, "Invalid frontmatter", SkillScope.USER))
+    workspace = Path(session.siada_config.workspace)
+
+    with patch("siada.services.skills.SkillsManager") as manager:
+        skills = manager.get_instance.return_value
+        skills.get_skills.return_value = outcome
+        sc.do_run(session, "skill-reload", args)
+
+    skills.invalidate_cache.assert_called_once_with(*invalidated)
+    skills.get_skills.assert_called_once_with(workspace, force_reload=True)
+    sc.io.print_info.assert_called_once_with(
+        "Skills reloaded (1 loaded, 1 errors)\n"
+        "  alpha [USER]\n"
+        "Errors:\n"
+        "  /fake/bad/SKILL.md: Invalid frontmatter"
+    )

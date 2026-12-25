@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "siada-cli"
-version = "1.7.43"
+version = "1.7.51"
 description = "Siada CLI is a Ai Pair Programming Tool in terminal"
 packages = [
     {include = "siada"},
@@ -10,6 +10,9 @@ packages = [
 include = [
     {path = "agent_config.yaml", format = ["sdist", "wheel"]},
     {path = "docs/CREDITS.md", format = ["sdist", "wheel"]},
+    {path = "siada_ui/public/**/*", format = ["sdist", "wheel"]},
+    {path = "siada_ui/acp_host.py", format = ["sdist", "wheel"]},
+    {path = "siada_ui/__init__.py", format = ["sdist", "wheel"]},
     "siada/resources/**/*",             # Include built-in skills and resource files
     {path = "siada/agent_hub/coder/prompt/models/gpt6/templates/**/*.md", format = ["sdist", "wheel"]},
     {path = "siada/agent_hub/coder/prompt/models/gpt6/templates/*.toml", format = ["sdist", "wheel"]},
@@ -45,8 +48,6 @@ siada-cli = "siada.entrypoint.launch_ui_with_acp:main"
 siada-acp = "siada.acp_server.main:main"
 siada-browser = "siada.browser_addon.cli:main"
 [tool.poetry.dependencies]
-# litellm is a core dependency.
-# requires Python <3.14, so cap the project's supported range accordingly.
 python = ">=3.12,<3.14"
 fastapi = ">=0.110.0,<1.0.0"
 uvicorn = ">=0.27.0,<1.0.0"
@@ -60,18 +61,34 @@ pydantic = ">=2.12.5,<3.0.0"
 pydantic-settings = ">=2.2.0,<3.0.0"
 openai-agents = "0.22.3"
 openai = "3.0.0"
-litellm = "1.83.0"
-openhands-aci = "0.3.3"
-# openhands-aci's Markdown callbacks use the pre-1.0 convert_as_inline API.
+anthropic = ">=0.84,<1"
+tiktoken = "0.12.0"
+# File detection, optional edit linting, and document readers.
+binaryornot = "^0.4.4"
+# binaryornot treats some binary input as UTF-16 with chardet 7's confidence scores.
+chardet = "^5.2.0"
+charset-normalizer = "^3.4.1"
+flake8 = "^7.3.0"
+beautifulsoup4 = "^4.12.3"
+mammoth = "^1.8.0"
 markdownify = ">=0.13.1,<1.0.0"
+openpyxl = "^3.1.5"
+pandas = "^2.3.3"
+pdfminer-six = ">=20240706"
+python-pptx = "^1.0.2"
+pydub = "^0.25.1"
+speechrecognition = "^3.14.1"
+pillow = ">=10.0.0"
 termcolor = ">=3.1.0,<4.0.0"
 psutil = ">=7.0.0,<8.0.0"
 pexpect = ">=4.9.0,<5.0.0"
-diskcache = "5.6.3"
 rich = ">=13.0.0,<=14.1.0"
 tqdm = ">=4.67.1,<5.0.0"
 pygments = ">=2.19.1,<3.0.0"
-grep-ast = ">=0.9.0,<1.0.0"
+# Agent imports need get_parser, and AST queries use the pre-0.25 Query.captures API.
+grep-ast = ">=0.9.0,<0.10.0"
+tree-sitter = ">=0.24.0,<0.25.0"
+tree-sitter-language-pack = "0.7.3"
 click = ">=8.2.1,<9.0.0"
 configargparse = ">=1.7,<2.0.0"
 shtab = ">=1.7,<2.0.0"
@@ -91,13 +108,17 @@ drawille = ">=0.1.0,<1.0.0"
 google-genai = "2.24.0"
 
 concurrent-log-handler = ">=0.9.25,<1.0.0"
+filelock = ">=3.20.3,<4.0.0"
 toml = "^0.10.2"
 requests = "^2.31.0"
 jieba = ">=0.42.0,<1.0.0"
 apscheduler = ">=3.10.0,<4.0.0"
 ruamel-yaml = ">=0.18.0,<1.0.0"
+pyyaml = ">=6.0,<7"
+packaging = ">=23"
 agent-client-protocol = "0.11.0"
 httpx = {version = ">=0.27.0,<1.0.0", extras = ["socks"]}
+certifi = "*"
 lark-oapi = "^1.6.7"
 # macOS-only: required by siada_cli_ui/src/utils/clipboard.ts to read PNG/JPEG/TIFF
 # image data from NSPasteboard so users can paste screenshots with Cmd+V.

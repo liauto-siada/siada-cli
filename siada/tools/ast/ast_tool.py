@@ -5,6 +5,7 @@ This module provides functionality to extract definitions and references
 from source code files using tree-sitter parsing with pygments fallback.
 """
 
+import logging
 import warnings
 from pathlib import Path
 from typing import Generator, List, Optional
@@ -17,6 +18,8 @@ from pygments.token import Token
 from siada.tools.coder.observation.observation import FunctionCallResult
 
 from .models import Tag
+
+logger = logging.getLogger(__name__)
 
 # tree_sitter is throwing a FutureWarning
 warnings.simplefilter("ignore", category=FutureWarning)
@@ -156,7 +159,7 @@ def get_tags_raw(fname: str, rel_fname: str) -> Generator[Tag, None, None]:
         language = get_language(lang)
         parser = get_parser(lang)
     except Exception as err:
-        print(f"Skipping file {fname}: {err}")
+        logger.warning("Skipping file %s: %s", fname, err)
         # Add IO to print errors for sending ACP messages
         try:
             from siada.io.io import InputOutput
@@ -176,7 +179,7 @@ def get_tags_raw(fname: str, rel_fname: str) -> Generator[Tag, None, None]:
         with open(fname, 'r', encoding='utf-8') as f:
             code = f.read()
     except (OSError, UnicodeDecodeError) as e:
-        print(f"Error reading file {fname}: {e}")
+        logger.warning("Error reading file %s: %s", fname, e)
         # Add IO to print errors for sending ACP messages
         try:
             from siada.io.io import InputOutput

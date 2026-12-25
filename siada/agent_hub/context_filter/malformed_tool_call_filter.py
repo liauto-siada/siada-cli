@@ -7,8 +7,8 @@ raw string without validation, the tool execution layer fails to parse it
 poisoned ``function_call`` item settles into history. On every subsequent
 request the item is replayed verbatim (``chatcmpl_converter`` only falls back
 to ``"{}"`` for empty strings, not for invalid ones), the gateway hard-rejects
-it with ``Assistant tool call function.arguments must be valid JSON`` (400),
-and litellm retries the same deterministic payload — a session-level deadlock.
+    it with ``Assistant tool call function.arguments must be valid JSON`` (400),
+    and later turns keep failing as long as the invalid item stays in history.
 
 This filter scans the FULL input list on every model call, repairs invalid
 ``arguments`` (best-effort JSON completion, falling back to ``"{}"``), and

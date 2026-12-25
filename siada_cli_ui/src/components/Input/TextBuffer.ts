@@ -2,7 +2,7 @@
  * TextBuffer - Advanced text buffer with multi-line support, viewport management, and history
  */
 
-import { useState, useCallback, useRef, useMemo, useReducer, useEffect } from 'react';
+import { useState, useCallback, useRef, useMemo, useLayoutEffect, useEffect } from 'react';
 import {
   toCodePoints,
   cpLen,
@@ -826,6 +826,8 @@ import {
  */
 export interface EnhancedTextBuffer {
   // State
+  state: ReducerState;
+  getSnapshot: () => ReducerState;
   text: string;
   lines: string[];
   cursorRow: number;
@@ -847,8 +849,8 @@ export interface EnhancedTextBuffer {
   visibleEndRow: number; // Last visible logical row
   
   // Actions
-  setText: (text: string) => void;
-  insert: (text: string) => void;
+  setText: (text: string, attachments?: ReadonlyMap<string, string>) => void;
+  insert: (text: string, attachment?: string) => void;
   backspace: (count?: number) => void;
   deleteChars: (count?: number) => void;
   deleteWordLeft: () => void;
@@ -882,50 +884,24 @@ export function useEnhancedTextBuffer(
   options: TextBufferOptions = {},
   initialText: string = '',
 ): EnhancedTextBuffer {
-  const [state, dispatch] = useReducer(
-    (s: ReducerState, a: TextBufferAction) => textBufferReducer(s, a, options),
-    createInitialState(initialText),
+  const [state, setState] = useState(() => createInitialState(initialText));
+  // A single PTY read can contain edits, paste attachments and Enter before React renders.
+  const stateRef = useRef(state);
+  const optionsRef = useRef(options);
+  useLayoutEffect(() => { optionsRef.current = options; }, [options]);
+  const getSnapshot = useCallback(() => stateRef.current, []);
+  const dispatch = useCallback((action: TextBufferAction) => {
+    const next = textBufferReducer(stateRef.current, action, optionsRef.current);
+    stateRef.current = next;
+    setState(next);
+  }, []);
+
+  // Lines are immutable. Identity also distinguishes snapshots with the same
+  // size and first/last lines but different content in the middle.
+  const visualLayout = useMemo(
+    () => calculateLayout(state.lines, viewport.width),
+    [state.lines, viewport.width],
   );
-
-  // Optimization: use hash cache to reduce O(n) array comparison to O(1)
-  const layoutCacheRef = useRef<{
-    linesHash: string;  // Hash of lines array for fast comparison
-    width: number;
-    layout: VisualLayout;
-  } | null>(null);
-
-  // Compute a fast hash of lines for change detection
-  // Pure function; no memoization needed
-  const calculateLinesHash = (lines: string[]): string => {
-    // Uses line count + total chars + first/last line as hash
-    if (lines.length === 0) return '0:0::';
-    if (lines.length === 1) return `1:${lines[0].length}:${lines[0]}:`;
-    return `${lines.length}:${lines.join('').length}:${lines[0]}:${lines[lines.length - 1]}`;
-  };
-
-  // Calculate visual layout with wrapping (with optimized hash-based cache)
-  const visualLayout = useMemo(() => {
-    const cache = layoutCacheRef.current;
-    const currentHash = calculateLinesHash(state.lines);
-    
-    // O(1) hash comparison instead of O(n) array diff
-    if (cache && 
-        cache.width === viewport.width && 
-        cache.linesHash === currentHash) {
-      return cache.layout;
-    }
-    
-    const newLayout = calculateLayout(state.lines, viewport.width);
-    
-    // Update cache (hash only, not full array)
-    layoutCacheRef.current = {
-      linesHash: currentHash,
-      width: viewport.width,
-      layout: newLayout,
-    };
-    
-    return newLayout;
-  }, [state, viewport.width]);
 
   // Convert logical cursor to visual cursor
   const visualCursor = useMemo(
@@ -979,12 +955,12 @@ export function useEnhancedTextBuffer(
   }, [visualLayout, state.scrollOffset, viewport.height]);
 
   // Action wrappers
-  const setText = useCallback((newText: string) => {
-    dispatch({ type: 'set_text', payload: newText });
+  const setText = useCallback((newText: string, attachments?: ReadonlyMap<string, string>) => {
+    dispatch({ type: 'set_text', payload: newText, attachments });
   }, []);
 
-  const insert = useCallback((insertText: string) => {
-    dispatch({ type: 'insert', payload: insertText });
+  const insert = useCallback((insertText: string, attachment?: string) => {
+    dispatch({ type: 'insert', payload: insertText, attachment });
   }, []);
 
   const backspace = useCallback((count?: number) => {
@@ -1062,6 +1038,8 @@ export function useEnhancedTextBuffer(
 
   return {
     // State
+    state,
+    getSnapshot,
     text,
     lines: state.lines,
     cursorRow: state.cursorRow,

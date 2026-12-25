@@ -25,6 +25,8 @@ def _default_provider_credentials(monkeypatch):
     """get_config exits early without default-provider credentials."""
     monkeypatch.setenv("BASE_URL", "https://example.invalid/v1")
     monkeypatch.setenv("API_KEY", "sk-test")
+    monkeypatch.setattr("siada.config.model_config.load_user_model_config", lambda: None)
+    monkeypatch.setattr("siada.provider.models_dev.get_providers_for_ui", lambda: [])
 
 
 def _undeclared_model_entry(name):
@@ -93,3 +95,27 @@ def test_cli_effort_on_explicitly_unsupported_model_raises(monkeypatch):
         model_setup.get_config(_reasoning_args("thinking-only", "high"), io, conf)
 
     io.print_error.assert_called()
+
+
+@pytest.mark.parametrize("provider", ["li", "default"])
+def test_unavailable_cli_model_uses_user_configuration(monkeypatch, provider):
+    configured = _undeclared_model_entry("user-configured")
+    monkeypatch.setattr(model_base_config, "_user_model_settings", None)
+    monkeypatch.setattr(model_base_config, "_remote_model_configs", [configured])
+    monkeypatch.setattr(model_setup, "get_api_key_provider_models", lambda *args: [configured])
+    io = Mock()
+    conf = Config(llm_config=LLMConfig(provider=provider, model=configured.model_name, reasoning_effort="medium"))
+
+    config = model_setup.get_config(_reasoning_args("retired-model"), io, conf)
+
+    assert (config.model_name, config.reasoning_effort, config.provider) == (configured.model_name, "medium", provider)
+    io.print_error.assert_not_called()
+
+
+def test_custom_provider_without_catalogue_accepts_explicit_model(monkeypatch):
+    monkeypatch.setattr(model_base_config, "_user_model_settings", None)
+    conf = Config(llm_config=LLMConfig(provider="default", provider_id="custom", model="stored-default"))
+
+    config = model_setup.get_config(_reasoning_args("custom-model", "high"), Mock(), conf)
+
+    assert (config.model_name, config.reasoning_effort) == ("custom-model", "high")

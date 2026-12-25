@@ -30,8 +30,25 @@ class ModelRunConfig(ModelBaseConfig):
     provider: Optional[str] = None
 
 
-    def __init__(self, model): 
-        self.configure_model_settings(model)
+    def __init__(self, model, *, model_config: ModelBaseConfig | None = None):
+        self.configure_model_settings(model, model_config=model_config)
+
+    @classmethod
+    def for_provider(cls, model_name: str, provider: str | None) -> "ModelRunConfig":
+        """Resolve a model on the active provider without replacing the model catalogue."""
+        model_config = get_model_config(model_name)
+        if model_config is None and provider == "default":
+            from siada.provider.models_dev import get_provider_model_configs
+            from siada.provider.request_config import get_default_credentials
+
+            base_url, _ = get_default_credentials()
+            candidates = get_provider_model_configs("", model_name, base_url or "")
+            model_config = next((item for item in candidates if item.model_name == model_name), None)
+            if model_config is None:
+                model_config = get_provider_model_configs("custom", model_name)[0]
+        config = cls(model_name, model_config=model_config)
+        config.provider = provider
+        return config
 
 
     def _copy_fields(self, source):
@@ -41,9 +58,10 @@ class ModelRunConfig(ModelBaseConfig):
             setattr(self, field.name, val)
 
 
-    def configure_model_settings(self, model):
+    def configure_model_settings(self, model, *, model_config: ModelBaseConfig | None = None):
         # Look for exact model match
-        model_config = get_model_config(model)
+        if model_config is None:
+            model_config = get_model_config(model)
         if not model_config:
             logger = logging.getLogger(__name__)
             logger.warning(f"Model {model} not found in model settings, falling back to {DEFAULT_MODEL_NAME}")
@@ -222,7 +240,7 @@ class ModelRunConfig(ModelBaseConfig):
                     config = yaml.safe_load(f)
                     llm_config = config.get('llm_config', {})
             except Exception as e:
-                    logging.warning(f"Failed to read agent config file for repo map instance: {str(e)}")
+                logging.warning(f"Failed to read agent model configuration: {e}")
         model_name = llm_config.get('model_name')
         provider = llm_config.get('provider')
 

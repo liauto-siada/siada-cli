@@ -109,8 +109,9 @@ class InterruptedModel(Model):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["text", "tool", "timeout"])
 @pytest.mark.parametrize("render_stream", [True, False])
+@pytest.mark.parametrize("admission", ["committed", "rolled_back", "compacted"])
 async def test_real_runner_preserves_completed_tools_and_drops_unfinished_calls(
-    failure, render_stream, tmp_path, monkeypatch,
+    failure, render_stream, admission, tmp_path, monkeypatch,
 ):
     actions = []
 
@@ -120,8 +121,20 @@ async def test_real_runner_preserves_completed_tools_and_drops_unfinished_calls(
         actions.append("done")
         return "action completed"
 
-    store = FileSession("recovery", tmp_path)
-    await store.migrate_legacy_context(allow_history_only=True)
+    store = FileSession("recovery", tmp_path, default_to_jsonl=True)
+    if admission == "rolled_back":
+        original_write = store._write_session_data
+        writes = 0
+
+        def interrupt_first_write(*args, **kwargs):
+            nonlocal writes
+            writes += 1
+            if writes == 1:
+                raise httpx.ConnectError("synthetic failure during input admission")
+            return original_write(*args, **kwargs)
+
+        monkeypatch.setattr(store, "_write_session_data", interrupt_first_write)
+
     model = InterruptedModel(failure)
     agent = Agent(name="recovery", model=ModelWrapper(model), tools=[record_action])
     turn = ConversationTurn.__new__(ConversationTurn)
@@ -129,14 +142,13 @@ async def test_real_runner_preserves_completed_tools_and_drops_unfinished_calls(
     turn.config = SimpleNamespace(
         agent_name="recovery", workspace=str(tmp_path),
         llm_config=SimpleNamespace(model_name="synthetic"),
-        io=SimpleNamespace(acp_enabled=True, pretty=False, print_warning=Mock()),
+        io=SimpleNamespace(acp_enabled=True, print_warning=Mock()),
     )
     turn.session = SimpleNamespace(openai_session=store)
     turn._result_ready = threading.Event()
     turn._message_counter = 0
     turn._current_message_id = None
     turn._stream_start_id = None
-    turn.mdstream = None
     turn._send_lifecycle_event = Mock()
     turn._live_incremental_response = Mock()
     turn._print_context_usage = Mock()
@@ -146,8 +158,18 @@ async def test_real_runner_preserves_completed_tools_and_drops_unfinished_calls(
         "siada.entrypoint.interaction.turn.conversation_turn.render_tool_call_output", Mock(),
     )
 
+    attempt_inputs = []
+
     async def run(**kwargs):
+        attempt_inputs.append(kwargs["user_input"])
+
         async def identity_filter(data):
+            if admission == "compacted" and len(model.inputs) == 1:
+                data.model_data.input = [
+                    {"role": "user", "content": "Summary of original task"}
+                    if item.get("content") == "original task" else item
+                    for item in data.model_data.input
+                ]
             return data.model_data
 
         bridge, config = await configure_effective_run(
@@ -160,18 +182,30 @@ async def test_real_runner_preserves_completed_tools_and_drops_unfinished_calls(
 
     monkeypatch.setattr(SiadaRunner, "run_agent", run)
     monkeypatch.setattr(asyncio, "sleep", AsyncMock())
-    result = await turn._run_stream_with_recovery("original task")
+    with monkeypatch.context() as recovery:
+        recovery.setattr(
+            store, "get_history_items",
+            AsyncMock(side_effect=AssertionError("Recovery cannot read display history")),
+        )
+        result = await turn._run_stream_with_recovery("original task")
     assert result.final_output == "Recovered."
     assert actions == ["done"]
     assert model.closed == [1, 2, 3]
+    expected_inputs = ["original task", turn._STREAM_RECOVERY_INPUT]
+    if admission == "rolled_back":
+        expected_inputs.insert(0, "original task")
+    assert attempt_inputs == expected_inputs
     resumed = model.inputs[-1]
-    assert sum(item.get("content") == "original task" for item in resumed) == 1
+    expected_context = "Summary of original task" if admission == "compacted" else "original task"
+    assert sum(item.get("content") == expected_context for item in resumed) == 1
+    assert sum(item.get("content") == "original task" for item in resumed) == (admission != "compacted")
     outputs = [item for item in resumed if item.get("type") == "function_call_output"]
     assert len(outputs) == 1
     assert outputs[0]["call_id"] == "completed-call"
     assert outputs[0]["output"] == "action completed"
     assert any(item.get("content") == turn._STREAM_RECOVERY_INPUT for item in resumed)
     history = await store.get_history_items()
+    assert sum(item.get("content") == "original task" for item in history) == 1
     assert sum(item.get("call_id") == "completed-call" for item in history) == 2
     assert not any(item.get("call_id") == "unfinished-call" for item in history)
     assert not any(item.get("call_id") == "unfinished-call" for item in resumed)
@@ -182,4 +216,4 @@ async def test_real_runner_preserves_completed_tools_and_drops_unfinished_calls(
         assert starts == []
         turn._live_incremental_response.assert_not_called()
         turn.config.io.print_tool_call_all_stages.assert_not_called()
-    turn.config.io.print_warning.assert_called_once()
+    assert turn.config.io.print_warning.call_count == len(expected_inputs) - 1

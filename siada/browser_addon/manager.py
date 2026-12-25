@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from siada.browser_addon import paths
+from siada.foundation.workspace import get_default_code_workspace
 
 _START_TIMEOUT = 30.0  # first launch after install can take ~10s: macOS scans
                        # the freshly-extracted node_modules before loading it
@@ -303,8 +304,7 @@ def start() -> str:
     # agent sessions). NEVER use $HOME: ~/Library contains TCC-protected
     # directories (Spotlight metadata, Shortcuts) whose readdir fails with
     # EPERM and floods the sidepanel with "list_dir failed" errors.
-    proxy_cwd = str(Path.home() / ".siada-cli" / "workspace")
-    os.makedirs(proxy_cwd, exist_ok=True)
+    proxy_cwd = str(get_default_code_workspace())
 
     paths.browser_home().mkdir(parents=True, exist_ok=True)
     log = _open_launch_log()

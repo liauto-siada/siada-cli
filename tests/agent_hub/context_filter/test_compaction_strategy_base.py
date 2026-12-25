@@ -138,7 +138,7 @@ def test_compaction_uses_updated_effective_context_window():
     assert not strategy.should_compact(140_000, config)
 
 
-def test_openrouter_gemini_compaction_uses_chat_route_for_history_and_tools(monkeypatch):
+def test_chat_compaction_uses_chat_route_for_history_and_tools(monkeypatch):
     from unittest.mock import Mock
     from agents import function_tool
     from siada.agent_hub.context_filter import utils
@@ -159,12 +159,12 @@ def test_openrouter_gemini_compaction_uses_chat_route_for_history_and_tools(monk
     counter = Mock(side_effect=lambda *args, tools=None: 140 if tools else 100)
     monkeypatch.setattr(utils, "_calculate_tokens", counter)
     monkeypatch.setattr(counting, "estimate_input_tokens", native_counter)
-    config = SimpleNamespace(model_name="google/gemini-3.5-flash", provider="default")
+    config = SimpleNamespace(model_name="openai/gpt-4o", provider="default")
     context = SimpleNamespace(model_run_config=config)
     items = [{"role": "user", "content": "synthetic"}]
     assert _NoopStrategy()._count_tokens(items, config) == 110
     assert CompactionStrategy.calculate_fixed_overhead(context, "instructions", [lookup]) == 154
-    assert all(call.args[0] == "openrouter/google/gemini-3.5-flash" for call in counter.call_args_list)
+    assert all(call.args[0] == "gpt-4o" for call in counter.call_args_list)
     assert [call.kwargs.get("tools") for call in counter.call_args_list] == [None, None, [lookup], None]
     assert describe.call_count == 2
     native_counter.assert_not_called()

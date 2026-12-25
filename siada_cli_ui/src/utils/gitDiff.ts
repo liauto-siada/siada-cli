@@ -95,6 +95,25 @@ export function sliceByWidth(text: string, start: number, columns: number): stri
   return output;
 }
 
+/** Return the UTF-16 character index where display-column `start` begins. */
+export function sliceStartOffsetByWidth(text: string, start: number): number {
+  const left = Math.max(0, Math.floor(start));
+  if (left === 0) return 0;
+  if (/^[\x20-\x7e]*$/.test(text)) return Math.min(text.length, left);
+  let position = 0;
+  let offset = 0;
+  for (const { segment } of segmenter.segment(text)) {
+    const size = stringWidth(segment);
+    if (position + size <= left) {
+      position += size;
+      offset += segment.length;
+      continue;
+    }
+    break;
+  }
+  return offset;
+}
+
 /** Shorten a path in the middle so the basename and repository root stay visible. */
 export function middleTruncate(text: string, columns: number): string {
   const width = Math.max(4, Math.floor(columns));

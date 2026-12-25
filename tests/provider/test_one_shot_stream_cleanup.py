@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from agents.exceptions import ModelBehaviorError
+from openai import APIError
 from openai.types.responses import Response
 
 from siada.provider import one_shot
@@ -49,6 +50,7 @@ async def test_responses_model_closes_http_stream_on_all_exit_paths(monkeypatch,
     monkeypatch.setattr(one_shot, "get_provider", lambda name: provider)
     task = asyncio.create_task(one_shot.one_shot_completion(
         "synthetic prompt", model="gpt-5.4", timeout=0.01 if outcome == "hang" else None,
+        num_retries=0,
     ))
     await stream.started.wait()
     if outcome == "cancel":
@@ -59,6 +61,7 @@ async def test_responses_model_closes_http_stream_on_all_exit_paths(monkeypatch,
     else:
         expected = {
             "cancel": asyncio.CancelledError, "hang": TimeoutError, "error": OSError,
+            "response.failed": APIError,
         }.get(outcome, ModelBehaviorError)
         with pytest.raises(expected):
             await task

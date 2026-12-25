@@ -50,10 +50,9 @@ def make_turn(result):
     turn = ConversationTurn.__new__(ConversationTurn)
     turn.config = SimpleNamespace(
         llm_config=SimpleNamespace(model_name="synthetic"),
-        io=SimpleNamespace(acp_enabled=True, pretty=False),
+        io=SimpleNamespace(acp_enabled=True),
     )
     turn.current_result = result
-    turn.mdstream = None
     turn._message_counter = 0
     turn._current_message_id = None
     turn._stream_start_id = None

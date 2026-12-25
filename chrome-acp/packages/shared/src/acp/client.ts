@@ -1057,10 +1057,11 @@ export class ACPClient {
     if (!this.supportsSessionList) {
       throw new Error("Listing sessions is not supported by this agent");
     }
+    const cwd = request?.cwd ?? this.settings.cwd;
     return new Promise((resolve, reject) => {
       this.pendingSessionList = { resolve, reject };
       try {
-        this.send({ type: "list_sessions", payload: request });
+        this.send({ type: "list_sessions", payload: cwd ? { ...request, cwd } : request });
       } catch (err) {
         this.pendingSessionList = null;
         reject(err);

@@ -4,6 +4,7 @@ Command Turn Module
 Handles slash command execution turns.
 """
 
+import asyncio
 from typing import List, Any
 
 # Import existing InteractionConfig
@@ -72,8 +73,6 @@ class CommandTurn(RunTurn):
         self.start_time = self._get_timestamp()
 
         try:
-            import asyncio
-
             async def run_command():
                 try:
                     return await asyncio.to_thread(

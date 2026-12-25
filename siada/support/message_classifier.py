@@ -11,6 +11,47 @@ _LEGACY_BROWSER_PREAMBLE = re.compile(
     re.DOTALL,
 )
 
+_DESKTOP_CONTEXT_START = re.compile(
+    r"<(siada-journal-context|siada-journal-location|siada-current-interface|siada-feishu-export)>"
+)
+
+
+def strip_desktop_prompt_context(text: str) -> str:
+    """Remove leading desktop context blocks from a title or stored prompt."""
+    from siada.services.memory.holographic.marker import USER_INPUT_BEGIN, USER_INPUT_END
+
+    body = text.strip().removeprefix(USER_INPUT_BEGIN).removesuffix(USER_INPUT_END).strip()
+    if not _DESKTOP_CONTEXT_START.match(body):
+        return text
+    while match := _DESKTOP_CONTEXT_START.match(body):
+        # Older metadata contains only the start of the generated block.
+        _, _, body = body.partition(f"</{match[1]}>")
+        body = body.lstrip()
+    return body
+
+
+def first_session_user_text(items: list[dict]) -> str:
+    """Find the first user-authored text eligible for a session preview."""
+    for item in items:
+        if item.get("role") != "user" or item.get("_injected") is True:
+            continue
+        content = item.get("content")
+        if isinstance(content, str):
+            parts = [content]
+        elif isinstance(content, list):
+            parts = [
+                part.get("text") for part in content
+                if isinstance(part, dict) and part.get("type") in ("text", "input_text")
+            ]
+        else:
+            continue
+        for text in parts:
+            if isinstance(text, str) and not is_hidden_runtime_text(text):
+                preview = strip_desktop_prompt_context(text)
+                if preview.strip():
+                    return preview
+    return ""
+
 
 def _is_whole_system_reminder(text: str) -> bool:
     """Share input wrapping's whole-message boundary without eager imports."""
@@ -187,7 +228,7 @@ def _reasoning_text_for_display(item: dict) -> str:
 
 
 def format_native_items_for_display(
-    items: list, *, include_tool_metadata: bool = False,
+    items: list, *, include_tool_metadata: bool = False, include_item_index: bool = False,
 ) -> List[Dict[str, Any]]:
     """Convert native OpenAI-format message items into display-ready dicts.
 
@@ -198,7 +239,7 @@ def format_native_items_for_display(
     ACP replay can opt into tool identity/input metadata to keep tools out
     of ordinary assistant text without changing the terminal history shape.
     - function_call items are formatted via ToolCallFormatterFactory
-    - function_call_output items inform edit_file status but are not standalone rows
+    - function_call_output items enrich file edits and clock calls but are not standalone rows
     - User messages have <task>...</task> wrappers stripped, as well as
       the <user_input>...</user_input> tag added at every input entry
       point (TUI, Feishu) — see ``marker.wrap_user_input``
@@ -238,6 +279,7 @@ def format_native_items_for_display(
         render_apply_patch_history_preview,
     )
     from siada.tools.tool_call_format.formatter_factory import ToolCallFormatterFactory
+    from siada.tools.tool_call_format.formatters import format_curr_time
     from siada.tools.coder.file_edit_presentation import (
         RESULT_UNAVAILABLE,
         is_file_edit_write,
@@ -259,13 +301,15 @@ def format_native_items_for_display(
                 name = item.get("name", "unknown")
                 arguments = item.get("arguments", "{}")
                 call_id = item.get("call_id", item.get("id", ""))
-                formatter = ToolCallFormatterFactory.get_formatter(name)
                 if name == "edit_file" and is_file_edit_write(arguments):
                     content = render_file_edit_display(
                         call_id or f"history-edit-{item_index}", arguments,
                         output=tool_outputs.get(call_id, RESULT_UNAVAILABLE), history=True,
                     )
+                elif name == "curr_time":
+                    content = format_curr_time(tool_outputs.get(call_id))
                 else:
+                    formatter = ToolCallFormatterFactory.get_formatter(name)
                     content, _ = formatter.format_input(call_id, name, arguments)
                 if content:
                     message: Dict[str, Any] = {
@@ -275,6 +319,8 @@ def format_native_items_for_display(
                     }
                     if include_tool_metadata:
                         message.update(tool_call_id=call_id, title=name, raw_input=arguments)
+                    if include_item_index:
+                        message["item_index"] = item_index
                     messages.append(message)
             except Exception:
                 pass
@@ -294,6 +340,8 @@ def format_native_items_for_display(
                     title="apply_patch",
                     raw_input=item.get("operation"),
                 )
+            if include_item_index:
+                message["item_index"] = item_index
             messages.append(message)
             continue
 
@@ -361,6 +409,8 @@ def format_native_items_for_display(
             continue
 
         message = {"role": role, "content": text}
+        if include_item_index:
+            message["item_index"] = item_index
         if item_type == "reasoning":
             message["subtype"] = "thinking"
         messages.append(message)

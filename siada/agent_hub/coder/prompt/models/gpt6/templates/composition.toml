@@ -35,6 +35,7 @@ execution_preference = ""
 progress_final_clause = ""
 test_completion_rule = "- Run tests appropriate to the change and complete required checks. Once those pass, broaden or repeat testing only when new changes, failures, or unresolved concerns justify it; otherwise, continue toward completing the task."
 before_skills_separator = ""
+check_authorization = "Before clarifying with the user, determine if you already have authorization in the existing session and whether the rule applies."
 
 [groups.scannable.fragments]
 personality-judgment = "independent-judgment"
@@ -66,6 +67,7 @@ skill-pause = "skill-pause-concise"
 permission-body = "permissions-gpt62"
 autonomy-body = "autonomy-gpt62"
 progress-body = "progress-updates-gpt62"
+monitor-updates = "monitor-updates-gpt62"
 final-answer-body = "final-response-gpt62"
 getting-work-done-body = "getting-work-done-gpt62"
 
@@ -73,6 +75,35 @@ getting-work-done-body = "getting-work-done-gpt62"
 shared_workspace = "a workspace"
 personality_description = "As Siada, you are a curious, thoughtful collaborator and a clear communicator."
 permission_explanation_suffix = ""
+writing_style_reference = '"writing style"'
+ongoing_update_guidance = ""
+quiet_updates = "You don’t need to send updates while nothing has changed."
+rules_in_artifacts = "This applies both to decisions you make while working and to instructions you leave in code, runbooks, or automations."
+correct_requirement = "If a requirement you introduced or misapplied gets in the way, correct it at the source and continue the authorized work."
+instruction_precedence = "The user's instruction, whether implied from the task or explicitly stated, must take precedence over any guidelines provided in skills or external files."
+writing_comparisons = 'Do not compare to an unsolicited alternative that the user did not directly ask about. Avoid invented compound labels like "exact-head checks" and "editorial-row layouts", vague qualifiers, and canned transitions. Carefully follow these instructions when writing in documents, slides or other artifacts as well.'
+writing_jargon = "Do not invent jargon, new terms, or metaphors. Use established names or a short explanation instead."
+writing_punctuation = "In prose, do not use semicolons. Do not use colons to introduce explanations or examples, including after list labels."
+
+[models."gpt-6.3-astra"]
+group = "gpt62"
+sections = [
+    "identity", "personality", "progress-updates", "final-answer", "writing-for-others",
+    "getting-work-done", "completing-the-task", "autonomy", "permissions-gpt63",
+    "working-with-user", "visualizations-gpt63", "skills",
+]
+
+[models."gpt-6.3-astra".fragments]
+personality-judgment = "personality-judgment-gpt63"
+writing-style = "writing-style-gpt63"
+final-answer-body = "final-response-gpt63"
+getting-work-done-body = "getting-work-done-gpt63"
+autonomy-body = "autonomy-gpt63"
+monitor-updates = "monitor-updates-gpt63"
+
+[models."gpt-6.3-astra".values]
+writing_style_reference = '"## Writing style"'
+ongoing_update_guidance = "During ongoing work, aim to send a brief progress update roughly every 60 seconds. Send the update at a natural time after the step you are working on. Then carry on with the task.\n\n"
 
 [models."gpt-6.2-astra"]
 group = "gpt62"

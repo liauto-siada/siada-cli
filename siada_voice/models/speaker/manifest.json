@@ -1,0 +1,14 @@
+{
+  "version": "3d-speaker-eres2netv2-zh-16k-eda0bf86",
+  "model": "3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx",
+  "source": "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2netv2_sv_zh-cn_16k-common.onnx",
+  "license": "Apache-2.0",
+  "model_card": "https://www.modelscope.cn/models/iic/speech_eres2netv2_sv_zh-cn_16k-common",
+  "sha256": "eda0bf86422a9725a3523d5a1d3d75dedf340664e0ba65cfc1c7b2a78b6cf0b5",
+  "sample_rate": 16000,
+  "calibrated": true,
+  "calibration": "Experimental macOS zh_CN synthetic speech only, 5 voices, 20 genuine and 80 impostor pairs. Impostor p98, midpoint of extrema, genuine p05. Human validation pending.",
+  "reject": 0.677,
+  "accept": 0.732,
+  "update": 0.773
+}

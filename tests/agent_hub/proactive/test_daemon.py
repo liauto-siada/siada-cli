@@ -147,3 +147,101 @@ class TestDaemonShutdown:
         d.setup_logging()
         assert d.scheduler is None
         d.shutdown()  # must not raise
+
+
+class TestDaemonManagerVenvShim:
+
+    def test_find_daemon_process_prefers_leaf_child_over_venv_shim(self, monkeypatch, tmp_path):
+        import psutil
+        from types import SimpleNamespace
+        from siada.agent_hub.proactive.daemon_manager import DaemonManager
+
+        shim = SimpleNamespace(open_files=lambda: [], info={
+            "pid": 4840,
+            "ppid": 100,
+            "cmdline": ["C:\\venv\\Scripts\\python.exe", "-m", "siada.agent_hub.proactive"],
+        })
+        leaf = SimpleNamespace(open_files=lambda: [], info={
+            "pid": 9400,
+            "ppid": 4840,
+            "cmdline": ["C:\\venv\\_python\\python.exe", "-m", "siada.agent_hub.proactive"],
+        })
+        monkeypatch.setattr(psutil, "process_iter", lambda attrs: [shim, leaf])
+
+        manager = DaemonManager(tmp_path / "daemon.pid", tmp_path / "daemon.py")
+        assert manager.get_pid() == 9400
+
+    def test_stop_daemon_kills_leaf_and_waits_for_parent_shim(self, monkeypatch, tmp_path):
+        import os
+        import signal
+        import psutil
+        from types import SimpleNamespace
+        from siada.agent_hub.proactive.daemon_manager import DaemonManager
+
+        shim = SimpleNamespace(open_files=lambda: [], info={
+            "pid": 4840,
+            "ppid": 100,
+            "cmdline": ["C:\\venv\\Scripts\\python.exe", "-m", "siada.agent_hub.proactive"],
+        })
+        leaf = SimpleNamespace(open_files=lambda: [], info={
+            "pid": 9400,
+            "ppid": 4840,
+            "cmdline": ["C:\\venv\\_python\\python.exe", "-m", "siada.agent_hub.proactive"],
+        })
+        monkeypatch.setattr(psutil, "process_iter", lambda attrs: [shim, leaf])
+
+        killed = []
+        monkeypatch.setattr(os, "kill", lambda pid, sig: killed.append((pid, sig)))
+
+        # First poll: leaf gone, parent shim still exiting; second poll: both gone.
+        shim_polls = iter([True, False])
+        monkeypatch.setattr(
+            psutil,
+            "pid_exists",
+            lambda pid: False if pid == 9400 else next(shim_polls, False),
+        )
+
+        manager = DaemonManager(tmp_path / "daemon.pid", tmp_path / "daemon.py")
+        assert manager.stop_daemon(timeout=1) is True
+        assert killed == [(9400, signal.SIGTERM)]
+
+
+class TestWebUrlIpcFastPath:
+
+    def test_handle_open_web_uses_ipc_status_without_psutil_scan(self, monkeypatch, tmp_path, capsys):
+        import os
+        import uuid
+        import psutil
+        from siada.agent_hub.proactive.web import INTERFACE_VERSION
+        from siada.config.config_loader import ClientConfig
+        from siada.entrypoint.helpers import daemon_commands
+
+        monkeypatch.setattr("siada.foundation.constants.SIADA_HOME", tmp_path)
+        monkeypatch.setattr(
+            "siada.config.config_loader.load_conf",
+            lambda: MagicMock(client_error=None, client_config=ClientConfig(enabled=True, port=4173)),
+        )
+        monkeypatch.setattr(
+            daemon_commands,
+            "_query_web_status",
+            lambda: {
+                "status": "ready",
+                "pid": os.getpid(),
+                "instance_id": str(uuid.uuid4()),
+                "interface_version": INTERFACE_VERSION,
+                "data_space": str(tmp_path.resolve()),
+                "port": 50469,
+                "url": "http://127.0.0.1:50469",
+                "http_ready": True,
+                "business_ready": True,
+            },
+        )
+        monkeypatch.setattr(
+            psutil,
+            "process_iter",
+            lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("process_iter should not be called")),
+        )
+
+        rc = daemon_commands.handle_web_url()
+        assert rc == 0
+        assert capsys.readouterr().out.strip() == "http://127.0.0.1:50469"

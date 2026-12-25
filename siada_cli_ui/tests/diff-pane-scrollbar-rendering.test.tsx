@@ -37,6 +37,7 @@ let app: ReturnType<typeof render> | undefined;
 afterEach(() => {
   app?.unmount(); app?.cleanup(); app = undefined;
   handlers.clear(); clipboard.copy.mockClear();
+  dimensions.rows = 30;
 });
 
 function mouse(name: string, x: number, y: number) {
@@ -67,7 +68,53 @@ const view: DiffViewState = {
   })),
 };
 
+const tableMessages: Message[] = [
+  { id: 'table-question', type: 'user', author: 'Synthetic', timestamp: '', content: 'Synthetic table check' },
+  {
+    id: 'table-answer', type: 'agent', author: 'Synthetic', timestamp: '', metadata: { subtype: 'answer' },
+    content: [
+      '| 章节 | 内容 |',
+      '| --- | --- |',
+      '| 0. 术语与背景 | dsh / ACP / 渠道 / gap 标记定义，以及「为什么两件事绑在一起」 |',
+      '| 1. 目标与范围 | 三阶段目标 + 4 条非目标 |',
+    ].join('\n'),
+  },
+];
+
 describe('docked diff rendering during conversation scrollbar movement', () => {
+  it('keeps a markdown table inside the narrowed conversation column', async () => {
+    dimensions.columns = 120;
+    dimensions.rows = 45;
+    const width = clampDiffPaneWidth(DIFF_PANE_DEFAULT_WIDTH, dimensions.columns);
+    const leftWidth = dimensions.columns - width - DIFF_RAIL_WIDTH;
+    const stdout = Object.assign(new PassThrough(), dimensions);
+    const screen = new TerminalScreen(dimensions.rows, dimensions.columns);
+    stdout.on('data', chunk => screen.feed(chunk.toString()));
+    app = render(<AppProvider><MainLayout messages={tableMessages}
+      workingDir="/synthetic/project" onSendMessage={() => {}} model="synthetic"
+      bannerInHistory
+      diffPaneWidth={width} diffPane={({ width, height }) => <GitDiffView
+        view={view} width={width} height={height} docked focused={false}
+        onClose={() => {}} onToggleFile={() => {}} onToggleAll={() => {}}
+        onSelectCommit={() => {}} onShowWorkingTree={() => {}} />} />
+    </AppProvider>, {
+      stdout, stdin: new PassThrough(), patchConsole: false, exitOnCtrlC: false, maxFps: 0,
+      alternateBuffer: true, incrementalRendering: false,
+      onRender: () => {},
+    });
+    await vi.waitFor(() => expect(screen.display()).toContain('dsh / ACP'));
+    const left = (line: string) => sliceByWidth(line, 0, leftWidth);
+    const rows = screen.display().split('\n').map(left);
+    const top = rows.find(line => line.includes('┌'));
+    expect(top, screen.display()).toBeDefined();
+    expect(top!.trimEnd().endsWith('┐'), screen.display()).toBe(true);
+    const tableRows = rows.filter(line => line.trimStart().startsWith('│'));
+    expect(tableRows.length, screen.display()).toBeGreaterThan(0);
+    for (const row of tableRows) {
+      expect(row.match(/│/g), screen.display()).toHaveLength(3);
+    }
+  });
+
   it.each([80, 120, 160].flatMap(columns => [false, true].flatMap(incremental =>
     [false, true].map(presentation => ({ columns, incremental, presentation })),
   )))('keeps separator and history cells intact at $columns columns (incremental=$incremental, presentation=$presentation)', async ({ columns, incremental, presentation }) => {

@@ -22,6 +22,14 @@ class CommandScope:
         with self.lock:
             self.processes.discard(process)
 
+    def cancel_ptys(self) -> None:
+        """Signal owned terminals without waiting for unrelated subprocesses."""
+        self.event.set()
+        with self.lock:
+            terminals = tuple(p for p in self.processes if hasattr(p, "kill_group"))
+        for terminal in terminals:
+            terminal.kill_group()
+
     def cancel(self):
         from siada.tools.coder.cmd_runner import kill_process_tree
 
@@ -29,6 +37,9 @@ class CommandScope:
         with self.lock:
             processes = tuple(self.processes)
         for process in processes:
+            if hasattr(process, "kill_group"):
+                process.kill_group()
+                continue
             alive = process.isalive() if hasattr(process, "isalive") else process.poll() is None
             if alive:
                 kill_process_tree(process.pid)

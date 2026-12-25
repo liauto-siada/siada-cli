@@ -21,6 +21,7 @@ from siada.agent_hub.coder.prompt import code_gen_prompt
 from siada.agent_hub.coder.prompt.sections.capabilities import get_capabilities_section
 from siada.foundation.code_agent_context import CodeAgentContext
 from siada.tools.agent.run_subtask import run_subtask
+from tests.tools.agent.subtask_fakes import admit_subtask
 
 
 # Model names covering both prompt families (native-patch vs default).
@@ -114,12 +115,12 @@ class TestToolLevelGuard(unittest.IsolatedAsyncioTestCase):
     async def test_invocation_proceeds_when_enabled(self):
         with patch(
             "siada.tools.agent.run_subtask.run_subtask_impl",
-            new=AsyncMock(return_value="sub-agent summary"),
+            new=AsyncMock(side_effect=admit_subtask),
         ):
             result = await run_subtask.on_invoke_tool(
                 self._tool_context(True), json.dumps({"instruction": "do something"})
             )
-        self.assertEqual(result, "sub-agent summary")
+        self.assertEqual(set(json.loads(result)), {"agent_id", "task_id"})
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 """Proactive task discovery module."""
 
-# Lazy imports to avoid triggering heavy dependency chains (e.g. file_operator → openhands_aci)
-# when only DaemonManager or PIDManager is needed (e.g. daemon_commands.py).
+# Lazy imports to avoid triggering heavy dependency chains when only
+# DaemonManager or PIDManager is needed (e.g. daemon_commands.py).
 # Callers that need ProactiveAgent or SiadaDaemon should import them directly from their modules.
 
 

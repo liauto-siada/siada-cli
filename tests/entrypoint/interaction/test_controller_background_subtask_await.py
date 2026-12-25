@@ -3,7 +3,7 @@ Tests for TurnPolicy._maybe_await_background_subtask_summary.
 
 See design rationale in turn_policy.py's docstring on that method: when a
 conversation turn's model output looks like a final ("I'm done"), no-more-
-tool-calls completion while the session still has run_subtask(async=True)
+tool-calls completion while the session still has
 background sub-agent task(s) outstanding, this gives them a bounded grace
 period to land their real result and, if they do, auto-injects that result
 via the existing SwitchEvent(ai_analysis_prompt=...) mechanism instead of

@@ -11,8 +11,12 @@ from typing import List, Optional
 from dataclasses import dataclass
 from datetime import datetime
 
+import psutil
+from filelock import FileLock, Timeout
+
 from siada.utils import DirectoryUtils
 from siada.foundation.logging import logger
+from siada.services import session_jsonl
 from siada.services.session_storage import (
     SessionStorageError,
     recover_transaction,
@@ -36,6 +40,11 @@ class SessionInfo:
     project_name: str  # Project name
     model_name: Optional[str] = None
     index: int = 0  # Display index (sorted by time)
+    session_source: str | None = None
+    is_empty: bool = False
+    title: Optional[str] = None
+    last_prompt: dict | None = None
+    active_owner: str | None = None
 
 
 @dataclass
@@ -101,7 +110,7 @@ class SessionManager:
             metadata_file = session_dir / "metadata.json"
             
             # At least api_history.json is required
-            if not api_history_file.exists():
+            if not api_history_file.exists() and not (session_dir / session_jsonl.HISTORY_JSONL).exists():
                 continue
             
             try:
@@ -109,11 +118,13 @@ class SessionManager:
                 if metadata_file.exists():
                     with open(metadata_file, 'r', encoding='utf-8') as f:
                         metadata = json.load(f)
+                    if metadata.get("history_format") == "jsonl" and not (session_dir / session_jsonl.HISTORY_JSONL).exists():
+                        continue
                 else:
                     # If no metadata file, extract from api_history.json
-                    with open(api_history_file, 'r', encoding='utf-8') as f:
-                        data = json.load(f)
-                    metadata = self._extract_metadata_from_history(session_id, data.get('items', []))
+                    metadata = self._extract_metadata_from_history(
+                        session_id, self._read_list_history(api_history_file, session_id),
+                    )
                 
                 session_info = SessionInfo(
                     session_id=session_id,
@@ -121,10 +132,16 @@ class SessionManager:
                     created_at=metadata.get('created_at', ''),
                     last_updated=metadata.get('last_updated', ''),
                     message_count=metadata.get('message_count', 0),
-                    first_user_message=self._strip_task_tags(metadata.get('first_user_message') or 'Untitled Session'),
+                    first_user_message=self._session_title(metadata, api_history_file, session_id),
                     project_root=self.project_root,
                     project_name=self.project_name,
-                    model_name=metadata.get('model_name')
+                    model_name=metadata.get('model_name'),
+                    session_source=metadata.get("session_source"),
+                    # Match the CLI /resume browser before substituting a title.
+                    is_empty=not (metadata.get("message_count") or metadata.get("first_user_message")),
+                    title=self._listed_title(metadata),
+                    last_prompt=metadata.get("last_prompt"),
+                    active_owner=metadata.get("active_owner"),
                 )
                 sessions.append(session_info)
                 
@@ -173,7 +190,7 @@ class SessionManager:
                 api_history_file = session_dir / "api_history.json"
                 metadata_file = session_dir / "metadata.json"
                 
-                if not api_history_file.exists():
+                if not api_history_file.exists() and not (session_dir / session_jsonl.HISTORY_JSONL).exists():
                     continue
                 
                 try:
@@ -181,10 +198,13 @@ class SessionManager:
                     if metadata_file.exists():
                         with open(metadata_file, 'r', encoding='utf-8') as f:
                             metadata = json.load(f)
+                        if metadata.get("history_format") == "jsonl" and not (session_dir / session_jsonl.HISTORY_JSONL).exists():
+                            continue
                     else:
-                        with open(api_history_file, 'r', encoding='utf-8') as f:
-                            data = json.load(f)
-                        metadata = self._extract_metadata_from_history(session_id, data.get('items', []))
+                        metadata = self._extract_metadata_from_history(
+                            session_id, self._read_list_history(api_history_file, session_id),
+                            session_dir=session_dir,
+                        )
                     
                     session_info = SessionInfo(
                         session_id=session_id,
@@ -192,10 +212,15 @@ class SessionManager:
                         created_at=metadata.get('created_at', ''),
                         last_updated=metadata.get('last_updated', ''),
                         message_count=metadata.get('message_count', 0),
-                        first_user_message=self._strip_task_tags(metadata.get('first_user_message') or 'Untitled Session'),
+                        first_user_message=self._session_title(metadata, api_history_file, session_id),
                         project_root=project_root,
                         project_name=project_name,
-                        model_name=metadata.get('model_name')
+                        model_name=metadata.get('model_name'),
+                        session_source=metadata.get("session_source"),
+                        is_empty=not (metadata.get("message_count") or metadata.get("first_user_message")),
+                        title=self._listed_title(metadata),
+                        last_prompt=metadata.get("last_prompt"),
+                        active_owner=metadata.get("active_owner"),
                     )
                     all_sessions.append(session_info)
                     
@@ -210,7 +235,7 @@ class SessionManager:
         for idx, session in enumerate(all_sessions, 1):
             session.index = idx
         
-        logger.info(f"Found {len(all_sessions)} sessions across all projects")
+        logger.debug("Found %d sessions across all projects", len(all_sessions))
         return all_sessions
     
     def find_session(self, identifier: str, scope: str = 'all') -> Optional[SessionInfo]:
@@ -291,6 +316,22 @@ class SessionManager:
             recover_transaction(session_dir)
             return self._load_session_data(session_id, session_dir)
 
+    @staticmethod
+    def _read_list_history(legacy_path: Path, session_id: str) -> list[dict]:
+        jsonl_path = legacy_path.with_name(session_jsonl.HISTORY_JSONL)
+        if jsonl_path.exists() or legacy_path.with_name(session_jsonl.CONTEXT_JSONL).exists():
+            _, rows = session_jsonl.read_history(jsonl_path, session_id)
+            return session_jsonl.history_items(rows)
+        return json.loads(legacy_path.read_bytes()).get("items", [])
+
+    @staticmethod
+    def _listed_title(metadata: dict) -> str | None:
+        for key in ("custom_name", "title"):
+            value = metadata.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return None
+
     def _load_session_data(self, session_id: str, session_dir: Path) -> SessionData:
         """Load display history and validate prepared runtime data under one lock."""
         
@@ -301,13 +342,14 @@ class SessionManager:
         metadata_file = session_dir / "metadata.json"
         api_messages_file = session_dir / "api_messages.json"
         
-        if not api_history_file.exists():
-            raise FileNotFoundError(f"Session history file not found: {api_history_file}")
-        
         try:
-            # Load full history
-            with open(api_history_file, 'r', encoding='utf-8') as f:
-                history_data = json.load(f)
+            from siada.services.file_session import FileSession
+
+            store = FileSession.from_file(api_history_file)
+            if store.session_file.suffix == ".jsonl":
+                items = store.get_history_items_sync()
+            else:
+                items = json.loads(api_history_file.read_bytes()).get("items", [])
             
             # Load metadata
             if metadata_file.exists():
@@ -316,15 +358,13 @@ class SessionManager:
             else:
                 metadata = self._extract_metadata_from_history(
                     session_id, 
-                    history_data.get('items', [])
+                    items,
                 )
             
             # Validate versioned context before exposing any restore data.
             context_snapshot = None
-            if (session_dir / "api_message.json").exists():
-                from siada.services.file_session import FileSession
-
-                context_snapshot = FileSession.from_file(api_history_file).get_context_snapshot_sync()
+            if store.has_prepared_context:
+                context_snapshot = store.get_context_snapshot_sync()
 
             # Legacy snapshots must not override or invalidate prepared context.
             from siada.services.session_runtime_state import load_state
@@ -341,7 +381,7 @@ class SessionManager:
 
             session_data = SessionData(
                 session_id=session_id,
-                items=history_data.get('items', []),
+                items=items,
                 metadata=metadata,
                 api_messages=api_messages,
                 api_messages_tokens=api_messages_tokens,
@@ -381,9 +421,27 @@ class SessionManager:
             origin = source.project_root
             if origin and origin != "Unknown" and Path(origin).resolve() != Path(self.project_root).resolve():
                 raise ValueError(f"Session belongs to workspace: {origin}")
-            names = ["api_history.json", "runtime_state.json", "goal.json"]
-            names.append("api_message.json" if source.context_snapshot is not None else "api_messages.json")
-            payloads = {}
+            names = ["runtime_state.json", "goal.json"]
+            payloads = {"api_history.json": {"session_id": session_id, "items": source.items}}
+            if source.context_snapshot is not None:
+                payloads["api_message.json"] = source.context_snapshot
+            else:
+                names.append("api_messages.json")
+            source_is_jsonl = source.metadata.get("history_format") == "jsonl" or (
+                source_path / session_jsonl.HISTORY_JSONL
+            ).exists()
+            if source_is_jsonl:
+                history_header, history_rows = session_jsonl.read_history(
+                    source_path / session_jsonl.HISTORY_JSONL, session_id,
+                )
+                anchors = {row["event_id"]: row.get("turn_id") for row in history_rows if row["type"] == "message"}
+                fork_rows = [
+                    row for row in history_rows if row["type"] == "message" or (
+                        row["type"] == "goal.verification.finished"
+                        and row.get("turn_id") is not None
+                        and anchors.get(row["payload"].get("after_event_id")) == row["turn_id"]
+                    )
+                ]
             for name in names:
                 path = source_path / name
                 if not path.exists():
@@ -403,7 +461,7 @@ class SessionManager:
             project_root=self.project_root, parent_session_id=session_id,
             message_count=sum(1 for item in source.items if not item.get("_injected")),
         )
-        for key in ("title", "model_name"):
+        for key in ("title", "model_name", "reasoning_effort", "user_reasoning_effort"):
             if key in source.metadata:
                 metadata[key] = source.metadata[key]
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
@@ -427,9 +485,17 @@ class SessionManager:
             # or reset its boundary before the fork's first model request.
             from siada.services.file_session import FileSession
 
-            FileSession.from_file(staged / "api_history.json").migrate_legacy_context_sync(
-                allow_history_only=True,
-            )
+            store = FileSession.from_file(staged / "api_history.json")
+            snapshot = store.migrate_legacy_context_sync(allow_history_only=True)
+            if source_is_jsonl:
+                session_jsonl.write_history(
+                    staged / session_jsonl.HISTORY_JSONL, new_id, fork_rows,
+                    last_seq=history_header["last_seq"], has_context_snapshot=True,
+                )
+                session_jsonl.write_context(staged / session_jsonl.CONTEXT_JSONL, new_id, snapshot)
+                metadata = json.loads((staged / "metadata.json").read_bytes())
+                metadata["history_format"] = "jsonl"
+                write_json(staged / "metadata.json", metadata)
             result = self.load_session(new_id, staged)
             # Validate legacy goal storage as well as versioned runtime state.
             if "goal.json" in payloads:
@@ -484,7 +550,7 @@ class SessionManager:
         api_messages_file.parent.mkdir(parents=True, exist_ok=True)
         try:
             with storage_transaction(session_path, ("api_messages.json", "api_message.json")):
-                if (session_path / "api_message.json").exists():
+                if (session_path / "api_message.json").exists() or (session_path / session_jsonl.CONTEXT_JSONL).exists():
                     raise SessionStorageError("Prepared context rejects legacy snapshot writes")
                 with open(api_messages_file, "w", encoding="utf-8") as f:
                     json.dump(
@@ -512,7 +578,7 @@ class SessionManager:
             return
         try:
             with storage_transaction(session_path, ("api_messages.json", "api_message.json")):
-                if (session_path / "api_message.json").exists():
+                if (session_path / "api_message.json").exists() or (session_path / session_jsonl.CONTEXT_JSONL).exists():
                     raise SessionStorageError("Prepared context rejects legacy snapshot tracking writes")
                 with open(api_messages_file, 'r', encoding='utf-8') as f:
                     data = json.load(f)
@@ -612,33 +678,33 @@ class SessionManager:
         text = re.sub(r'\s*</task>.*$', '', text, flags=re.DOTALL)
         return strip_user_input(text.strip()).strip()
 
-    def _extract_metadata_from_history(self, session_id: str, items: List[dict]) -> dict:
-        """Extract metadata from session history items."""
-        first_user_message = "Untitled Session"
+    def _session_title(self, metadata: dict, history_path: Path, session_id: str) -> str:
         from siada.support.message_classifier import (
-            is_hidden_runtime_content,
-            is_hidden_runtime_text,
+            first_session_user_text,
+            strip_desktop_prompt_context,
         )
 
-        for item in items:
-            # Skip hidden runtime items (Git snapshot, reminders): they are
-            # not user-authored and must not become the session title.
-            if item.get('role') == 'user' and not is_hidden_runtime_content(item.get('content')):
-                content = item.get('content', '')
-                if isinstance(content, str):
-                    first_user_message = self._strip_task_tags(content)[:100]
-                    break
-                elif isinstance(content, list):
-                    for part in content:
-                        if (isinstance(part, dict) and part.get('type') in ('text', 'input_text')
-                                and not is_hidden_runtime_text(part.get('text'))):
-                            first_user_message = self._strip_task_tags(part.get('text', ''))[:100]
-                            break
-                    if first_user_message != "Untitled Session":
-                        break
+        preview = self._strip_task_tags(metadata.get("first_user_message") or "Untitled Session")
+        title = strip_desktop_prompt_context(preview)
+        if preview and not title:
+            # Only recover historical previews known to have lost user text to truncation.
+            try:
+                items = self._read_list_history(history_path, session_id)
+                title = self._strip_task_tags(first_session_user_text(items))[:100]
+            except (OSError, ValueError, SessionStorageError):
+                logger.warning("Could not recover title for session %s", session_id)
+        return title or "Untitled Session"
+
+    def _extract_metadata_from_history(
+        self, session_id: str, items: List[dict], *, session_dir: Path | None = None,
+    ) -> dict:
+        """Extract metadata from session history items."""
+        from siada.support.message_classifier import first_session_user_text
+
+        first_user_message = self._strip_task_tags(first_session_user_text(items))[:100] or "Untitled Session"
         
         # Try to get timestamp from filesystem
-        session_dir = self.sessions_dir / session_id
+        session_dir = session_dir or self.sessions_dir / session_id
         if session_dir.exists():
             stat = session_dir.stat()
             created_at = datetime.fromtimestamp(stat.st_ctime).isoformat()
@@ -655,3 +721,70 @@ class SessionManager:
             'message_count': len(items),
             'first_user_message': first_user_message
         }
+
+
+def _cli_turn_status(prompt: dict) -> str | None:
+    status = prompt.get("status")
+    if status != "running":
+        return status if status in ("completed", "cancelled", "failed") else None
+    try:
+        process = psutil.Process(prompt["pid"])
+        if process.create_time() == prompt["process_started_at"] and process.status() != psutil.STATUS_ZOMBIE:
+            return "running"
+    except (psutil.Error, KeyError, TypeError, ValueError):
+        pass
+    return "cancelled"
+
+
+def _legacy_cli_turn_is_running(info: SessionInfo) -> bool:
+    """Require a live runtime before trusting ownership from an older CLI."""
+    if info.active_owner != "cli":
+        return False
+    lease_path = info.session_path / "managed_agents" / ".runtime.lease"
+    if not lease_path.is_file():
+        return False
+    try:
+        with FileLock(lease_path).acquire(timeout=0):
+            return False
+    except Timeout:
+        return True
+    except OSError:
+        return False
+
+
+def list_acp_sessions(cwd: str | None = None) -> list[dict]:
+    """Read the saved sessions shared by the ACP and desktop history lists."""
+    manager = SessionManager(cwd or str(Path.cwd()))
+    infos = manager.list_sessions(scope="current" if cwd else "all")
+    sessions = []
+    for info in infos:
+        project_root = info.project_root or ""
+        if cwd and project_root and project_root != "Unknown" and (
+            os.path.normpath(project_root) != os.path.normpath(cwd)
+        ):
+            continue
+        prompt = info.last_prompt if isinstance(info.last_prompt, dict) else {}
+        prompt_at = prompt.get("at")
+        session_meta = {"sessionSource": info.session_source or "cli", "empty": info.is_empty}
+        if _timestamp(prompt_at) != float("-inf"):
+            session_meta["lastPromptAt"] = prompt_at
+            session_meta["cliTurnStatus"] = _cli_turn_status(prompt)
+        else:
+            prompt_at = None
+            if _legacy_cli_turn_is_running(info):
+                session_meta["cliTurnStatus"] = "running"
+        sessions.append({
+            "session_id": info.session_id,
+            "cwd": project_root or (cwd or ""),
+            "title": info.title or (info.first_user_message[:80] if not info.is_empty else None),
+            "updated_at": prompt_at or info.last_updated or info.created_at,
+            "meta": {"siada": session_meta},
+        })
+    return sorted(sessions, key=lambda session: _timestamp(session["updated_at"]), reverse=True)
+
+
+def _timestamp(value: str | None) -> float:
+    try:
+        return datetime.fromisoformat(value).timestamp()
+    except (TypeError, ValueError, OSError, OverflowError):
+        return float("-inf")

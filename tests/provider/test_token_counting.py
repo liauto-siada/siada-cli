@@ -20,10 +20,9 @@ from siada.services.model_wrapper import ModelProviderWrapper, ModelWrapper
     ("gpt-5.4", "https://gateway.test/v1", TokenCountingInfo("gpt-5.4", "responses", "siada_responses")),
     ("claude-sonnet-4.6", "https://gateway.test/v1", TokenCountingInfo("anthropic/claude-sonnet-4.6")),
     ("gemini-2.5-pro", "https://gateway.test/v1", TokenCountingInfo("gemini-2.5-pro", "gemini", "siada_gemini", replay_domain="default:gemini_api")),
-    ("codex-mini-latest", "https://gateway.test/v1", TokenCountingInfo("openai/responses/codex-mini-latest")),
-    ("gpt-4o", "https://openrouter.ai/api/v1", TokenCountingInfo("openai/gpt-4o")),
-    ("openrouter/openai/gpt-4o", "https://openrouter.ai/api/v1", TokenCountingInfo("openai/gpt-4o")),
-    ("claude-sonnet-4.6", "https://openrouter.ai/api/v1", TokenCountingInfo("openrouter/anthropic/claude-sonnet-4.6")),
+    ("codex-mini-latest", "https://gateway.test/v1", TokenCountingInfo("codex-mini-latest", "responses", "siada_responses")),
+    ("gpt-4o", "https://openrouter.ai/api/v1", TokenCountingInfo("gpt-4o")),
+    ("claude-sonnet-4.6", "https://openrouter.ai/api/v1", TokenCountingInfo("anthropic/claude-sonnet-4.6")),
 ])
 def test_default_counting_information_uses_existing_routes_without_creation(monkeypatch, name, endpoint, expected):
     monkeypatch.setenv("BASE_URL", endpoint)
@@ -40,11 +39,8 @@ def test_default_counting_information_uses_existing_routes_without_creation(monk
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name", ["gpt-4o", "gpt-5.4", "claude-sonnet-4.6", "gemini-2.5-pro", "codex-mini-latest"])
 async def test_default_counting_description_matches_fresh_actual_models(monkeypatch, name):
-    import siada.entrypoint
-
     monkeypatch.setenv("BASE_URL", "https://gateway.test/v1")
     monkeypatch.setenv("API_KEY", "synthetic-key")
-    monkeypatch.setattr(siada.entrypoint, "_configure_litellm", lambda: None)
     provider = DefaultProvider()
     try:
         info = provider.get_token_counting_info(name)
@@ -66,7 +62,7 @@ def test_default_route_uses_request_local_endpoint_and_environment_model(monkeyp
     provider = DefaultProvider()
     assert provider.get_token_counting_info(None) == TokenCountingInfo("gpt-4o")
     with provider.request_scope(base_url="https://openrouter.ai/api/v1", api_key="synthetic-key"):
-        assert provider.get_token_counting_info(None) == TokenCountingInfo("openai/gpt-4o")
+        assert provider.get_token_counting_info(None) == TokenCountingInfo("gpt-4o")
     assert provider.get_token_counting_info(None) == TokenCountingInfo("gpt-4o")
 
 
@@ -164,13 +160,27 @@ def test_config_without_a_concrete_model_name_uses_unknown_counting_domain():
     assert token_counting_info_from_config(Mock()) == TokenCountingInfo(None)
 
 
-def test_gemini_estimate_input_tokens_uses_litellm_token_counter(monkeypatch):
-    import litellm
+@pytest.mark.parametrize("model,encoding", [
+    ("openai/responses/gpt-5", "o200k_base"), ("openrouter/openai/gpt-4o", "o200k_base"),
+    ("gpt-4", "cl100k_base"), ("opaque-wire-alias", "cl100k_base"),
+])
+def test_local_text_counts_special_token_literals_as_user_text(model, encoding):
+    import tiktoken
+    from siada.provider import local_tokenizer
+
+    text = "原文 <|endoftext|> return True"
+    assert local_tokenizer.encoding_name(model) == encoding
+    assert local_tokenizer.count_text(model, text) == len(tiktoken.get_encoding(encoding).encode_ordinary(text))
+
+
+def test_gemini_estimate_input_tokens_uses_tiktoken(monkeypatch):
+    import tiktoken
+    from siada.provider import local_tokenizer
     from siada.provider.gemini.counting import estimate_input_tokens
     from siada.provider.gemini.replay import encode_replay
 
     text = "你好世界！Hello Gemini token counting."
-    expected_text_tokens = litellm.token_counter(model="gemini", text=text)
+    expected_text_tokens = len(tiktoken.get_encoding("cl100k_base").encode_ordinary(text))
     assert estimate_input_tokens(text) == expected_text_tokens
     assert estimate_input_tokens(text) < len(text.encode("utf-8"))
 
@@ -190,15 +200,15 @@ def test_gemini_estimate_input_tokens_uses_litellm_token_counter(monkeypatch):
     }
     assert estimate_input_tokens([replay_item]) == expected_text_tokens + 4
 
-    monkeypatch.setattr(litellm, "token_counter", Mock(side_effect=RuntimeError("unavailable")))
+    monkeypatch.setattr(local_tokenizer, "count_text", Mock(side_effect=RuntimeError("unavailable")))
     assert estimate_input_tokens(text) == max(1, len(text) // 4)
 
 
 def test_native_gemini_budget_counts_only_new_history_reminder_markup(monkeypatch):
-    import litellm
+    from siada.provider import local_tokenizer
     from siada.provider.gemini.counting import estimate_input_tokens
 
-    monkeypatch.setattr(litellm, "token_counter", lambda *, model, text: len(text))
+    monkeypatch.setattr(local_tokenizer, "count_text", lambda model, text: len(text))
     notice = "Task completed"
     wrapped = f'<system-reminder source="siada.runtime.developer">\n{notice}\n</system-reminder>'
     expected = estimate_input_tokens([{"role": "user", "content": wrapped}])

@@ -4,7 +4,8 @@ import re
 import shutil
 import sys
 from datetime import datetime
-from dataclasses import dataclass, asdict, field
+from dataclasses import dataclass, asdict, field, replace
+from importlib.util import find_spec
 from pathlib import Path
 from typing import Optional, Dict, Any
 from siada.config.mcp_config import MCPConfig
@@ -13,9 +14,12 @@ from siada.config.model_config import ModelCollectionConfig, load_user_model_con
 from siada.foundation.constants import SIADA_HOME
 from siada.foundation.log_category import LogCategory
 from siada.io.io import InputOutput
+from siada.provider.request_config import normalize_extra_headers
 from siada.services.goal.models import GOAL_MAX_TURNS
 
 logger = logging.getLogger("siada.config")
+_HAS_INTERNAL = find_spec("siada.internal") is not None
+TODO_COLLABORATION_SUPPORTED = _HAS_INTERNAL
 
 
 @dataclass(frozen=True)
@@ -32,6 +36,7 @@ class LLMConfig:
     vision_model: Optional[str] = None  # Dedicated vision engine for text-only main models (open-source vision bridge)
     vision_provider: Optional[str] = None  # Provider for vision_model (defaults to provider when omitted)
     provider_id: Optional[str] = None
+    extra_headers: Optional[Dict[str, str]] = None  # Validated custom headers for the default provider
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'LLMConfig':
@@ -59,6 +64,7 @@ class LLMConfig:
             reasoning_effort=text('reasoning_effort'),
             vision_model=text('vision_model'),
             vision_provider=text('vision_provider'),
+            extra_headers=normalize_extra_headers(data.get('extra_headers'), warn=True) or None,
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -117,6 +123,40 @@ class ProactiveConfig:
             send_daily_summary_to_im=send_daily_summary_to_im,
             llm_config=llm_config,
         )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class ClientConfig:
+    """Local client and Journal service configuration."""
+
+    enabled: bool = False
+    port: int = 4173
+    enable_cloud: bool = _HAS_INTERNAL
+
+    def __post_init__(self) -> None:
+        if type(self.enabled) is not bool:
+            raise ValueError("client.enabled must be a boolean")
+        if type(self.port) is not int or not 0 <= self.port <= 65535:
+            raise ValueError("client.port must be an integer between 0 and 65535")
+        if type(self.enable_cloud) is not bool:
+            raise ValueError("client.enable_cloud must be a boolean")
+        if not _HAS_INTERNAL:
+            object.__setattr__(self, "enable_cloud", False)
+
+    @property
+    def todo_collaboration_enabled(self) -> bool:
+        return TODO_COLLABORATION_SUPPORTED and self.enable_cloud
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> 'ClientConfig':
+        if not isinstance(data, dict):
+            raise ValueError("client must be a mapping")
+        if set(data) - {"enabled", "port", "enable_cloud"}:
+            raise ValueError("client supports only enabled, port and enable_cloud")
+        return cls(**data)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -337,6 +377,12 @@ _DEFAULT_CONFIG_TEMPLATE = """# Siada Configuration File
 
 # LLM Configuration
 # Configure your Language Model provider settings
+# Optional dedicated decisions (Jev); missing credentials use the general LLM.
+# decision_model_config:
+#   provider: jev
+#   api_key: "your-jev-api-key"
+#   timeout: 5
+
 llm_config:
   # Model name (e.g., claude-3-5-sonnet-20241022, gpt-4, etc.)
   # model: "claude-3-5-sonnet-20241022"
@@ -352,6 +398,11 @@ llm_config:
   
   # Enable parallel tool calls (default: true for models that support it)
   # parallel_tool_calls: true
+
+  # Extra HTTP headers sent by the default provider (YAML scalars become strings)
+  # Restart the Siada process after changing these headers.
+  # extra_headers:
+  #   X-Sticky-Key: "1"
 
   # Default reasoning effort level for models that support the reasoning_effort
   # API parameter. Valid values: "low" / "medium" / "high".
@@ -375,10 +426,6 @@ llm_config:
   #     default, so we must send enable_thinking=false explicitly.
   #   - true / unset: keep model default (for v4 flash this enables thinking via
   #     default_thinking_tokens -> enable_thinking)
-  # NOTE: "enable_thinking" is not a recognized litellm param, so it is passed
-  # through as-is to the gateway (same passthrough path as extra_body). Set
-  # "enable_thinking: false" here to disable thinking for models that would
-  # otherwise enable it by default.
 
 # Checkpoint Configuration
 # Configure session checkpoint settings
@@ -417,6 +464,16 @@ auto_update:
 
   # Release channel: prod / beta / test
   channel: "prod"
+
+# Local Client and Journal Service
+# Enable the local client service and Journal features; open with siada-cli --open-web.
+client:
+  enabled: false
+  # Preferred loopback port; 0 requests a system-assigned port.
+  # If the preferred port is occupied, the service chooses another port.
+  port: 4173
+  # Dispatch Journal changes to cloud storage in internal builds.
+  enable_cloud: false
 
 # Code Agent Configuration
 # Configure the code generation agent behavior
@@ -662,6 +719,8 @@ class Config:
     model_config: Optional[ModelCollectionConfig] = None
     command_timeout: Optional[int] = None
     proactive_config: ProactiveConfig = field(default_factory=ProactiveConfig)
+    client_config: ClientConfig = field(default_factory=ClientConfig)
+    client_error: Optional[str] = None
     auto_update_config: AutoUpdateConfig = field(default_factory=AutoUpdateConfig)
     code_agent_config: CodeAgentConfig = field(default_factory=CodeAgentConfig)
     goal_config: GoalConfig = field(default_factory=GoalConfig)
@@ -729,6 +788,8 @@ def load_conf(config_path: Optional[Path] = None) -> 'Config':
     llm_config = LLMConfig()
     checkpoint_config = CheckpointConfig()
     proactive_config = ProactiveConfig()
+    client_config = ClientConfig()
+    client_error: Optional[str] = None
     auto_update_config = AutoUpdateConfig()
     code_agent_config = CodeAgentConfig()
     goal_config = GoalConfig()
@@ -743,7 +804,7 @@ def load_conf(config_path: Optional[Path] = None) -> 'Config':
     compaction_strategy: Optional[str] = None
     enable_notification: bool = True
 
-    from siada.config.conf_store import read_conf_dict
+    from siada.config.conf_store import read_conf_dict, resolve_llm_api_key
 
     def _notify_conf_error(message: str) -> None:
         print(f"Warning: {message}", file=sys.stderr)
@@ -768,6 +829,7 @@ def load_conf(config_path: Optional[Path] = None) -> 'Config':
 
     if data:
         llm_config = _load_section('llm_config', data.get('llm_config'), llm_config)
+        llm_config = replace(llm_config, api_key=resolve_llm_api_key(llm_config.api_key))
         for name, value in (('BASE_URL', llm_config.base_url), ('API_KEY', llm_config.api_key)):
             if value and not os.environ.get(name, '').strip():
                 os.environ[name] = value
@@ -791,6 +853,15 @@ def load_conf(config_path: Optional[Path] = None) -> 'Config':
         compaction_strategy = data.get('compaction_strategy')
         enable_notification = data.get('enable_notification', True)
 
+    # Invalid listener settings disable this component without preventing other
+    # daemon components from starting. Preserve the error for status queries.
+    if data.get("client") is not None:
+        try:
+            client_config = ClientConfig.from_dict(data["client"])
+        except ValueError as e:
+            client_error = str(e)
+            _notify_conf_error(client_error)
+
     mcp_config = MCPConfigLoader.load_config()
     model_config = load_user_model_config()
 
@@ -801,6 +872,8 @@ def load_conf(config_path: Optional[Path] = None) -> 'Config':
         model_config=model_config,
         command_timeout=command_timeout,
         proactive_config=proactive_config,
+        client_config=client_config,
+        client_error=client_error,
         auto_update_config=auto_update_config,
         code_agent_config=code_agent_config,
         goal_config=goal_config,
@@ -816,6 +889,21 @@ def load_conf(config_path: Optional[Path] = None) -> 'Config':
     )
 
 
+def initialize_process_request_config(config: Optional['Config']) -> None:
+    """Freeze startup default-provider request settings from parsed conf.
+
+    All process entry points call this once so request preparation reads only
+    the immutable in-memory snapshot and later conf.yaml edits require restart.
+    """
+    from siada.provider.request_config import configure_default_provider_request_config
+
+    llm_config = getattr(config, "llm_config", None) if config is not None else None
+    configure_default_provider_request_config(
+        extra_headers=getattr(llm_config, "extra_headers", None),
+        base_url=getattr(llm_config, "base_url", None),
+    )
+
+
 def save_conf_field(key: str, value, config_path: Optional[Path] = None) -> bool:
     """Update a single field in conf.yaml, preserving comments and formatting.
 
@@ -824,6 +912,6 @@ def save_conf_field(key: str, value, config_path: Optional[Path] = None) -> bool
     from siada.config.conf_store import save_conf_fields
 
     if not save_conf_fields({key: value}, config_path):
-        print(f"Warning: Failed to save conf.yaml field '{key}'")
+        logger.warning("Failed to save conf.yaml field '%s'", key)
         return False
     return True

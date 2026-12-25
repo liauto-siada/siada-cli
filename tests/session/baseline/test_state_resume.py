@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from siada.entrypoint.interaction.turn.models import TurnOutput, TurnType
-from siada.foundation.code_agent_context import RuntimeSource
+from siada.foundation.code_agent_context import CodeAgentContext, RuntimeSource
 from siada.models.agent_lifecycle import AgentMessage, MessageEventType
 from siada.services.goal import goal_storage, turn_hooks, verifier
 from siada.services.goal.models import Goal, GoalVerdict
@@ -390,6 +390,40 @@ async def test_different_cache_dimensions_are_isolated_and_same_session_reuses_c
     assert first_context is not second_context
     assert await SiadaRunner.get_context(first_agent, first, first.siada_config.workspace) is first_context
     assert len(built) == 2
+
+
+@pytest.mark.asyncio
+async def test_resume_with_early_agent_control_context_keeps_restored_state(baseline, monkeypatch):
+    from siada.services.agent_protocol import dispatch_agent_request
+    from siada.services.session_runtime_state import load_state
+
+    original = baseline.session("saved")
+    original.openai_session.add_items_sync([{"role": "user", "content": "Continue the saved task."}])
+    todo_write_impl(baseline.context(original), todos())
+    target = baseline.session("startup")
+    resume = ResumeService(original.siada_config.workspace)
+    data = resume.session_manager.load_session(original.session_id, original.openai_session.session_folder)
+    resume.restore_to_running_session(data, target, migrate_jsonl=True)
+
+    async def build(agent, workspace, session):
+        return CodeAgentContext(root_dir=workspace)
+
+    monkeypatch.setattr(SiadaRunner, "_build_agent_context", build)
+    workspace = target.siada_config.workspace
+    control_context = await SiadaRunner.get_context(SimpleNamespace(name="initial-agent"), target, workspace)
+    await dispatch_agent_request(
+        control_context, {"rootId": target.session_id, "action": "list"},
+    )
+    turn_context = await SiadaRunner.get_context(SimpleNamespace(name="selected-agent"), target, workspace)
+    await SiadaRunner._prepare_context_for_run(turn_context, target)
+
+    assert control_context.bound_session_id == original.session_id
+    assert turn_context.todos == todos()
+    assert len(turn_context.hook_pending_contexts) == 1
+    assert turn_context.hook_pending_contexts[0].startswith("[Session resume notice]")
+    state = load_state(original.openai_session.session_folder, original.session_id)
+    assert state["todos"] == [item.model_dump() for item in todos()]
+    assert state["pending_notifications"] == turn_context.hook_pending_contexts
 
 
 @pytest.mark.asyncio

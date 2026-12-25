@@ -14,8 +14,10 @@ Scope rules:
 """
 
 import asyncio
+import collections
 import json
 import threading
+import time
 from typing import Any, Callable, Optional
 
 from siada.foundation.logging import logger as logging
@@ -53,6 +55,19 @@ class ControllerUI:
         # Fully owned by ControllerUI (see sync_history_state/reset_history_state).
         self._known_sig: str = ""
         self._known_count: int = 0
+        self._known_snapshot: str | None = None
+        self._snapshot_lock = threading.Lock()
+        self._snapshot_epoch: int = 0
+        self._pending_snapshot_transitions: dict[str, str] = {}
+        from uuid import uuid4
+
+        self._history_binding_lock = threading.Lock()
+        self._history_nonce = uuid4().hex
+        self._sent_history_binding: dict | None = None
+        self._history_generation: int = 0
+        self._cancel_state_lock = threading.Lock()
+        self._recent_silent_cancels: dict[tuple[str, str], tuple[float, bool]] = {}
+        self._seen_cancel_request_ids: collections.deque[str] = collections.deque(maxlen=128)
 
         # Set by close(); prevents sends after shutdown.
         self._exiting: bool = False
@@ -73,11 +88,287 @@ class ControllerUI:
 
         self._send_if_acp(ACPMessageBuilder().build_cancelled(message))
 
-    def remember_history_state(self, session: RunningSession) -> None:
+    def _set_known_snapshot(self, snapshot_id: str | None) -> None:
+        with self._snapshot_lock:
+            self._known_snapshot = snapshot_id
+            self._snapshot_epoch += 1
+            self._pending_snapshot_transitions.clear()
+
+    def remember_history_state(self, session: RunningSession | None) -> None:
         """Record our own completed turn without replaying it to the UI."""
-        if session.openai_session:
+        if session and session.openai_session:
             self._known_sig = session.openai_session.last_signature
             self._known_count = session.openai_session.native_item_count
+            from siada.services.file_session import FileSession
+
+            if isinstance(session.openai_session, FileSession):
+                snapshot_id = session.openai_session.history_snapshot_id()
+                self._set_known_snapshot(snapshot_id)
+                self.publish_history_binding(session)
+
+    def _advance_known_snapshot(
+        self,
+        before_snapshot: str | None,
+        after_snapshot: str | None,
+        *,
+        epoch: int,
+    ) -> None:
+        """Advance _known_snapshot along contiguous local commit transitions only."""
+        if before_snapshot is None or after_snapshot is None:
+            return
+        with self._snapshot_lock:
+            if self._known_snapshot is None or epoch != self._snapshot_epoch:
+                return
+            if (
+                len(self._pending_snapshot_transitions) >= 64
+                and before_snapshot not in self._pending_snapshot_transitions
+            ):
+                # Evict the oldest orphaned edge so external-write gaps stay bounded.
+                self._pending_snapshot_transitions.pop(next(iter(self._pending_snapshot_transitions)))
+            self._pending_snapshot_transitions[before_snapshot] = after_snapshot
+            while self._known_snapshot in self._pending_snapshot_transitions:
+                self._known_snapshot = self._pending_snapshot_transitions.pop(self._known_snapshot)
+
+    def history_generation(self) -> int:
+        with self._history_binding_lock:
+            return self._history_generation
+
+    def _history_binding(self, session: RunningSession) -> dict | None:
+        from siada.services.file_session import FileSession
+
+        store = getattr(session, "openai_session", None)
+        with self._history_binding_lock:
+            nonce = self._history_nonce
+        return store.frontend_history_binding(nonce) if isinstance(store, FileSession) else None
+
+    def publish_history_binding(self, session: RunningSession) -> None:
+        binding = self._history_binding(session)
+        with self._history_binding_lock:
+            if binding == self._sent_history_binding:
+                return
+            self._sent_history_binding = binding
+        self.send_notification("ui/historyOperationBinding", binding or {})
+
+    def _record_silent_cancel(
+        self,
+        *,
+        session_id: str,
+        turn_id: str | None,
+        request_id: str | None,
+        silent: bool,
+    ) -> bool:
+        """Record a turn-cancel once per requestId; returns False on duplicate replay."""
+        now = time.monotonic()
+        with self._cancel_state_lock:
+            if request_id is not None:
+                if request_id in self._seen_cancel_request_ids:
+                    return False
+                self._seen_cancel_request_ids.append(request_id)
+            if turn_id is not None:
+                self._recent_silent_cancels = {
+                    key: value
+                    for key, value in self._recent_silent_cancels.items()
+                    if (now - value[0]) <= 30.0
+                }
+                self._recent_silent_cancels[(session_id, turn_id)] = (now, silent)
+        return True
+
+    def _persist_frontend_operation(
+        self,
+        store: Any,
+        params: dict,
+        nonce: str,
+        *,
+        received_at: str,
+        snapshot_epoch: int,
+    ) -> tuple[dict | None, bool]:
+        try:
+            recorded, created, before_snapshot, after_snapshot = store.record_frontend_operation_result(
+                params, nonce, received_at=received_at,
+            )
+        except Exception as error:
+            logging.warning(f"[ControllerUI] Failed to record frontend operation: {error}")
+            return None, False
+        if recorded is None or not created:
+            return recorded, False
+        self._advance_known_snapshot(before_snapshot, after_snapshot, epoch=snapshot_epoch)
+        return recorded, True
+
+    def handle_stdin_history_operation(
+        self,
+        params: dict,
+        *,
+        schedule_persist: Callable[[Callable[[], None]], None] | None = None,
+    ) -> None:
+        """Handle ui/historyOperation on the stdin reader thread without stalling ETX on cancel."""
+        if not isinstance(params, dict):
+            return
+        if params.get("type") != "ui.cancel_requested":
+            self.record_history_operation(params)
+            return
+
+        from siada.services import session_jsonl
+        from siada.services.file_session import FileSession
+        from siada.services.history_operation import operation_payload, valid_identifier
+
+        payload = operation_payload("ui.cancel_requested", params.get("payload"))
+        request_id = params.get("requestId")
+        if payload is None or not valid_identifier(request_id):
+            return
+        session = self._get_session()
+        store = getattr(session, "openai_session", None)
+        with self._history_binding_lock:
+            nonce = self._history_nonce
+            sent_binding = self._sent_history_binding
+        if (
+            not isinstance(store, FileSession)
+            or not isinstance(sent_binding, dict)
+            or params.get("sessionId") != store.session_id
+            or sent_binding.get("sessionId") != store.session_id
+            or params.get("binding") != sent_binding.get("binding")
+        ):
+            return
+
+        # Validate in memory and bind the target turn immediately so the stdin
+        # reader can proceed to the following ETX byte without waiting on disk.
+        target_session_id = store.session_id
+        target_turn_id = (
+            session_jsonl.active_turn_id(store)
+            if payload.get("target_kind") == "turn"
+            else None
+        )
+        accepted = self._record_silent_cancel(
+            session_id=target_session_id,
+            turn_id=target_turn_id,
+            request_id=request_id,
+            silent=payload.get("silent") is True,
+        )
+        if not accepted:
+            return
+
+        received_at = session_jsonl.timestamp()
+        with self._snapshot_lock:
+            snapshot_epoch = self._snapshot_epoch
+        persist_op = dict(params)
+
+        def _persist() -> None:
+            self._persist_frontend_operation(
+                store,
+                persist_op,
+                nonce,
+                received_at=received_at,
+                snapshot_epoch=snapshot_epoch,
+            )
+
+        if schedule_persist is not None:
+            schedule_persist(_persist)
+        else:
+            threading.Thread(
+                target=_persist,
+                daemon=True,
+                name="cancel-audit-persist",
+            ).start()
+
+    def record_history_operation(self, params: dict) -> None:
+        from siada.services.file_session import FileSession
+        from siada.services import session_jsonl
+
+        received_at = session_jsonl.timestamp()
+        with self._history_binding_lock:
+            nonce = self._history_nonce
+        session = self._get_session()
+        store = getattr(session, "openai_session", None)
+        if not isinstance(params, dict) or not isinstance(store, FileSession):
+            return
+        # Bind target session and turn on arrival so slow persistence never leaks into a later turn.
+        target_session_id = store.session_id
+        target_turn_id = session_jsonl.active_turn_id(store)
+        with self._snapshot_lock:
+            snapshot_epoch = self._snapshot_epoch
+        recorded, created = self._persist_frontend_operation(
+            store, params, nonce, received_at=received_at, snapshot_epoch=snapshot_epoch,
+        )
+        if recorded is None or not created:
+            return
+        if (
+            recorded["type"] == "ui.cancel_requested"
+            and recorded["payload"].get("target_kind") == "turn"
+            and target_turn_id is not None
+        ):
+            self._record_silent_cancel(
+                session_id=target_session_id,
+                turn_id=target_turn_id,
+                request_id=recorded.get("request_id"),
+                silent=recorded["payload"].get("silent") is True,
+            )
+
+    def consume_silent_cancel(
+        self,
+        *,
+        session_id: str | None = None,
+        turn_id: str | None = None,
+        max_age_seconds: float = 5.0,
+    ) -> bool:
+        """Return whether the validated turn-cancel for this session/turn requested silent suppression."""
+        if not session_id or not turn_id:
+            return False
+        now = time.monotonic()
+        with self._cancel_state_lock:
+            entry = self._recent_silent_cancels.pop((session_id, turn_id), None)
+        if entry is None:
+            return False
+        recorded_at, silent = entry
+        return silent and (now - recorded_at) <= max_age_seconds
+
+    def record_transcript_item(
+        self,
+        kind: str,
+        content: str,
+        *,
+        hook_event: str | None = None,
+        hook_status: str | None = None,
+        command: str | None = None,
+        command_id: str | None = None,
+        error: bool | None = None,
+        request_id: str | None = None,
+    ) -> None:
+        from siada.foundation.context import get_context_var
+        from siada.foundation.log_context import REQUEST_ID
+        from siada.services.file_session import FileSession
+
+        session = self._get_session()
+        store = getattr(session, "openai_session", None)
+        if not isinstance(store, FileSession):
+            return
+        resolved_request_id = request_id
+        if resolved_request_id is None:
+            ctx_req = get_context_var(REQUEST_ID)
+            if isinstance(ctx_req, str) and ctx_req:
+                resolved_request_id = ctx_req
+        with self._snapshot_lock:
+            snapshot_epoch = self._snapshot_epoch
+        try:
+            recorded, before_snapshot, after_snapshot = store.record_transcript_item_result(
+                kind,
+                content,
+                hook_event=hook_event,
+                hook_status=hook_status,
+                command=command,
+                command_id=command_id,
+                error=error,
+                request_id=resolved_request_id,
+            )
+            if recorded is not None:
+                self._advance_known_snapshot(before_snapshot, after_snapshot, epoch=snapshot_epoch)
+        except Exception as exc:
+            logging.warning(f"[ControllerUI] Failed to record transcript item: {exc}")
+
+    def register_transcript_observer(self) -> None:
+        """Bind main-transcript display persistence on IO for active interactive runs."""
+        if not self.config.acp_mode or not self.config.io:
+            return
+        self.config.io._transcript_observer = self.record_transcript_item
+        self.config.io._consume_silent_cancel = self.consume_silent_cancel
 
     # ------------------------------------------------------------------ #
     def _send_if_acp(self, message: Any) -> Any:
@@ -180,6 +471,11 @@ class ControllerUI:
                 f"[ControllerUI] Failed to send ACP notification {method}: {e}"
             )
 
+    def handle_pull_history(self, params: dict | None = None) -> None:
+        """Handle a frontend session/pullHistory notification for the current session."""
+        force_snapshot = isinstance(params, dict) and params.get("forceSnapshot") is True
+        self.sync_history_state(self._get_session(), force_snapshot=force_snapshot)
+
     def register_notification_handler(
         self, diff_handler: Callable[[str, dict], None] | None = None,
     ) -> None:
@@ -195,10 +491,13 @@ class ControllerUI:
 
         def notification_handler(method: str, params: dict):
             if method == "session/pullHistory":
-                self.sync_history_state(self._get_session())
+                self.handle_pull_history(params)
+            elif method == "ui/historyOperation":
+                self.record_history_operation(params)
             elif method in ("ui/requestDiffFile", "_ui/requestDiffFile",
                             "ui/requestCommitFiles", "_ui/requestCommitFiles",
-                            "ui/requestDiffRefresh", "_ui/requestDiffRefresh"):
+                            "ui/requestDiffRefresh", "_ui/requestDiffRefresh",
+                            "ui/requestMentions"):
                 if diff_handler is not None:
                     diff_handler(method, params if isinstance(params, dict) else {})
             else:
@@ -210,20 +509,34 @@ class ControllerUI:
     # ------------------------------------------------------------------ #
     # Deferred-rendering history sync
     # ------------------------------------------------------------------ #
-    def sync_history_state(self, session: Optional[RunningSession]) -> None:
-        """Handle a frontend session/pullHistory request.
-
-        Compares this process's known transcript state (signature + count)
-        against the on-disk FileSession and pushes any diverged messages to
-        the frontend in a single atomic pullHistoryDone notification.
-        """
+    def prepare_history_sync(
+        self,
+        session: Optional[RunningSession],
+        *,
+        force_snapshot: bool = False,
+    ) -> tuple[str, Any, dict]:
+        """Read and project disk history off the event loop without mutating ControllerUI state."""
         if not session or not session.openai_session:
             logging.info("[ControllerUI] pullHistory: no session, sending done immediately")
-            self.send_notification("session/pullHistoryDone", {})
-            return
+            return ("empty", None, {})
 
         file_session = session.openai_session
         try:
+            from siada.services.file_session import FileSession
+            from siada.services.session_jsonl import HISTORY_JSONL
+            from siada.support.history_display import format_history_snapshot
+
+            if isinstance(file_session, FileSession) and file_session.history_file.name == HISTORY_JSONL:
+                with self._snapshot_lock:
+                    known_snapshot = None if force_snapshot else self._known_snapshot
+                snapshot = file_session.read_history_events(
+                    known_snapshot_id=known_snapshot,
+                )
+                if snapshot is None:
+                    return ("jsonl", None, {})
+                payload = format_history_snapshot(*snapshot)
+                return ("jsonl", payload["snapshotId"], payload)
+
             # This process's saved known state (set after each turn / sync).
             known_sig = self._known_sig
             known_count = self._known_count
@@ -247,15 +560,12 @@ class ControllerUI:
 
             # First time (empty sig) or no change — sync state, no messages.
             if known_sig == "" or disk_sig == known_sig:
-                self._known_sig = disk_sig
-                self._known_count = len(disk_items)
                 logging.info(
                     f"[ControllerUI] pullHistory: no divergence "
                     f"(first_time={known_sig == ''}, same_sig={disk_sig == known_sig}), "
                     f"synced to sig={disk_sig[:8] if disk_sig else '(empty)'}, count={len(disk_items)}"
                 )
-                self.send_notification("session/pullHistoryDone", {})
-                return
+                return ("legacy", (disk_sig, len(disk_items)), {})
 
             # Session diverged — extract new items via incremental slicing.
             new_items = (
@@ -266,38 +576,71 @@ class ControllerUI:
 
             messages = format_native_items_for_display(new_items) if new_items else []
 
-            # Update local state after handling divergence.
-            self._known_sig = disk_sig
-            self._known_count = len(disk_items)
-
-            # Send history + done as a single atomic notification to prevent
-            # race conditions.
-            self.send_notification(
-                "session/pullHistoryDone",
-                {"messages": messages if messages else []},
-            )
-
             logging.info(
                 f"[ControllerUI] pullHistory: DIVERGED, sent {len(messages)} messages "
                 f"(new_items={len(new_items)}, known_count={known_count}, "
                 f"disk_count={len(disk_items)}, new_sig={disk_sig[:8] if disk_sig else '(empty)'})"
             )
+            return ("legacy", (disk_sig, len(disk_items)), {"messages": messages if messages else []})
 
         except Exception as e:
             logging.warning(f"[ControllerUI] Failed to handle pullHistory: {e}")
-            self.send_notification("session/pullHistoryDone", {})
+            return ("error", None, {})
+
+    def _apply_history_sync_result(self, result: tuple[str, Any, dict]) -> None:
+        mode, state_update, payload = result
+        if mode == "jsonl" and state_update is not None:
+            self._set_known_snapshot(state_update)
+        elif mode == "legacy" and state_update is not None:
+            self._known_sig, self._known_count = state_update
+        self.send_notification("session/pullHistoryDone", payload)
+
+    def complete_history_sync(
+        self,
+        expected_session: Optional[RunningSession],
+        expected_generation: int,
+        result: tuple[str, Any, dict],
+    ) -> bool:
+        """Commit a background pullHistory result only if the active session has not switched."""
+        if self._get_session() is not expected_session or self.history_generation() != expected_generation:
+            logging.debug("[ControllerUI] Discarding stale pullHistory result after session switch")
+            return False
+        self._apply_history_sync_result(result)
+        return True
+
+    def sync_history_state(self, session: Optional[RunningSession], *, force_snapshot: bool = False) -> None:
+        """Handle a frontend session/pullHistory request.
+
+        Compares this process's known transcript state (signature + count)
+        against the on-disk FileSession and pushes any diverged messages to
+        the frontend in a single atomic pullHistoryDone notification.
+        """
+        result = self.prepare_history_sync(session, force_snapshot=force_snapshot)
+        self._apply_history_sync_result(result)
 
     def reset_history_state(self) -> None:
         """Forget the known transcript state (called after /clear or resume)."""
         self._known_sig = ""
         self._known_count = 0
+        self._set_known_snapshot(None)
+        with self._cancel_state_lock:
+            self._recent_silent_cancels.clear()
+            self._seen_cancel_request_ids.clear()
+        from uuid import uuid4
+
+        with self._history_binding_lock:
+            self._history_nonce = uuid4().hex
+            self._sent_history_binding = None
+            self._history_generation += 1
         self._session_title_sent = False
 
     # ------------------------------------------------------------------ #
     # Banner info
     # ------------------------------------------------------------------ #
-    def show_announcements(self) -> None:
-        """Push the banner_info payload over ACP (no-op outside ACP mode)."""
+    def show_announcements(self, *, startup_pending: bool = False) -> None:
+        """Push the banner_info payload over ACP (no-op outside ACP mode).
+
+        """
         if not self.config.acp_mode:
             return
 
@@ -388,6 +731,14 @@ class ControllerUI:
             "memory_enabled": _memory_enabled,
             "theme": self._resolve_ui_theme(),
         }
+        session = self._get_session()
+        if startup_pending:
+            banner_info["startup_pending"] = True
+        binding = self._history_binding(session) if session is not None and not startup_pending else None
+        if binding is not None:
+            banner_info["history_operation_binding"] = binding
+        with self._history_binding_lock:
+            self._sent_history_binding = binding
 
         logging.info(
             f"[ControllerUI] Sending banner_info in ACP mode with {len(slash_commands)} commands"
@@ -425,3 +776,5 @@ class ControllerUI:
         """Mark the UI as exiting and disconnect notifications (idempotent)."""
         self._exiting = True
         self.config.io._notification_handler = None
+        self.config.io._transcript_observer = None
+        self.config.io._consume_silent_cancel = None

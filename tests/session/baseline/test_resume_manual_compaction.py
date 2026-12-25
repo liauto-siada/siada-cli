@@ -1,15 +1,18 @@
 """Offline regression coverage for /compact before the first resumed turn."""
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, call
 
 import pytest
 from agents import Agent
+from filelock import FileLock
 
 from siada.agent_hub.context_filter import utils
 from siada.agent_hub.context_filter.compaction_strategy import CompactionStrategy
 from siada.agent_hub.hooks.siada_run_hooks import SiadaRunHooks
 from siada.services.goal import goal_storage
+from siada.services import session_jsonl
 from siada.services.goal.models import Goal
 from siada.services.session_management import SessionManager
 from siada.services.session_runtime_state import save_context
@@ -46,15 +49,18 @@ def install_agent(baseline, monkeypatch, session, *, cached=False):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("prepared", [False, True])
+@pytest.mark.parametrize("storage", ["legacy", "json", "jsonl"])
 @pytest.mark.parametrize("warm", [False, True])
 @pytest.mark.parametrize("stream", [False, True])
-async def test_resume_then_compact_without_a_new_message(baseline, monkeypatch, prepared, warm, stream):
+async def test_resume_then_compact_without_a_new_message(baseline, monkeypatch, storage, warm, stream):
+    prepared = storage != "legacy"
     source, history, completion = configure_compaction(baseline, monkeypatch)
     store = source.openai_session
     await store.add_items(history)
     if prepared:
         await store.migrate_legacy_context(allow_history_only=True)
+        if storage == "jsonl":
+            store.migrate_to_jsonl_sync()
     else:
         SessionManager.sync_api_messages(
             store.session_folder, source.session_id, history,
@@ -86,11 +92,32 @@ async def test_resume_then_compact_without_a_new_message(baseline, monkeypatch, 
     target.state.pending_skill_names = ["synthetic-hidden-skill"]
     loader, builder = install_agent(baseline, monkeypatch, target, cached=warm)
     history_before = await target.openai_session.get_history_items()
+    compaction_loops = []
+    original_build = builder.side_effect
+
+    async def build_in_compaction(*args, **kwargs):
+        # A provider can keep its event loop alive after the worker exits.
+        compaction_loops.append(asyncio.get_running_loop())
+        return original_build(*args, **kwargs)
+
+    builder.side_effect = build_in_compaction
 
     io = target.siada_config.io
     SlashCommands(io=io).cmd_compact(target, "")
 
     assert not io.print_error.called
+    lock = target.openai_session.session_folder / "managed_agents" / ".runtime.lease"
+    lock.parent.mkdir(exist_ok=True)
+    with FileLock(lock, timeout=0):
+        pass
+    if storage == "jsonl":
+        header, rows = session_jsonl.read_history(target.openai_session.history_file, source.session_id)
+        started, finished = rows[-2:]
+        assert started["type"] == "context.compaction.started"
+        assert started["payload"]["trigger"] == "manual"
+        assert finished["type"] == "context.compaction.finished"
+        assert finished["payload"]["status"] == "committed"
+        assert header["has_context_snapshot"]
     io.print_info.assert_not_called()
     compacted = target.openai_session.get_context_snapshot_sync()["items"] if prepared else target.task_message_state.get_real_messages()
     assert io.print_compaction_notice.call_args_list == [

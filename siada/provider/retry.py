@@ -5,9 +5,7 @@ from __future__ import annotations
 import asyncio
 import random
 import sys
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any, TypeVar
 
 import httpx
@@ -15,9 +13,9 @@ from agents.exceptions import ModelBehaviorError
 from openai import APIConnectionError, APIError, APIStatusError
 
 from siada.foundation.logging import logger
+from siada.provider.request_config import sdk_retries
 
 _MAX_RETRIES = 2
-_REQUEST_MAX_RETRIES: ContextVar[int | None] = ContextVar("siada_request_max_retries", default=None)
 _LIFECYCLE_EVENTS = frozenset({"response.created", "response.in_progress"})
 _REASONING_EVENTS = frozenset({
     "response.reasoning_summary_text.delta", "response.reasoning_summary_text.done",
@@ -70,7 +68,7 @@ def _is_kv_transfer_error(error: Exception, model_name: str | None = None) -> bo
         return False
     if details.get("type") and details["type"] not in _TRANSIENT_API_ERRORS:
         return False
-    body = error.body
+    body = getattr(error, "body", None)
     if isinstance(body, dict) and isinstance(body.get("error"), dict):
         body = body["error"]
     message = body.get("message") if isinstance(body, dict) else body
@@ -122,7 +120,7 @@ def api_error_details(error: Exception) -> dict[str, Any]:
         if isinstance(error, APIError) and body is not None else str(error)[:512],
     )
     response = getattr(error, "response", None)
-    request = error.request if isinstance(error, APIError) else None
+    request = getattr(error, "request", None) if isinstance(error, APIError) else None
     details["status_code"] = getattr(error, "status_code", None)
     details["request_id"] = (
         getattr(error, "request_id", None)
@@ -132,6 +130,12 @@ def api_error_details(error: Exception) -> dict[str, Any]:
         request.headers.get("siada-trace-id") or request.headers.get("uuid")
         if request is not None else None
     )
+    if isinstance(error, MissingFinalResponseError):
+        details.update(
+            response_id=error.response_id,
+            last_event=error.last_event,
+            output_exposed=error.output_exposed,
+        )
     return details
 
 
@@ -151,12 +155,18 @@ def is_retryable_model_error(error: Exception, model_name: str | None = None) ->
 
     if isinstance(error, GeminiRequestError):
         return error.retryable
+    anthropic = sys.modules.get("anthropic")
+    if anthropic is not None:
+        if isinstance(error, anthropic.APIConnectionError):
+            return True
+        if isinstance(error, anthropic.APIStatusError):
+            return error.status_code in {408, 409, 429} or error.status_code >= 500
     if is_retryable_transport_error(error):
         return True
     if isinstance(error, APIError):
         # This specific gateway failure concerns upstream credentials and can
         # arrive as an authentication error, including an HTTP 401 response.
-        body = error.body
+        body = getattr(error, "body", None)
         if isinstance(body, dict) and isinstance(body.get("error"), dict):
             body = body["error"]
         message = body.get("message") if isinstance(body, dict) else body
@@ -213,39 +223,14 @@ def is_retryable_transport_error(error: Exception) -> bool:
                 return True
             if error_type not in _TRANSIENT_API_ERRORS:
                 return False
-        body = error.body
+        body = getattr(error, "body", None)
         if isinstance(body, dict) and isinstance(body.get("error"), dict):
             body = body["error"]
         message = body.get("message") if isinstance(body, dict) else body
         if not isinstance(message, str):
             message = error.message
         return message.strip().casefold() == _PREMATURE_CLOSE_MESSAGE
-    # An existing LiteLLM exception implies its module has already been loaded.
-    # This also recognizes provider-defined subclasses without a heavy import.
-    exceptions = sys.modules.get("litellm.exceptions")
-    if exceptions is not None:
-        return isinstance(error, (
-            exceptions.APIConnectionError, exceptions.MidStreamFallbackError,
-            exceptions.Timeout,
-        ))
     return False
-
-
-def _retry_limit() -> int:
-    requested = _REQUEST_MAX_RETRIES.get()
-    return _MAX_RETRIES if requested is None else min(requested, _MAX_RETRIES)
-
-
-@contextmanager
-def model_retry_scope(num_retries: int | None) -> Iterator[None]:
-    """Let a durable workflow own retries without forwarding them to the SDK."""
-    if num_retries is not None and (type(num_retries) is not int or num_retries < 0):
-        raise ValueError("num_retries must be a non-negative integer")
-    token = _REQUEST_MAX_RETRIES.set(num_retries)
-    try:
-        yield
-    finally:
-        _REQUEST_MAX_RETRIES.reset(token)
 
 
 async def _backoff(
@@ -257,7 +242,7 @@ async def _backoff(
     delay = base * 2**retry_index + random.uniform(0, base)
     logger.warning(
         "Model request retry %s/%s after %s; delay=%.2fs; details=%r",
-        retry_index + 1, _retry_limit(), type(error).__name__, delay,
+        retry_index + 1, _MAX_RETRIES, type(error).__name__, delay,
         api_error_details(error),
     )
     await asyncio.sleep(delay)
@@ -270,7 +255,7 @@ async def retry_model_call(
     **kwargs: Any,
 ) -> _Result:
     """Retry only the provider call; admission and input processing stay outside."""
-    max_retries = _retry_limit()
+    max_retries = _MAX_RETRIES if sdk_retries() is None else 0
     for attempt in range(max_retries + 1):
         try:
             response = await call(**kwargs)
@@ -341,6 +326,8 @@ async def retry_model_stream(
     create_stream: Callable[[], AsyncIterator[_Result]],
     *,
     model_name: str | None = None,
+    on_attempt_start: Callable[[int], None] | None = None,
+    on_buffered_event: Callable[[_Result], None] | None = None,
 ) -> AsyncIterator[_Result]:
     """Retry creation/iteration until answer, tool, or unknown events are exposed.
 
@@ -349,9 +336,17 @@ async def retry_model_stream(
     emits its own lifecycle events and may display new thinking.
     Hold completed reasoning items until commitment so Runner's empty-output
     fallback cannot persist items belonging to a failed attempt.
+
+    ``on_attempt_start`` runs before each provider attempt so request-local
+    timing can move TTFT, generation and decode origins to the new attempt start.
+    ``on_buffered_event`` observes an empty start event before it is held, so a
+    reasoning item can start the decode window when it arrives rather than when
+    the first nonempty event releases the buffer.
     """
-    max_retries = _retry_limit()
+    max_retries = _MAX_RETRIES if sdk_retries() is None else 0
     for attempt in range(max_retries + 1):
+        if on_attempt_start is not None:
+            on_attempt_start(attempt)
         stream = None
         pending: list[_Result] = []
         pending_reasoning_items: list[_Result] = []
@@ -399,6 +394,8 @@ async def retry_model_stream(
                     and len(pending) < _MAX_PENDING_EVENTS
                     and _is_empty_stream_start(event)
                 ):
+                    if on_buffered_event is not None:
+                        on_buffered_event(event)
                     pending.append(event)
                     continue
                 committed = committed or not is_replay_safe_stream_event(event)

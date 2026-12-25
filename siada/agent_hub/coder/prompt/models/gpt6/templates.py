@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import tomllib
 
-from ...selection.model_features import uses_gpt6_scannable_writing_style
+from ...selection.model_features import uses_gpt6_scannable_writing_style, uses_gpt63_template
 
 
 _TEMPLATES_DIR = Path(__file__).parent / "templates"
@@ -80,6 +80,8 @@ def _render_gpt6_template(template_name: str) -> str:
 
 def resolve_gpt6_template_name(model_name: str | None) -> str:
     lowered = str(model_name or "").lower()
+    if uses_gpt63_template(model_name):
+        return "gpt-6.3-astra"
     if match := _GPT62_MODEL_PATTERN.search(lowered):
         return f"gpt-6.2-{match.group(1)}"
     if re.search(r"(?:^|[^a-z0-9])gpt[-_]?6[._]1[-_./\s]+terra(?:$|[^a-z0-9])", lowered):
@@ -91,7 +93,7 @@ def resolve_gpt6_template_name(model_name: str | None) -> str:
     return "gpt-6-astra"
 
 
-@lru_cache(maxsize=7)
+@lru_cache(maxsize=8)
 def load_gpt6_template(template_name: str) -> str:
     return _render_gpt6_template(template_name).strip()
 

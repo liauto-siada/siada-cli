@@ -17,12 +17,14 @@ from .basic_compaction import BasicCompactionStats, recover_without_summary
 from .compaction_threshold import get_compaction_token_threshold, get_compaction_threshold_rule, get_request_token_limit
 from siada.foundation.logging import logger
 from siada.provider.token_counting import context_token_counting_info
+from siada.services.compaction_event import CompactionEventError
 
 
 if TYPE_CHECKING:
     from agents.run import ModelInputData
     from siada.foundation.code_agent_context import CodeAgentContext
     from siada.session.task_message_state import RealApiMessage
+    from siada.services.compaction_event import CompactionEvent
 
 
 class ApiMessageTransferFilter:
@@ -32,6 +34,9 @@ class ApiMessageTransferFilter:
     This filter assembles real API messages from the task message state,
     calculates token counts, and applies compression if needed.
     """
+
+    def __init__(self, compaction_event: CompactionEvent | None = None) -> None:
+        self._compaction_event = compaction_event
 
     async def filter(
         self, model_data: ModelInputData, agent: Any, context: CodeAgentContext
@@ -104,26 +109,30 @@ class ApiMessageTransferFilter:
             # the foundation-layer data model. See
             # ``design_docs/pre-compaction-memory-update-design.md``.
             _t0 = time.perf_counter()
-            try:
-                # Local import: lazy, keeps cold-start of this filter
-                # cheap and breaks any potential import cycle through
-                # the memory service.
-                from siada.services.memory.memory_update import (
-                    get_memory_scheduler,
-                )
-
-                scheduler = get_memory_scheduler(context.session_id)
-                if scheduler is not None:
-                    await scheduler.run(
-                        context=context,
-                        tokens_count=tokens_count,
-                        real_api_messages=real_api_messages,
+            # Check the master switch before building the scheduler: the lazy
+            # factory imports the memory stack (including tokenizer
+            # dependencies), which must not run when memory is disabled.
+            if getattr(context, "memory_tools_enabled", True):
+                try:
+                    # Local import: lazy, keeps cold-start of this filter
+                    # cheap and breaks any potential import cycle through
+                    # the memory service.
+                    from siada.services.memory.memory_update import (
+                        get_memory_scheduler,
                     )
-            except Exception as e:
-                # ``scheduler.run`` already swallows everything; this
-                # outer try is pure defense-in-depth so an unexpected
-                # bug here can never fail the LLM call.
-                logger.warning(f"[memory-update] entrypoint guarded: {e}")
+
+                    scheduler = get_memory_scheduler(context.session_id)
+                    if scheduler is not None:
+                        await scheduler.run(
+                            context=context,
+                            tokens_count=tokens_count,
+                            real_api_messages=real_api_messages,
+                        )
+                except Exception as e:
+                    # ``scheduler.run`` already swallows everything; this
+                    # outer try is pure defense-in-depth so an unexpected
+                    # bug here can never fail the LLM call.
+                    logger.warning(f"[memory-update] entrypoint guarded: {e}")
             _t_memory_update = time.perf_counter() - _t0
 
             # 2. try compact the real api messages if too long
@@ -267,16 +276,26 @@ class ApiMessageTransferFilter:
             messages, refreshed = await self.compact_for_request(
                 context, agent, original, tokens_count, instructions, tools=tools, path=path,
             )
+        except CompactionEventError:
+            raise
         except Exception as error:
             logger.warning("[CTX-COMPACT][filter] action=try_basic_compaction error_type=%s", type(error).__name__)
             failed = True
+            if self._compaction_event is not None:
+                self._compaction_event.failure_reason = (
+                    "budget_exceeded" if isinstance(error, CompactionBudgetError) else "summary_failed"
+                )
         else:
             if messages is not original:
+                if self._compaction_event is not None:
+                    self._compaction_event.prepared = True
                 return messages, refreshed, None
 
         config = context.model_run_config
         if not failed and tokens_count <= get_request_token_limit(config.context_window):
             return original, instructions, None
+        if self._compaction_event is not None:
+            await self._compaction_event.start_async("basic")
         fallback = recover_without_summary(
             original, config, context_token_counting_info(context),
             tokens_before=tokens_count,
@@ -286,6 +305,9 @@ class ApiMessageTransferFilter:
         if fallback is None:
             return original, instructions, None
         messages, stats = fallback
+        if self._compaction_event is not None:
+            self._compaction_event.prepared = True
+            self._compaction_event.strategy = "basic"
         return messages, instructions, stats
 
     async def compact_for_request(
@@ -324,11 +346,13 @@ class ApiMessageTransferFilter:
             from siada.foundation import eval_observer
 
             eval_observer.notify("context_compacted", input=rebuilt, system_instructions=refreshed)
-            self._notify_compaction(
-                context, f"Compacted: {len(original)} → {len(rebuilt)} messages "
-                f"({len(original) - len(rebuilt)} removed)",
-            )
+            if self._compaction_event is None:
+                self.notify_compaction_committed(context, len(original), len(rebuilt))
         return rebuilt, refreshed
+
+    @classmethod
+    def notify_compaction_committed(cls, context: CodeAgentContext, before: int, after: int) -> None:
+        cls._notify_compaction(context, f"Compacted: {before} → {after} messages ({before - after} removed)")
 
     async def _try_compact_real_api_messages(
         self,
@@ -380,6 +404,9 @@ class ApiMessageTransferFilter:
         if not should_compact:
             return real_api_messages
 
+        if self._compaction_event is not None:
+            await self._compaction_event.start_async(type(strategy).__name__)
+
         # Compute fixed overhead (instructions + tools) once for budget calculations
         fixed_overhead = CompactionStrategy.calculate_fixed_overhead(
             context, instructions=instructions, tools=tools,
@@ -401,6 +428,7 @@ class ApiMessageTransferFilter:
                 fixed_overhead_tokens=fixed_overhead,
                 current_instructions=instructions,
                 counting_info=context_token_counting_info(context),
+                tools=tools,
                 **({"mandatory_only": True} if mandatory_only else {}),
             )
             raise_for_empty_summary(result)

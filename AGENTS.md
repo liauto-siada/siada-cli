@@ -127,6 +127,51 @@ compiled or source entry points. A stale bundle can therefore hide UI changes.
 Edit source files, not generated JavaScript. Review generated changes separately
 and include them only when required by the task or packaging workflow.
 
+### Siada desktop on macOS
+
+Use the development launcher for day-to-day work and desktop verification.
+
+```bash
+npm --prefix "$REPO_ROOT/siada_app" run dev
+```
+
+The launcher builds `siada_app/build/Siada Dev.app` on first use and reuses the
+same bundle on later runs. Its bundle ID is `ai.siada.desktop.dev`, and its
+settings live in `~/Library/Application Support/Siada Dev`. Keep the development
+bundle at its fixed path so macOS can reuse its existing permissions.
+
+- The main window uses the local page service. Reload the browser and press
+  `⌘R` in Siada Dev after editing `siada_ui/public/`. Reopen the task progress
+  window to reload its files under `siada_app/renderer/`.
+- Saves to desktop main-process and preload code restart the same bundle
+  automatically. Restart the local Siada service after editing its Python
+  code under `siada/`.
+- For changes to the packaged bootstrap, the Electron runtime,
+  or bundle configuration, quit Siada Dev with `⌘Q` and run
+  `npm --prefix "$REPO_ROOT/siada_app" run dev -- --rebuild`. An ad hoc
+  rebuild can require fresh macOS permission grants.
+- Grant screen access to this exact development app in **System Settings →
+  Privacy & Security → Screen & System Audio Recording**, then quit and
+  reopen it. Choose **Always Allow** if macOS prompts for its Safe Storage
+  keychain item. Use the real keychain for development credentials and the
+  mock keychain for offline fixtures.
+
+Check `siada_app/build/siada-dev.log` for reloads, restarts, and startup errors.
+Use the packaged workflow when validating a distributable artifact. See the
+[desktop README](siada_app/README.md) for setup and offline checks.
+
+## Desktop App UI design
+
+- Before designing, editing, or reviewing desktop UI, read [DESIGN.md](DESIGN.md).
+  This includes small style changes in `siada_ui/public/`, `siada_app/renderer/`,
+  and other desktop surfaces. The terminal UI is outside this scope.
+- Follow the applicable rules and reuse existing components and styles.
+  Keep pending decisions open until the user confirms them.
+- Check the rendered result against the checklist in `DESIGN.md` and report
+  any states or platforms you could not verify.
+- Update `DESIGN.md` when the user approves a reusable design convention.
+  Keep design details in that file only.
+
 ## Implementation conventions
 
 - Inspect the relevant module, its callers, and nearby tests before editing.
@@ -144,6 +189,12 @@ and include them only when required by the task or packaging workflow.
   constraints instead of narrating the code.
 - Format generated system-prompt section titles as Markdown headings (`#` for
   top-level sections, `##`/`###` for nested sections) throughout the assembled prompt.
+- Keep all notebook/journal task prompt text in
+  `siada/services/proactive/journal_prompts.py`, with one named
+  Python function per prompt. Compose shared fragments through functions and
+  keep the fixed prefix `# Journal task\n` in `JOURNAL_TASK_PREFIX`. Do not add
+  demo prompts or sample content, store prompts in JSON, or define task text
+  in service code.
 - Keep agent behavior, tool execution, service logic, and UI presentation in their
   existing layers. Do not put backend business logic into UI components.
 - Preserve async cancellation, subprocess cleanup, and resource ownership. Avoid

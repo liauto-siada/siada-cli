@@ -34,32 +34,32 @@ EXPECTED_SHA256 = {
         "84cf745bc97af18a158511177f81faf9cec38cc5e0247d90d8c3ed2101919064",
     ),
     "gpt5": (
-        "33ff3d5a31852c5f31a03a85dabe22eb26fbdc9b4478f76a4ee683f9ab5d304f",
-        "37490daaae22469dbfe8fc369c99100b2205a344f6eb42b383807a3aae6d2998",
+        "fb642bcef7a3a234773e63fd19dc2a097d89722607cdab9b6d43d6829dc511bb",
+        "180039c3386c8b038da4f63794a9822bf7a229e684374c89d67a738ec53bc628",
     ),
     "gpt6": (
-        "ddd7f4fe8841ec971becdb972679db9e2ba61d4f79fa15b00384c7692b4ec60c",
-        "c67e3880f8bfde1a215ed6a5c1a4fee5baf8151fa4481f33876308e0bddc9b42",
+        "705feb7efacfc27fda64b6a224fa9fae7c81fd15f23e550bc85db42a1219a6a4",
+        "534ac26b8a8906c8259b59d311e0c566a7446fc50c4dc2d6160c96588eef00e2",
     ),
     "gpt61_sol": (
-        "3a75fa6c6a5cdadc241b4f88f40c97b05f4abcd33089777b04db97f7df5c5063",
-        "9017fd8653d313ba93ad0f7894ba64c0837549c3c4854f0bbd68aeaeb9f5648a",
+        "197c76ae6b31a0a386fdf48c2332004f3fca60e738505bd2c0f73e205457089e",
+        "1147a23fa50682849ad3f701ba6448c6dc1c51dbadbf9739f62c51ca86992b9c",
     ),
     "gpt6_sol": (
-        "dbac79b6485e8440b1595c737d172a5f20c10fe66f8918ba141f8be6935c4f83",
-        "892bd0a479686a8e4a7d69b96d8c10db725b48c2df860d3ea9cca39026d081c7",
+        "93e9e50462d103f2f60490cfa57c8f5ac9407cbf1347c2f7a93960f113f78bbf",
+        "ae6ab070ffff9f62f7ef7c07a0a033292ad8577f27b65ba28370f2d9075556c6",
     ),
     "gpt6_luna": (
-        "26ac785e4a68b41eed70d0b3c897e58df6b3eb9a53a9878a4163a12983e8f206",
-        "7e1868fc5c6fb295ba85bb8ae4640490f459bff12e9b96a51bff68ec7c31f01d",
+        "d04e943da89d350108b2a3ee9b4e38269756e6eac84ae529a69fc15797ef4064",
+        "dc752e6d509d6d8babd332ae00f047a1a8860a83288a1bad33bf06cc0114c113",
     ),
     "glm": (
         "8143aad6a9c3538da782001c546be42f20b58e151978e355187ccefbda575f88",
         "d5e95fda848980fe7c47920bf24d41a0684f3b58d36e1a5509d295fa03ef508f",
     ),
-    "future_gpt": (
-        "0e9c020a5afe59d5ebbb7dc69d34627810645dfffbf3b3f2a22e53038a1d618b",
-        "01dbb0a28e151fce903add0adcd60dfe28d97e592c2986da26292f3728e3e81f",
+    "gpt63": (
+        "40c4dae76cc9920ba6562a881e865e52d8e3e52c05faa3f4ac1a2f79e045f372",
+        "8833278fe7106a46f548d0282dcc5b162b0f59c50f4f126e7bc991dde8ac43e8",
     ),
 }
 
@@ -67,6 +67,13 @@ MODEL_PROFILES = (
     (None, "default"),
     ("", "default"),
     ("claude-sonnet-5", "default"),
+    ("claude-sonnet-5-5", "default"),
+    ("claude-haiku-5-5", "default"),
+    ("claude-opus-4-8", "default"),
+    ("claude-opus-5", "default"),
+    ("claude-fable-5", "default"),
+    ("gemini-2.5-pro", "default"),
+    ("qwen-3-coder", "default"),
     ("glm-5.1", "default"),
     ("xglm-5.2", "default"),
     ("kimi-k2.6", "default"),
@@ -84,8 +91,10 @@ MODEL_PROFILES = (
     ("gpt-6-luna", "gpt6_luna"),
     ("lpai-glm-5.2-flash", "glm"),
     ("lpai-glm-5.3", "glm"),
-    ("vendor-gpt-7-nova", "future_gpt"),
-    ("gpt-7-astra", "future_gpt"),
+    ("gpt-6.3-astra", "gpt63"),
+    ("vendor/gpt-6.10-sol", "gpt63"),
+    ("vendor-gpt-7-nova", "gpt63"),
+    ("gpt-7-astra", "gpt63"),
 )
 
 MODES = ({}, {"interactive_mode": False})
@@ -97,7 +106,7 @@ SNAPSHOT_CASES = (
     ("gpt5", "gpt-5.4", 0),
     ("gpt6", "gpt-6-astra", 1),
     ("glm", "lpai-glm-5.3", 1),
-    ("future_gpt", "vendor-gpt-7-nova", 0),
+    ("gpt63", "vendor-gpt-7-nova", 0),
 )
 
 
@@ -184,13 +193,13 @@ def test_snapshot_failure_identifies_changed_lines(render_prompt, monkeypatch):
     "model_name, overrides, expected_sha256",
     (
         ("gpt-5.4", {"extra_capabilities": ["- Extra one.", "- Extra two."]},
-         "8d0fccdc6950187d76279093d4ed5db526ce2e2c9a038cbb872413b7fe85e524"),
+         "9f1260788c0b61b91cb79ef04b30d2f4df79cfcaa1fd856a54c093cc6452d0df"),
         ("lpai-glm-5.3", {"subagent_enabled": False},
          "9fe5d12f6da94d8b4934fdb78314646a73515e79f6af367292f3b50762c1d844"),
         ("claude-sonnet-5", {"preferred_language": None},
          "f86f308585157725e1f0b4536b785748d6fec3c94ac01efa873baa60cf302ce9"),
         ("gpt-6-astra", {"user_memory": None},
-         "ec2677830e9badc4b40b2ca4683e0d8118bf89b642e0812775a99fc3d7280972"),
+         "cb7ad99d175dbc05af56c9659dbc0f62447abc1aaa813b0a7fdf125ee9a7ded0"),
     ),
 )
 def test_optional_sections_match_reviewed_bytes(render_prompt, model_name, overrides, expected_sha256):
@@ -267,8 +276,8 @@ def test_rule_dispatcher_keeps_family_renderers_in_separate_modules():
         ("vendor-gpt-5.6-nova", PromptFamily.GPT5, SkillUsageProfile.STRICT, True),
         ("gpt-6-astra", PromptFamily.GPT6, SkillUsageProfile.GPT6, True),
         ("astra", PromptFamily.GPT6, SkillUsageProfile.GPT6, True),
-        ("gpt-7-astra", PromptFamily.DEFAULT, SkillUsageProfile.STRICT, True),
-        ("vendor-gpt-7-nova", PromptFamily.DEFAULT, SkillUsageProfile.STRICT, True),
+        ("gpt-7-astra", PromptFamily.GPT6, SkillUsageProfile.GPT6, True),
+        ("vendor-gpt-7-nova", PromptFamily.GPT6, SkillUsageProfile.GPT6, True),
         ("lpai-glm-5.2-flash", PromptFamily.GLM, SkillUsageProfile.STRICT, False),
         ("lpai-glm-5.3", PromptFamily.GLM, SkillUsageProfile.STRICT, False),
         ("kimi-k3", PromptFamily.KIMI_K3, SkillUsageProfile.STRICT, False),

@@ -1,7 +1,7 @@
 import './helpers/chineseLocale.js';
 import React from 'react';
-import { PassThrough } from 'node:stream';
 import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { render } from '@jrichman/ink';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LoginSelectorProps } from '../src/components/Login/LoginSelector.js';
@@ -13,10 +13,6 @@ const state = vi.hoisted(() => ({
   requestId: undefined as string | undefined,
 }));
 
-const client = Object.assign(new EventEmitter(), {
-  adapter: new EventEmitter(), sendLoginChoice: state.sendLoginChoice,
-});
-
 vi.mock('../src/hooks/useACP.js', () => ({
   useACP: () => ({
     messages: [],
@@ -24,7 +20,7 @@ vi.mock('../src/hooks/useACP.js', () => ({
     loading: false,
     loginState: { phase: 'selecting', cancelable: true, requestId: state.requestId },
     client,
-    clientRef: { current: null },
+    clientRef: { current: client },
   }),
 }));
 vi.mock('../src/components/Login/index.js', () => ({
@@ -44,9 +40,18 @@ vi.mock('../src/utils/logger.js', () => ({
 
 import { App } from '../src/components/App.js';
 
+function createClient() {
+  return Object.assign(new EventEmitter(), {
+    adapter: new EventEmitter(),
+    sendLoginChoice: state.sendLoginChoice,
+  });
+}
+
+let client: ReturnType<typeof createClient>;
 let app: ReturnType<typeof render> | undefined;
 
 beforeEach(() => {
+  client = createClient();
   state.selector = null;
   state.requestId = undefined;
   state.sendLoginChoice.mockReset().mockResolvedValue(undefined);
@@ -57,7 +62,7 @@ afterEach(() => {
   app = undefined;
 });
 
-async function submitLogin(choice: '3' | '4' = '3', payload = 'synthetic-payload') {
+async function submitLogin() {
   app = render(<App config={{ workingDir: '.', model: 'test-model' } as ClientConfig} />, {
     stdout: Object.assign(new PassThrough(), { columns: 100, rows: 30 }),
     stdin: new PassThrough(),
@@ -66,22 +71,11 @@ async function submitLogin(choice: '3' | '4' = '3', payload = 'synthetic-payload
     maxFps: 0,
   });
   await vi.waitFor(() => expect(state.selector).not.toBeNull());
-  state.selector!.onSelect(choice, payload);
+  state.selector!.onSelect('3', 'synthetic-payload');
   await vi.waitFor(() => expect(state.selector!.submitting).toBe(true));
 }
 
 describe('login submission', () => {
-  it.each([undefined, 'trial-request'])('sends the selected free model with request ID %s', async requestId => {
-    state.requestId = requestId;
-    const payload = JSON.stringify({ model: 'synthetic/free-model:free' });
-    await submitLogin('4', payload);
-    if (requestId) {
-      expect(state.sendLoginChoice).toHaveBeenCalledWith('4', payload, requestId);
-    } else {
-      expect(state.sendLoginChoice).toHaveBeenCalledWith('4', payload);
-    }
-  });
-
   it.each(['cancel', 'skip'] as const)('sends %s while a login reply is pending', async choice => {
     await submitLogin();
     state.selector!.onSelect(choice);

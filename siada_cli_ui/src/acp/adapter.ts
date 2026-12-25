@@ -27,6 +27,7 @@ const MAX_LINE_LENGTH = 100*1024 * 1024;
 
 export class SiadaACPAdapter extends EventEmitter {
   private process: ChildProcess | null = null;
+  private historyBinding?: { sessionId: string; binding: string };
   private messageBuffer: string = '';
   private restartAttempts: number = 0;
   private isReady: boolean = false;
@@ -348,10 +349,8 @@ export class SiadaACPAdapter extends EventEmitter {
       });
     }
 
-    this.process.stdout?.on('data', (data: Buffer) => {
-      // Limit chunk size to prevent excessive memory usage, but don't skip data
-      const chunk = data.toString('utf8', 0, Math.min(data.length, 65536)); // Limit chunk size to 64KB
-      
+    // Pipe reads can split UTF-8 characters and ACP records at arbitrary byte offsets.
+    this.process.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
       // Log data reception (debug level to reduce log volume)
       logger.debug('STDOUT data received', {
         component: 'Adapter',
@@ -536,7 +535,7 @@ export class SiadaACPAdapter extends EventEmitter {
                   length: lastSubLine.length,
                   error: err instanceof Error ? err.message : String(err),
                 });
-                remainingBuffer = lastSubLine;
+                remainingBuffer = lastSubLineRaw;
               }
             } else {
               linesToProcess.push(lastSubLine);
@@ -736,6 +735,11 @@ export class SiadaACPAdapter extends EventEmitter {
           return true;
         }
 
+        if (json.method === 'ui/mentionResult' || json.method === '_ui/mentionResult') {
+          this.emit('ui:mentionResult', json.params);
+          return true;
+        }
+
         if (json.method === 'ui/diffFileResult' || json.method === '_ui/diffFileResult') {
           logger.info('Received ui/diffFileResult', {
             component: 'Adapter', path: json.params?.path,
@@ -847,6 +851,10 @@ export class SiadaACPAdapter extends EventEmitter {
 
         if (json.method === 'ui/startupComplete') {
           this.emit('ui:startupComplete');
+          return true;
+        }
+        if (json.method === 'ui/historyOperationBinding' || json.method === '_ui/historyOperationBinding') {
+          this.setHistoryBinding(json.params);
           return true;
         }
 
@@ -1124,6 +1132,7 @@ export class SiadaACPAdapter extends EventEmitter {
         // Parse banner info to extract slash commands
         try {
           const bannerData = JSON.parse(content);
+          this.setHistoryBinding(bannerData.history_operation_binding);
           if (bannerData.slash_commands && Array.isArray(bannerData.slash_commands)) {
             logger.info('📝 Received slash commands from backend', {
               component: 'Adapter',
@@ -1344,9 +1353,15 @@ export class SiadaACPAdapter extends EventEmitter {
     let input = '';
     switch (message.method) {
       case 'agent/execute': {
-        const { prompt, image_paths, queue_id } = message.params as {
+        const { prompt, image_paths, session_refs, queue_id } = message.params as {
           prompt: string;
           image_paths?: string[];
+          session_refs?: Array<{
+            session_id: string;
+            project_root?: string;
+            project_hash?: string;
+            title?: string;
+          }>;
           queue_id?: string;
         };
         // ALWAYS JSON-encode the payload. JSON.stringify escapes real newlines
@@ -1357,6 +1372,7 @@ export class SiadaACPAdapter extends EventEmitter {
         input = JSON.stringify({
           prompt,
           ...(image_paths && image_paths.length > 0 ? { image_paths } : {}),
+          ...(session_refs && session_refs.length > 0 ? { session_refs } : {}),
           ...(queue_id ? { queue_id } : {}),
         });
         break;
@@ -1397,9 +1413,55 @@ export class SiadaACPAdapter extends EventEmitter {
 
   async sendAgentRequest(params: Record<string, unknown>): Promise<void> {
     if (!this.process || !this.isReady) throw new Error('Agent transport is not ready');
+    const operation = params.agentId && params.agentId !== params.rootId &&
+      typeof params.action === 'string' && ['resume', 'input', 'interrupt', 'close', 'takeover', 'takeOver', 'setMode'].includes(params.action)
+      ? this.createHistoryOperation('ui.subagent_control_requested', { agent_id: params.agentId, action: params.action },
+        typeof params.requestId === 'string' ? params.requestId : undefined)
+      : undefined;
     await this.writeInputToStdin(JSON.stringify({
       jsonrpc: '2.0', method: 'agent/control', params,
+      ...(operation ? { _meta: { historyOperation: operation } } : {}),
     }), { operation: 'agentControl', method: 'agent/control' });
+  }
+
+  private setHistoryBinding(value: unknown): void {
+    const binding = value as { sessionId?: unknown; binding?: unknown } | undefined;
+    this.historyBinding = typeof binding?.sessionId === 'string' && typeof binding.binding === 'string'
+      ? { sessionId: binding.sessionId, binding: binding.binding } : undefined;
+  }
+
+  createHistoryOperation(type: string, payload: Record<string, unknown>, requestId: string = randomUUID()) {
+    if (!this.historyBinding) return undefined;
+    return { ...this.historyBinding, type, payload, requestId, timestamp: new Date().toISOString() };
+  }
+
+  reportHistoryOperation(operation: ReturnType<SiadaACPAdapter['createHistoryOperation']>): void {
+    if (operation) this.sendNotification('ui/historyOperation', operation);
+  }
+
+  private inputHistoryOperation(params: ACPMessage['params'], requestId: string) {
+    if (!this.historyBinding || params?.historyObservation === false || typeof params?.prompt !== 'string') return undefined;
+    const [command, argument, extra] = params.prompt.trim().split(/\s+/, 3);
+    if (['/clear', '/compact', '/fork', '/restore', '/resume', '/undo'].includes(command)) {
+      const target = /^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,127})$/.test(argument ?? '') && !extra ? argument : undefined;
+      return this.createHistoryOperation('ui.command_invoked', {
+        command: command.slice(1),
+        ...((command === '/restore' || command === '/undo') && target ? { checkpoint_id: target } : {}),
+        ...((command === '/resume' || command === '/fork') && target && target !== 'latest'
+          ? { target_session_id: target } : {}),
+      }, requestId);
+    }
+    if (command === '/diff' && !argument) {
+      return this.createHistoryOperation('ui.panel_toggled', { panel: 'diff', open: true }, requestId);
+    }
+    if (['/model', '/mode', '/effort'].includes(command) && argument && !extra) {
+      return this.createHistoryOperation('ui.config_selected', { setting: command.slice(1), value: argument }, requestId);
+    }
+    if (command.startsWith('/') || command.startsWith('__LOGIN_CHOICE__:')) return undefined;
+    return this.createHistoryOperation(params.queue_id ? 'ui.steering_submitted' : 'ui.prompt_submitted', {
+      input_kind: params.image_paths?.length ? 'multimodal' : 'text',
+      ...(params.queue_id ? { queue_id: params.queue_id } : {}),
+    }, requestId);
   }
 
   private async sendMessageWithContext(message: ACPMessage, requestId: string): Promise<void> {
@@ -1423,6 +1485,9 @@ export class SiadaACPAdapter extends EventEmitter {
     const command = this.convertACPToSiada(message);
     
     if (command) {
+      const stopOperation = message.method === 'agent/stop'
+        ? this.createHistoryOperation('ui.cancel_requested', { target_kind: 'turn' }, requestId)
+        : undefined;
       logger.logACPMessage('send', message, {
         component: 'Adapter',
         operation: 'sendMessage',
@@ -1441,6 +1506,8 @@ export class SiadaACPAdapter extends EventEmitter {
       if (message.method === 'agent/execute') {
         const envelope = JSON.parse(command);
         envelope._meta = { ...envelope._meta, siadaLog: { requestId } };
+        const operation = this.inputHistoryOperation(message.params, requestId);
+        if (operation) envelope._meta.historyOperation = operation;
         wireCommand = JSON.stringify(envelope);
       }
       await this.writeInputToStdin(wireCommand, {
@@ -1448,6 +1515,7 @@ export class SiadaACPAdapter extends EventEmitter {
         operation: 'sendMessage',
         method: message.method,
       });
+      this.reportHistoryOperation(stopOperation);
 
       // Explicitly end the stream to flush pending data
       // Note: This will close stdin after writing
@@ -1593,7 +1661,12 @@ export class SiadaACPAdapter extends EventEmitter {
    * Send interrupt signal (SIGINT) to siada-cli process
    * This allows siada-agenthub to handle the interrupt gracefully
    */
-  async interrupt(): Promise<void> {
+  async interrupt(options?: { silent?: boolean }): Promise<void> {
+    const payload: Record<string, unknown> = { target_kind: 'turn' };
+    if (options?.silent === true) {
+      payload.silent = true;
+    }
+    const operation = this.createHistoryOperation('ui.cancel_requested', payload);
     logger.info('Sending interrupt signal to siada-cli', {
       component: 'Adapter',
       operation: 'interrupt',
@@ -1602,6 +1675,10 @@ export class SiadaACPAdapter extends EventEmitter {
     
     if (this.process && this.process.pid) {
       try {
+        // Report cancel operation before sending ETX/SIGINT so the backend
+        // observes silent-interrupt metadata before KeyboardInterrupt fires.
+        this.reportHistoryOperation(operation);
+
         // Primary mechanism (all platforms): write ETX byte + newline to stdin.
         // The Python StdinInterruptMonitor reads stdin byte-by-byte and
         // converts \x03 into a KeyboardInterrupt in the main thread.
@@ -1732,11 +1809,19 @@ export class SiadaACPAdapter extends EventEmitter {
 
     const writeData = `<<<SIADA_MSG_START>>>\n${notification}\n<<<SIADA_MSG_END>>>\n`;
 
+    const logParams = method === 'ui/historyOperation' && params
+      ? {
+          type: params.type,
+          requestId: params.requestId,
+          sessionId: params.sessionId,
+        }
+      : params;
+
     logger.info('Sending JSON-RPC notification to backend', {
       component: 'Adapter',
       operation: 'sendNotification',
       method,
-      params,
+      params: logParams,
     });
 
     this.process.stdin.write(writeData);

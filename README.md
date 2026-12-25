@@ -188,6 +188,18 @@ The preview connects a Chrome extension to a local proxy and the Siada ACP agent
 
 Install and update the Chrome extension through its own distribution channel. Check that it is enabled at `chrome://extensions`. The extension discovers the local connection token automatically. Remote connections require manual settings. Sign in from Chrome with API Key or Free Trial. See [Browser installation](./docs/browser-installation.md) for proxy setup and source builds.
 
+## Install from source on macOS
+
+Install Xcode with Swift 6 or later. Run the following command from the repository root.
+
+```bash
+bash scripts/local_install.sh
+```
+
+This builds the CLI and `~/Applications/Siada.app` with the voice assistant. It replaces the Siada commands in `~/.local/bin`, enables `client.enabled`, restarts the local service and opens the app. Save your work first. The installer prints the backup location. Add `~/.local/bin` to `PATH` if needed.
+
+Use `--only-cli` for the CLI alone (also supported on Linux), or `--only-app` to rebuild the app with the existing CLI. See [desktop installation](siada_app/README.md#install-from-source) for prerequisites and verification.
+
 ## Development
 
 Install Python 3.12 or 3.13, [Poetry](https://python-poetry.org/docs/#installation), and a maintained Node.js LTS release with npm. Node.js 24 LTS satisfies the current UI dependencies.

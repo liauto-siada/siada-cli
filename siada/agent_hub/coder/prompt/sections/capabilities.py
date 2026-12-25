@@ -8,12 +8,12 @@ from ..selection.profiles import PromptFamily, PromptProfile, resolve_prompt_pro
 _NATIVE_PATCH_SUBAGENT_BULLET = (
     "- Use `run_subtask` for self-contained, boundary-clear work that would "
     "otherwise clutter your context or that can run independently/in parallel "
-    "— give it a self-contained instruction and use its returned summary."
+    "— give it a self-contained instruction and use its completion notification."
 )
 
 _GPT6_SUBAGENT_BULLET = (
-    "- You can use `run_subtask` to create a sub-agent for a specific task and "
-    "receive its final summary."
+    "- You can use `run_subtask` to start a sub-agent in the background. "
+    "Its summary is delivered to your session on completion."
 )
 
 _DEFAULT_SUBAGENT_BULLET = (
@@ -23,6 +23,13 @@ _DEFAULT_SUBAGENT_BULLET = (
     "independently in parallel with other work — hand it a fully "
     "self-contained instruction and let it report back a summary instead of "
     "doing that exploration inline."
+)
+
+_CLAUDE_SUBAGENT_BULLET = (
+    "- Delegate self-contained, boundary-clear work to a sub-agent when it "
+    "would otherwise fill your context with unrelated exploration or can run "
+    "independently in parallel — pass a self-contained brief and use its "
+    "completion notification."
 )
 
 
@@ -70,6 +77,8 @@ def get_capabilities_for_profile(
                 else _NATIVE_PATCH_SUBAGENT_BULLET
             ),
         )
+    if profile.family is PromptFamily.CLAUDE:
+        return _get_claude_capabilities_section(subagent_enabled=subagent_enabled)
     return _get_default_capabilities_section(subagent_enabled=subagent_enabled)
 
 
@@ -109,6 +118,21 @@ def _get_native_patch_capabilities_section(
 - You can use `apply_patch` to create, update, delete, and move text files with focused patches.
 - You can use `todo_write` to plan and track work. Mark each task completed as soon as it's done; don't batch.
 {subagent_bullet if subagent_enabled else ""}
+
+===
+"""
+
+
+def _get_claude_capabilities_section(subagent_enabled: bool = True) -> str:
+    """Concise capabilities overview for Claude 5.x models."""
+    return f"""===
+
+# CAPABILITIES
+
+- You have access to tools in this session for reading and editing files, searching code, inspecting definitions, running CLI commands, and tracking multi-step work; refer to each tool's schema for exact parameters and behavior.
+- Prefer running CLI commands directly over creating temporary executable scripts.
+{_CLAUDE_SUBAGENT_BULLET if subagent_enabled else ""}
+
 
 ===
 """

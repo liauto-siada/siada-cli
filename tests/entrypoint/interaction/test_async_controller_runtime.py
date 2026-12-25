@@ -2,16 +2,19 @@
 
 import asyncio
 import json
+import sys
 import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from siada.entrypoint.interaction.command_input import CommandInput
 from siada.entrypoint.interaction.controller import Controller
 from siada.entrypoint.interaction.turn.command_turn import CommandTurn, ControllerExit
 from siada.entrypoint.interaction.turn.conversation_turn import ConversationTurn
 from siada.entrypoint.interaction.turn.models import TurnInput
+from siada.entrypoint.interaction.turn.turn_factory import TurnFactory
 from siada.io.io import InputOutput, BACKGROUND_WAKEUP_SENTINEL
 from siada.io.stdin_interrupt_monitor import StdinInterruptMonitor
 from siada.services.siada_runner import SiadaRunner
@@ -35,7 +38,11 @@ async def test_resume_switches_back_to_live_session_and_running_child(monkeypatc
     config, _ = _make_config()
     io = Mock(acp_adapter=None)
     root = SimpleNamespace(session_id="live-root", siada_config=config)
-    other = SimpleNamespace(session_id="other-root", siada_config=config)
+    root.siada_config.llm_config.reasoning_effort = "low"
+    other_config, _ = _make_config()
+    other_config.llm_config.model_name = "other-model"
+    other_config.llm_config.reasoning_effort = "high"
+    other = SimpleNamespace(session_id="other-root", siada_config=other_config)
     commands = SlashCommands(io=io)
     ctrl, _, _, _ = _make_controller(config, commands, session=root)
     commands._controller = ctrl
@@ -54,11 +61,15 @@ async def test_resume_switches_back_to_live_session_and_running_child(monkeypatc
         commands.cmd_resume(root, root.session_id)
         service.execute.assert_not_called()
         ctrl.activate_session(other)
+        assert ctrl.config.llm_config.model_name == "other-model"
+        assert ctrl.config.llm_config.reasoning_effort == "high"
         event = await asyncio.to_thread(commands.cmd_resume, other, root.session_id)
         assert ctrl.session is other
         ctrl._handle_switch_event(event)
         service.restore_to_running_session.assert_not_called()
         assert ctrl.session is root
+        assert ctrl.config.llm_config.model_name == "initial-model"
+        assert ctrl.config.llm_config.reasoning_effort == "low"
         assert other.session_id == "other-root"
         assert ctrl._bg_wakeup_event.is_set()
         assert control.snapshot("child").status == "running"
@@ -95,6 +106,42 @@ def test_multiple_turns_and_background_work_share_entrypoint_loop():
     assert len(loops) == 3 and all(loop is loops[0] for loop in loops)
     assert loops[0].is_closed()
     assert not any(t.name == "ConversationTurn-AsyncLoop" for t in threading.enumerate())
+
+
+@pytest.mark.asyncio
+async def test_goal_continuation_keeps_submission_id_without_becoming_user_initiated(monkeypatch):
+    from siada.services.session_jsonl import input_submission
+    from siada.support.slash_commands import SlashCommands
+
+    config, io = _make_config(inputs=[CommandInput("/goal ship it", "goal-command", "goal-submission")])
+    session = _make_session("goal-submission-session")
+    store = SimpleNamespace(session_folder=None)
+    session.openai_session = store
+    session.state = SimpleNamespace(openai_session=store)
+    session.siada_config = config
+    monkeypatch.setattr(SiadaRunner, "find_session_context", lambda session: None)
+    commands = SlashCommands(io=io)
+    controller, _, policy, _ = _make_controller(config, commands, session=session)
+    seen = []
+
+    async def execute(turn, user_input, session, *, user_initiated):
+        seen.append((type(turn), user_input, user_initiated, input_submission.get()))
+        if isinstance(turn, CommandTurn):
+            return SimpleNamespace(output=commands.cmd_goal(session, "ship it"))
+        return SimpleNamespace(output=None)
+
+    policy.execute = execute
+    with _run_loop_patches():
+        sys.modules[TurnFactory.__module__].TurnFactory = TurnFactory
+        assert await controller.run_async() == 0
+
+    assert seen[0] == (CommandTurn, "/goal ship it", True, None)
+    assert seen[1][0] is ConversationTurn
+    assert seen[1][1][0]["content"][0]["text"] == "<user_input>/goal ship it</user_input>"
+    assert seen[1][2] is False
+    assert seen[1][3] == (store, "goal-submission")
+    assert len(seen) == 2
+    assert input_submission.get() is None
 
 
 @pytest.mark.asyncio
@@ -224,16 +271,22 @@ async def test_async_input_parses_multimodal_request_without_stale_images(monkey
     io._pending_image_paths = ["old-image"]
     payload = {"prompt": "describe", "image_paths": ["synthetic.png"],
                "_meta": {"siadaLog": {"requestId": "synthetic-request"}}}
-    for text in (json.dumps(payload), '{"prompt":"next"}'):
+    queued = {**payload, "prompt": "queued", "queue_id": "queue-item"}
+    for text in (json.dumps(payload), json.dumps(queued), '{"prompt":"next"}'):
         for line in ("<<<SIADA_MSG_START>>>\n", text + "\n", "<<<SIADA_MSG_END>>>\n"):
             monitor._enqueue_line(line)
     try:
         assert await io.get_input_async() == "describe"
         assert io._pending_image_paths == ["synthetic.png"]
         assert io._input_request_id == "synthetic-request"
+        assert io._input_submission_id == "synthetic-request"
+        assert await io.get_input_async() == "queued"
+        assert io._input_request_id == "synthetic-request"
+        assert io._input_submission_id is None
         assert await io.get_input_async() == "next"
         assert io._pending_image_paths == []
         assert io._input_request_id != "synthetic-request"
+        assert io._input_submission_id is None
     finally:
         monitor.unbind_async_reader()
 

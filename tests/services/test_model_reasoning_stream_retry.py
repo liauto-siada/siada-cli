@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from agents import Agent, RunConfig, Runner
-from litellm.exceptions import MidStreamFallbackError
 from openai.types.responses import (
     Response,
     ResponseCompletedEvent,
@@ -59,9 +58,7 @@ async def test_runner_retries_after_live_thinking_with_one_final_answer(
             )
             if attempt == 0:
                 if failure == "midstream":
-                    raise MidStreamFallbackError(
-                        message="synthetic interruption", model="synthetic", llm_provider="openai",
-                    )
+                    raise httpx.ReadError("synthetic interruption")
                 if failure == "timeout":
                     raise httpx.ReadTimeout("synthetic interruption")
                 return

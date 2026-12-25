@@ -1,5 +1,6 @@
 """Offline compaction admission and bounded recovery at the SDK boundary."""
 
+import asyncio
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
@@ -12,11 +13,13 @@ from siada.agent_hub.context_filter import api_message_transfer_filter as transf
 from siada.agent_hub.context_filter import basic_compaction as basic
 from siada.agent_hub.context_filter import compaction_strategy as shared
 from siada.agent_hub.context_filter import request_token_estimator as estimator
+from siada.agent_hub.context_filter import utils
 from siada.agent_hub.context_filter.compaction_strategy import CompactionBudgetError
 from siada.agent_hub.context_filter.header_summary_compaction_strategy import SummarizeWithHeaderCompaction
 from siada.provider import provider_factory
 from siada.provider.token_counting import TokenCountingInfo
 from siada.services import compaction_recovery
+from siada.services import session_jsonl
 from siada.services.compaction_recovery import is_runtime_snapshot
 from siada.services.siada_runner import SiadaRunner
 from siada.services.session_storage import ContextVersionConflict
@@ -57,14 +60,17 @@ def compact_request(baseline, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("storage", ["json", "jsonl"])
 @pytest.mark.parametrize("scenario", ["above_target", "retry_fits", "fallback", "blocked", "empty", "rebuild_failed"])
 async def test_automatic_compaction_only_sends_an_admissible_request(
-    baseline, monkeypatch, compact_request, stream, scenario,
+    baseline, monkeypatch, compact_request, stream, scenario, storage,
 ):
     session, context, strategy, summary, history, optional, required = compact_request
     store = session.openai_session
     await store.add_items(history)
     await store.migrate_legacy_context(allow_history_only=True)
+    if storage == "jsonl":
+        store.migrate_to_jsonl_sync()
     before = await store.get_context_snapshot()
     original_tokens = 90_000 if scenario in {"fallback", "rebuild_failed"} else 98_000
     monkeypatch.setattr(estimator, "calculate_tokens", lambda _, value, **kwargs: original_tokens if isinstance(value, list) else 0)
@@ -87,6 +93,9 @@ async def test_automatic_compaction_only_sends_an_admissible_request(
 
     async def observe_commit(instructions, items):
         committed.append((await store.get_context_snapshot())["items"])
+        if storage == "jsonl" and scenario in {"above_target", "retry_fits"}:
+            _, rows = session_jsonl.read_history(store.history_file, store.session_id)
+            assert rows[-1]["payload"]["status"] == "committed"
         return await get_response(instructions, items)
 
     monkeypatch.setattr(model, "_next", observe_commit)
@@ -114,6 +123,67 @@ async def test_automatic_compaction_only_sends_an_admissible_request(
     if scenario in {"retry_fits", "fallback", "blocked"}:
         expected_retained.append(required)
     assert retained == expected_retained
+    if storage == "jsonl":
+        _, rows = session_jsonl.read_history(store.history_file, store.session_id)
+        started, finished = [row for row in rows if row["type"].startswith("context.compaction.")]
+        assert started["type"] == "context.compaction.started"
+        assert finished["type"] == "context.compaction.finished"
+        assert started["payload"]["trigger"] == "automatic"
+        assert started["payload"]["compaction_id"] == finished["payload"]["compaction_id"]
+        assert finished["payload"]["status"] == (
+            "committed" if scenario in {"above_target", "retry_fits"} else "failed"
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_jsonl_summary_cancellation_keeps_the_previous_context(
+    baseline, monkeypatch, compact_request, stream,
+):
+    session, context, strategy, summary, history, _, _ = compact_request
+    store = session.openai_session
+    await store.add_items(history)
+    await store.migrate_legacy_context(allow_history_only=True)
+    store.migrate_to_jsonl_sync()
+    before = await store.get_context_snapshot()
+    monkeypatch.setattr(
+        estimator, "calculate_tokens", lambda _, value, **kwargs: 80_000 if isinstance(value, list) else 0,
+    )
+    monkeypatch.setattr(strategy, "_count_tokens", lambda items, _: len(items) * 100)
+    ready = asyncio.Event()
+    recorded = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    finish = store.finish_compaction
+
+    def observe_finish(*args, **kwargs):
+        finish(*args, **kwargs)
+        loop.call_soon_threadsafe(recorded.set)
+
+    monkeypatch.setattr(store, "finish_compaction", observe_finish)
+
+    async def wait_for_cancel(*_args, **_kwargs):
+        ready.set()
+        await asyncio.Future()
+
+    summary.side_effect = wait_for_cancel
+    model = baseline.model(session, [[baseline.text("Must not be called")]])
+    model.supports_native_responses_items = True
+    task = asyncio.create_task(run_default(baseline, session, model, stream=stream, input=[], context=context))
+    try:
+        await asyncio.wait_for(ready.wait(), timeout=5)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    await asyncio.wait_for(recorded.wait(), timeout=5)
+    assert not model.requests
+    assert await store.get_context_snapshot() == before
+    _, rows = session_jsonl.read_history(store.history_file, store.session_id)
+    started, finished = rows[-2:]
+    assert started["type"] == "context.compaction.started"
+    assert started["payload"]["compaction_id"] == finished["payload"]["compaction_id"]
+    assert finished["type"] == "context.compaction.finished"
+    assert finished["payload"]["status"] == "cancelled"
 
 
 @pytest.mark.asyncio
@@ -245,25 +315,41 @@ async def test_other_compaction_entrypoints_retry_once_before_publishing(
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("route", ["chat", "responses", "gemini", "anthropic"])
 @pytest.mark.parametrize("failure", ["summary", "over_budget", "commit_conflict", "cannot_trim"])
+@pytest.mark.parametrize("storage", ["json", "jsonl"])
 async def test_basic_fallback_is_notified_only_after_versioned_commit(
-    baseline, compact_request, monkeypatch, stream, route, failure,
+    baseline, compact_request, monkeypatch, stream, route, failure, storage,
 ):
     session, context, strategy, summary, history, optional, required = compact_request
     oversized = required[0] if failure == "cannot_trim" else history[0]
     store = session.openai_session
     await store.add_items(history)
     await store.migrate_legacy_context(allow_history_only=True)
+    if storage == "jsonl":
+        store.migrate_to_jsonl_sync()
     notice = session.siada_config.io.print_compaction_notice
-    committed = store.replace_context_items
     notices_seen_at_commit = []
 
-    async def observe_commit(items, **kwargs):
+    def check_commit():
         notices_seen_at_commit.append([args[0] for args, _ in notice.call_args_list])
         if failure == "commit_conflict":
             raise ContextVersionConflict("synthetic version conflict")
-        return await committed(items, **kwargs)
 
-    monkeypatch.setattr(store, "replace_context_items", observe_commit)
+    if storage == "jsonl":
+        sync_commit = store.replace_context_items_sync
+
+        def observe_sync_commit(items, **kwargs):
+            check_commit()
+            return sync_commit(items, **kwargs)
+
+        monkeypatch.setattr(store, "replace_context_items_sync", observe_sync_commit)
+    else:
+        async_commit = store.replace_context_items
+
+        async def observe_async_commit(items, **kwargs):
+            check_commit()
+            return await async_commit(items, **kwargs)
+
+        monkeypatch.setattr(store, "replace_context_items", observe_async_commit)
     model = baseline.model(session, [[baseline.text("Continued")]])
     model.supports_native_responses_items = route in {"responses", "gemini"}
     if route == "gemini":
@@ -311,6 +397,15 @@ async def test_basic_fallback_is_notified_only_after_versioned_commit(
     assert len(basic_notices) == (0 if failure in {"commit_conflict", "cannot_trim"} else 1)
     assert summary.await_count == (2 if failure == "over_budget" else 1)
     assert (await store.get_history_items())[:len(history)] == history
+    if storage == "jsonl":
+        _, rows = session_jsonl.read_history(store.history_file, store.session_id)
+        started, finished = [row["payload"] for row in rows if row["type"].startswith("context.compaction.")]
+        assert started["compaction_id"] == finished["compaction_id"]
+        if failure in {"commit_conflict", "cannot_trim"}:
+            assert finished["status"] == "failed"
+        else:
+            assert finished["status"] == "committed"
+            assert finished["strategy"] == "basic"
 
 
 @pytest.mark.asyncio
@@ -408,6 +503,50 @@ def test_consecutive_basic_trims_keep_only_latest_checkpoint_and_marker(monkeypa
         original = candidate
 
 
+@pytest.mark.parametrize(("model", "preserve_reasoning"), [
+    ("gpt-4o", True),
+    ("anthropic/oceanbase-claude-fable-5-2", False),
+])
+def test_basic_compaction_strips_prefix_bound_reasoning_only_for_anthropic(
+    monkeypatch, model, preserve_reasoning,
+):
+    config = SimpleNamespace(model_name=model, context_window=100_000)
+    route = TokenCountingInfo(model, "chat")
+    latest = {"role": "user", "content": "Latest explicit request"}
+    reasoning = {
+        "type": "reasoning",
+        "id": "rs-claude",
+        "encrypted_content": "synthetic-signature",
+        "provider_data": {"thinking_blocks": [{
+            "type": "redacted_thinking", "data": "synthetic-redacted-data",
+        }]},
+    }
+    pair = [
+        {"type": "function_call", "call_id": "latest", "name": "read", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "latest", "output": "retained evidence"},
+    ]
+    original = [
+        {"role": "user", "content": "oversized optional history"},
+        latest, reasoning, *pair,
+    ]
+    snapshot = deepcopy(original)
+
+    def estimate(_, items, **kwargs):
+        return sum(96_000 if item.get("content") == "oversized optional history" else 100 for item in items)
+
+    monkeypatch.setattr(basic, "calculate_tokens", estimate)
+    candidate, stats = basic.try_basic_compaction(
+        original, config, route, tokens_before=estimate(None, original), fixed_overhead=0,
+        instructions="# Test", context=None, path="automatic",
+    )
+
+    assert shared.CompactionStrategy.checkpoint_kind(candidate[0]) == "basic_trim"
+    assert all(item in candidate for item in [latest, *pair])
+    assert (reasoning in candidate) is preserve_reasoning
+    assert stats.after_tokens <= 90_000
+    assert original == snapshot
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["chat", "responses", "gemini"])
 async def test_subagent_counts_local_tool_schemas_toward_hard_limit(baseline, monkeypatch, route):
@@ -439,17 +578,15 @@ async def test_subagent_counts_local_tool_schemas_toward_hard_limit(baseline, mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("protocol", "model", "tokenizer"), [
-    pytest.param("chat", "gpt-4o", "openai/gpt-4o", id="chat"),
-    pytest.param("responses", "gpt-4o", "openai/gpt-4o", id="responses"),
-    pytest.param("chat", "claude-sonnet-4.6", "anthropic/claude-sonnet-4.6", id="anthropic"),
+@pytest.mark.parametrize(("protocol", "model"), [
+    pytest.param("chat", "gpt-4o", id="chat"),
+    pytest.param("responses", "gpt-4o", id="responses"),
+    pytest.param("chat", "claude-sonnet-4.6", id="anthropic"),
 ])
 @pytest.mark.parametrize("expected_tokens", [900, 901])
 async def test_subagent_matches_main_full_recount_at_request_limit(
-    monkeypatch, compact_request, protocol, model, tokenizer, expected_tokens,
+    monkeypatch, compact_request, protocol, model, expected_tokens,
 ):
-    import litellm
-
     _, context, strategy, summary, _, _, _ = compact_request
     config = context.model_run_config
     config.model_name, config.context_window = model, 1_000
@@ -459,13 +596,14 @@ async def test_subagent_matches_main_full_recount_at_request_limit(
     monkeypatch.setattr(subagent, "_STRATEGY", strategy)
 
     def raw_count(*, model, text=None, messages=None, tools=None):
-        assert model == tokenizer
+        assert model == info.model_name
         if text is not None:
             return len(text)
         message_tokens = 10 if messages[0]["content"] == "x" else 9
         return message_tokens + (809 if tools else 0)
 
-    monkeypatch.setattr(litellm, "token_counter", raw_count)
+    monkeypatch.setattr(utils.local_tokenizer, "count_messages", raw_count)
+    monkeypatch.setattr(utils.local_tokenizer, "count_text", lambda model, text: raw_count(model=model, text=text))
     tool = FunctionTool(
         name="lookup", description="Look up a value",
         params_json_schema={"type": "object", "properties": {}, "additionalProperties": False},

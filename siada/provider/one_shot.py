@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import fields
 from typing import Any
 
@@ -18,7 +18,7 @@ from openai.types.shared import Reasoning
 from siada.foundation.context import agent_name_scope
 from siada.provider.chat_completions import is_kimi_chat_model, reorder_tool_call_output_items
 from siada.provider.provider_factory import get_provider, resolve_provider_by_model
-from siada.provider.retry import model_retry_scope
+from siada.provider.request_config import sdk_retry_scope
 from siada.services.input_processor import process_input
 from siada.services.model_wrapper import ModelProviderWrapper
 from siada.support.chat_compat_items import to_chat_compatible_items
@@ -146,6 +146,70 @@ async def _collect_final_response(
             await close()
 
 
+@contextmanager
+def _one_shot_request(
+    input: str | list[TResponseInputItem],
+    *,
+    model: str | None,
+    provider: str | None = None,
+    system_instructions: str | None = None,
+    messages: list[ChatCompletionMessageParam] | None = None,
+    model_settings: ModelSettings | None = None,
+    agent_name: str | None = None,
+    tracing: ModelTracing = ModelTracing.DISABLED,
+    num_retries: int | None = None,
+    **kwargs: Any,
+) -> Any:
+    options = dict(kwargs)
+    tools = options.pop("tools", None) or []
+    if options.pop("handoffs", None):
+        raise ValueError("one_shot_completion does not offer handoffs")
+    base_url = options.pop("base_url", options.pop("api_base", None))
+    api_key = options.pop("api_key", None)
+    settings = _build_model_settings(model_settings, options)
+    input_items = _chat_messages_to_input(messages) if messages is not None else input
+
+    # The scope starts before model resolution: some providers select endpoints
+    # and headers from the agent-name context while constructing their models.
+    with agent_name_scope(agent_name):
+        base_provider = get_provider(resolve_provider_by_model(model, provider))
+        request_scope = nullcontext()
+        if base_url is not None or api_key is not None:
+            scope_factory = getattr(base_provider, "request_scope", None)
+            if scope_factory is None:
+                raise ValueError(
+                    "This provider does not support request-local endpoint overrides; "
+                    "use provider='default' for an independent custom endpoint"
+                )
+            request_scope = scope_factory(base_url=base_url, api_key=api_key)
+        with request_scope, sdk_retry_scope(num_retries):
+            wrapped_provider = ModelProviderWrapper(
+                base_provider=base_provider, input_processor=process_input
+            )
+            selected_model = wrapped_provider.get_model(model)
+            if (isinstance(input_items, list) and not selected_model.supports_native_responses_items
+                    and getattr(selected_model, "request_protocol", None) != "gemini"):
+                input_items = to_chat_compatible_items(input_items)
+                # Native Messages preserves signed assistant block order. Kimi
+                # repairs its converted assistant groups at the request boundary.
+                wire_model = getattr(selected_model.wrapped_model, "model", model)
+                if selected_model.request_protocol != "anthropic" and not is_kimi_chat_model(wire_model):
+                    input_items = reorder_tool_call_output_items(input_items)
+            request_args = {
+                "system_instructions": system_instructions,
+                "input": input_items,
+                "model_settings": settings,
+                "tools": tools,
+                "output_schema": None,
+                "handoffs": [],
+                "tracing": tracing,
+                "previous_response_id": None,
+                "conversation_id": None,
+                "prompt": None,
+            }
+            yield selected_model, request_args, settings
+
+
 async def one_shot_completion(
     input: str | list[TResponseInputItem],
     *,
@@ -167,65 +231,34 @@ async def one_shot_completion(
     The caller always receives a complete ModelResponse, never an iterator.
     An explicit timeout bounds the whole request, including stream consumption.
     Endpoint overrides require a provider implementing request_scope (the
-    default provider). Tools are never offered or executed, and no session
-    admission callback is installed. Transport retries remain provider-owned.
+    default provider). Tools may be supplied for compatible history replay,
+    but are never executed. No session admission callback is installed.
+    An explicit num_retries delegates transport retries to the SDK for this
+    call. Gateway credential refresh is independent of that budget.
     """
-    options = dict(kwargs)
-    if options.pop("tools", None) or options.pop("handoffs", None):
-        raise ValueError("one_shot_completion does not offer tools or handoffs")
-    base_url = options.pop("base_url", options.pop("api_base", None))
-    api_key = options.pop("api_key", None)
-    settings = _build_model_settings(model_settings, options)
-    input_items = _chat_messages_to_input(messages) if messages is not None else input
+    with _one_shot_request(
+        input, model=model, provider=provider, system_instructions=system_instructions,
+        messages=messages, model_settings=model_settings, agent_name=agent_name,
+        tracing=tracing, num_retries=num_retries, **kwargs,
+    ) as (selected_model, request_args, settings):
+        request = (
+            _collect_final_response(selected_model.stream_response(**request_args), settings)
+            if stream else selected_model.get_response(**request_args)
+        )
+        if settings.timeout is not None:
+            return await asyncio.wait_for(request, timeout=settings.timeout)
+        return await request
 
-    # The scope starts before model resolution: some providers select endpoints
-    # and headers from the agent-name context while constructing their models.
-    with model_retry_scope(num_retries), agent_name_scope(agent_name):
-        base_provider = get_provider(resolve_provider_by_model(model, provider))
-        request_scope = nullcontext()
-        if base_url is not None or api_key is not None:
-            scope_factory = getattr(base_provider, "request_scope", None)
-            if scope_factory is None:
-                raise ValueError(
-                    "This provider does not support request-local endpoint overrides; "
-                    "use provider='default' for an independent custom endpoint"
-                )
-            request_scope = scope_factory(base_url=base_url, api_key=api_key)
-        with request_scope:
-            wrapped_provider = ModelProviderWrapper(
-                base_provider=base_provider, input_processor=process_input
-            )
-            selected_model = wrapped_provider.get_model(model)
-            if num_retries is not None:
-                from agents.extensions.models.litellm_model import LitellmModel
 
-                if isinstance(selected_model.wrapped_model, LitellmModel):
-                    extra_args = dict(settings.extra_args or {})
-                    extra_args["num_retries"] = 0
-                    settings = settings.resolve({"extra_args": extra_args})
-            if (isinstance(input_items, list) and not selected_model.supports_native_responses_items
-                    and getattr(selected_model, "request_protocol", None) != "gemini"):
-                input_items = to_chat_compatible_items(input_items)
-                # Kimi repairs the converted assistant groups at the request boundary.
-                wire_model = getattr(selected_model.wrapped_model, "model", model)
-                if not is_kimi_chat_model(wire_model):
-                    input_items = reorder_tool_call_output_items(input_items)
-            request_args = {
-                "system_instructions": system_instructions,
-                "input": input_items,
-                "model_settings": settings,
-                "tools": [],
-                "output_schema": None,
-                "handoffs": [],
-                "tracing": tracing,
-                "previous_response_id": None,
-                "conversation_id": None,
-                "prompt": None,
-            }
-            request = (
-                _collect_final_response(selected_model.stream_response(**request_args), settings)
-                if stream else selected_model.get_response(**request_args)
-            )
-            if settings.timeout is not None:
-                return await asyncio.wait_for(request, timeout=settings.timeout)
-            return await request
+async def stream_one_shot_completion(
+    input: str | list[TResponseInputItem], **kwargs: Any,
+) -> AsyncIterator[TResponseStreamEvent]:
+    """Stream a single request with the same Siada model and credential scopes."""
+    with _one_shot_request(input, **kwargs) as (model, request_args, settings):
+        stream = model.stream_response(**request_args)
+        try:
+            async with asyncio.timeout(settings.timeout):
+                async for event in stream:
+                    yield event
+        finally:
+            await stream.aclose()

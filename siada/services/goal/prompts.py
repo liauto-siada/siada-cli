@@ -357,8 +357,7 @@ The objective text itself is authoritative for this classification. Do not reint
 For a conversational non-task, return {{"passed": true, "reason": "<quote the greeting or reply evidence>", "nextAction": ""}} once the assistant has acknowledged or reasonably answered it. Do not ask the user for a concrete task as nextAction.
 If the assistant replied to a conversational non-task by greeting back, introducing itself, or asking what concrete task the user wants next, that is enough evidence that the non-task objective was handled. Pass it instead of continuing.
 A standalone objective like `你好`, `hi`, `thanks`, or `ok` is ordinarily a conversational non-task unless surrounding context adds a concrete software request.
-If the conversation context does not contain clear evidence that the goal is satisfied, return {{"passed": false, "reason": "insufficient evidence in transcript", "nextAction": "<next smallest useful action>"}} rather than guessing.
-If the goal appears unachievable in this session, still use the same JSON shape with passed set to false. Explain the blocker in reason and put the smallest useful user-facing unblock step in nextAction.
+If the conversation context does not contain clear evidence that the goal is satisfied and a useful autonomous action remains, return {{"passed": false, "reason": "insufficient evidence in transcript", "nextAction": "<next smallest useful autonomous action>"}} rather than guessing.
 Treat a goal as unachievable only when it is genuinely impossible in this session, for example: the goal is self-contradictory, depends on a resource or capability that is unavailable, or the assistant has explicitly tried, exhausted reasonable approaches, and stated it cannot be done.
 Apply your own judgment when deciding this. The assistant claiming the goal is impossible is evidence, not proof.
 Independently verify whether the condition is truly impossible instead of relying on the assistant's self-assessment.
@@ -377,7 +376,9 @@ Goal state:
 Use the conversation context before this verification request as the evidence source.
 
 Pass only if the conversation and current known state show that every explicit requirement, named file, command, test, gate, and deliverable in the objective is complete.
-Before passing, inspect any todo list, TodoRead result, or TodoWrite result in the conversation context. If any todo is still pending or in_progress, return passed false and make nextAction the smallest useful action to complete the unfinished todo before other work.
+Before passing, inspect any todo list, TodoRead result, or TodoWrite result in the conversation context. If any todo is still pending or in_progress, set passed to false and prioritize the unfinished todo when choosing an autonomous nextAction.
 Fail if any requirement is missing, incomplete, weakly verified, or only represented by a plan, todo/checklist update, planning phase completion, elapsed effort, or plausible final answer.
-When failing, put the next smallest useful action in nextAction. This nextAction will become the next iteration title in the app UI.
+When failing, always choose the smallest useful autonomous action that remains, even after earlier attempts fail. Never use nextAction to ask anyone for input, confirmation, approval, or action.
+If no useful autonomous action remains, explain the blocker in reason and return "nextAction": "" so the goal pauses. Report a need for human assistance only when the evidence shows multiple attempts using different reasonable approaches have failed and a person is genuinely needed to proceed. Include what was tried and what help is needed in reason.
+A nonempty nextAction becomes the next iteration title in the app UI.
 When passing, nextAction may be an empty string."""

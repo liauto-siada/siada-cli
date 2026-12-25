@@ -32,7 +32,9 @@ from siada.agent_hub.coder.prompt.compact_prompt import (
 )
 from siada.agent_hub.context_filter.utils import calculate_tokens
 from siada.provider.one_shot import extract_response_text, one_shot_completion
+from siada.provider.reasoning_replay import is_anthropic_route, strip_anthropic_reasoning_items
 from siada.foundation.logging import logger
+from siada.models.model_base_config import get_model_config
 from siada.support.chat_compat_items import item_type_of
 from siada.support.provider_metadata import without_provider_metadata
 from siada.provider.token_counting import TokenCountingInfo, context_token_counting_info, token_counting_info_from_config
@@ -154,6 +156,7 @@ class CompactionStrategy(ABC):
         current_instructions: str | None = None,
         counting_info: TokenCountingInfo | None = None,
         mandatory_only: bool = False,
+        tools: list | None = None,
     ) -> CompactionResult:
         """
         Execute the compaction strategy.
@@ -183,19 +186,20 @@ class CompactionStrategy(ABC):
                 for task understanding rather than executed by the summarizer.
             counting_info: Token counting semantics of the admitted model route.
             mandatory_only: Retain no optional groups on a budget retry.
+            tools: Current agent tools, used for Anthropic summary-history replay.
 
         Returns:
             CompactionResult with an explicit `compacted` flag.
         """
         working_copy = list(real_api_messages)
-        # Keep route and retry settings request-local, not on the reusable
-        # strategy or the session's shared model configuration.
-        if counting_info is not None or mandatory_only:
+        if counting_info is not None or mandatory_only or tools is not None:
             model_run_config = copy(model_run_config)
             if counting_info is not None:
                 model_run_config._compaction_counting_info = counting_info
             if mandatory_only:
                 model_run_config._compaction_mandatory_only = True
+            if tools is not None:
+                model_run_config._compaction_tools = tools
         started = time.perf_counter()
         logger.info(
             "[CTX-COMPACT][strategy] stage=start strategy=%s items=%d "
@@ -587,13 +591,18 @@ class CompactionStrategy(ABC):
         summary = await self.call_llm_to_compact(
             model_run_config, replaced, retained_recent=recent, current_instructions=current_instructions,
             budget_tokens=int(model_run_config.context_window * self.summary_budget_ratio),
+            tools=getattr(model_run_config, "_compaction_tools", None),
         )
         if not summary:
             return CompactionResult(messages=messages, compacted=False, reason="empty_summary")
         summary = self._extract_summary(summary)
         if not summary:
             return CompactionResult(messages=messages, compacted=False, reason="empty_summary")
-        compacted = self.create_compressed_message_history(summary, recent)
+        compacted = strip_anthropic_reasoning_items(
+            self.create_compressed_message_history(summary, recent),
+            model_run_config.model_name,
+            getattr(getattr(model_run_config, "_compaction_counting_info", None), "model_name", None),
+        )
         from siada.services.compaction_recovery import is_runtime_snapshot
 
         if compacted == [message for message in messages if not is_runtime_snapshot(message)]:
@@ -835,6 +844,7 @@ missing evidence or claim the supplied history is complete.
         current_instructions: str | None = None,
         budget_tokens: int | None = None,
         omitted_items: int = 0,
+        tools: list | None = None,
     ) -> str | None:
         """
         Call LLM to generate a summary of the given message history.
@@ -898,15 +908,22 @@ missing evidence or claim the supplied history is complete.
         system_instructions = self._get_compaction_system_prompt()
         counting_info = token_counting_info_from_config(model_run_config, model_name=model)
 
+        summary_tools = tools if is_anthropic_route(model, counting_info.model_name) else None
+
         def count_request(history: List, prompt: str | list[dict[str, Any]]) -> int:
             return calculate_tokens(
                 model,
                 [{"role": "system", "content": system_instructions}]
                 + history + [{"role": "user", "content": prompt}],
+                tools=summary_tools,
                 counting_info=counting_info,
             )
 
-        summary_history = replacement_history
+        # The summary request has a new system prompt and may contain a pruned
+        # prefix, so signed thinking from the main conversation is invalid here.
+        summary_history = strip_anthropic_reasoning_items(
+            replacement_history, model, counting_info.model_name,
+        )
         compact_msg_tokens = count_request(summary_history, user_prompt)
         if budget_tokens is not None and compact_msg_tokens > budget_tokens:
             overhead_tokens = count_request([], user_prompt)
@@ -947,6 +964,12 @@ missing evidence or claim the supplied history is complete.
             len(compact_input) + 1, compact_msg_tokens, model,
         )
 
+        if model == main_model:
+            max_tokens = getattr(model_run_config, "max_tokens", None)
+        else:
+            compact_model_config = get_model_config(model) if model else None
+            max_tokens = compact_model_config.max_tokens if compact_model_config is not None else None
+
         _t0 = time.perf_counter()
         response = await one_shot_completion(
             compact_input,
@@ -955,6 +978,8 @@ missing evidence or claim the supplied history is complete.
             system_instructions=system_instructions,
             agent_name=COMPACTION_AGENT_NAME,
             stream=True,
+            max_tokens=max_tokens,
+            **({"tools": summary_tools} if summary_tools is not None else {}),
         )
         _llm_elapsed_ms = (time.perf_counter() - _t0) * 1000
 
@@ -1137,8 +1162,7 @@ missing evidence or claim the supplied history is complete.
         self, messages: List, model_run_config: "ModelRunConfig | None" = None
     ) -> int:
         """
-        Count tokens using litellm when model_run_config is available,
-        falling back to rough char-based estimate otherwise.
+        Estimate tokens for the selected model's request protocol.
 
         Note: calculate_tokens() already applies TOKEN_ESTIMATION_SAFETY_MARGIN
         to inflate counts, so all budget comparisons automatically include

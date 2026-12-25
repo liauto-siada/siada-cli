@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>Siada 任务进度</title>
+  <link rel="stylesheet" href="assets/siada-theme.css">
+  <link rel="stylesheet" href="task-progress.css">
+  <link rel="stylesheet" href="assets/scrollbars.css">
+  <script src="task-progress.js" defer></script>
+</head>
+<body>
+  <main class="preview" data-view="corner" aria-label="Terminal 任务">
+    <header>
+      <p id="summary">Terminal</p>
+      <button type="button" id="size" aria-label="放大预览" title="放大预览">⤢</button>
+      <button type="button" id="close" aria-label="关闭预览" title="关闭预览">×</button>
+    </header>
+    <div id="tasks" class="tasks"></div>
+    <div id="watching" class="watching" hidden>
+      <nav id="tabs" aria-label="任务"></nav>
+      <div id="stage" class="stage"></div>
+    </div>
+  </main>
+</body>
+</html>

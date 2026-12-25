@@ -21,6 +21,9 @@ from siada.agent_hub.context_filter import request_token_estimator as estimator
 from siada.agent_hub.context_filter.header_summary_compaction_strategy import SummarizeWithHeaderCompaction
 from siada.agent_hub.context_filter.turn_prune_compaction_strategy import TurnPruneSummaryCompaction
 from siada.entrypoint.interaction.turn import conversation_turn
+from siada.models import model_base_config
+from siada.models.model_base_config import ModelBaseConfig
+from siada.models.model_run_config import ModelRunConfig
 from siada.provider import one_shot, provider_factory
 from siada.provider.default.chat_completions import DefaultOpenAIChatCompletionsModel
 from siada.provider.default.responses_transport import DefaultResponsesTransport
@@ -45,12 +48,29 @@ def sse(*events: dict) -> bytes:
 
 @pytest_asyncio.fixture(params=["gemini", "responses", "chat"])
 async def protocol_runtime(request, baseline, monkeypatch):
-    protocol = request.param
+    route, _, model_alias = request.param.partition(":")
+    protocol = route.removeprefix("li-")
     captured = []
+    parallel_next = False
+    request_observer = None
 
     async def respond(http_request):
+        nonlocal parallel_next
         body = json.loads(http_request.content)
-        captured.append({"path": http_request.url.path, "body": body})
+        captured.append({
+            "method": http_request.method, "url": str(http_request.url),
+            "path": http_request.url.path, "body": body,
+            "headers": {
+                key: value for key, value in http_request.headers.items()
+                if key in {"authorization", "content-type", "x-goog-api-key", "openai-beta", "anthropic-version"}
+                or "cache" in key or key.startswith("x-siada-")
+                or key in {"uuid", "siada-trace-id", "x-sticky-key", "client-type"}
+            },
+        })
+        if request_observer is not None:
+            await request_observer(captured[-1])
+        parallel = parallel_next
+        parallel_next = False
         if protocol == "gemini":
             payload = {
                 "candidates": [{"content": {"role": "model", "parts": [{"text": SUMMARY}]}, "finishReason": "STOP"}],
@@ -69,18 +89,43 @@ async def protocol_runtime(request, baseline, monkeypatch):
                           "input_tokens_details": {"cached_tokens": 0}, "output_tokens_details": {"reasoning_tokens": 0}},
             }
             stream = body.get("stream", False)
+            if parallel:
+                payload["output"] = [
+                    {
+                        "id": f"fc_{index}", "type": "function_call", "status": "completed",
+                        "call_id": f"call_{index}", "name": "inspect_evidence",
+                        "arguments": json.dumps({"index": index}),
+                    }
+                    for index in range(2)
+                ]
             events = [{"type": "response.completed", "sequence_number": 0, "response": payload}]
         else:
+            answer = SUMMARY
+            if any(
+                item.get("role") == "system" and "reasoning_garbled" in str(item.get("content"))
+                for item in body.get("messages", [])
+            ):
+                answer = '{"reasoning_garbled":false,"answer_garbled":false}'
             payload = {
                 "id": "chatcmpl-synthetic", "object": "chat.completion", "created": 1, "model": body["model"],
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": SUMMARY}, "finish_reason": "stop"}],
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": answer}, "finish_reason": "stop"}],
             }
             stream = body.get("stream", False)
             common = {"id": payload["id"], "object": "chat.completion.chunk", "created": 1, "model": body["model"]}
             events = [
-                {**common, "choices": [{"index": 0, "delta": {"role": "assistant", "content": SUMMARY}, "finish_reason": None}]},
+                {**common, "choices": [{"index": 0, "delta": {"role": "assistant", "content": answer}, "finish_reason": None}]},
                 {**common, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
             ]
+            if parallel:
+                calls = [
+                    {
+                        "index": index, "id": f"call_{index}", "type": "function",
+                        "function": {"name": "inspect_evidence", "arguments": json.dumps({"index": index})},
+                    }
+                    for index in range(2)
+                ]
+                events[0]["choices"][0]["delta"] = {"role": "assistant", "tool_calls": calls}
+                events[1]["choices"][0]["finish_reason"] = "tool_calls"
         if stream:
             tail = b"data: [DONE]\n\n" if protocol == "chat" else b""
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse(*events) + tail)
@@ -90,8 +135,76 @@ async def protocol_runtime(request, baseline, monkeypatch):
     google_client = None
     openai_client = None
     transport = None
+    li_provider = None
+    default_provider = None
     try:
-        if protocol == "gemini":
+        if route.startswith("li-"):
+            pytest.importorskip("siada.internal.provider.li")
+            from siada.internal.provider.li import gemini_transport, responses_transport, siada_client
+            from siada.internal.provider.li.li_provider import LiProvider
+            from siada.provider.gemini import transport as native_gemini_transport
+            from siada.provider.li import chat_completions
+
+            base_url = "https://synthetic.invalid/proxy/v1"
+            route_config = lambda _: (base_url, "openai")
+            if protocol == "gemini":
+                module = gemini_transport
+                alias = "gemini-3.5-flash"
+                monkeypatch.setattr(module, "get_base_url_by_model", lambda _: (
+                    "https://synthetic.invalid/proxy/v1beta", "gemini",
+                ))
+                monkeypatch.setattr(module, "_resolve_external_proxy_override", lambda *_: None)
+                monkeypatch.setattr(native_gemini_transport, "genai", SimpleNamespace(
+                    Client=lambda *, http_options, **kwargs: genai.Client(
+                        **kwargs, http_options=http_options.model_copy(update={"httpx_async_client": http_client}),
+                    ),
+                ))
+            else:
+                module = responses_transport if protocol == "responses" else chat_completions
+                alias = "gpt-5.4" if protocol == "responses" else "kivy-deepseek-v4-pro"
+                monkeypatch.setattr(siada_client, "get_base_url_by_model", route_config)
+                monkeypatch.setattr(chat_completions, "get_base_url_by_model", route_config)
+                monkeypatch.setattr(chat_completions, "_resolve_external_proxy_override", lambda *_: None)
+                if protocol == "responses":
+                    monkeypatch.setattr(module, "AsyncOpenAI", lambda **kwargs: AsyncOpenAI(
+                        **kwargs, http_client=http_client, max_retries=0,
+                    ))
+                else:
+                    chat_client = chat_completions.ChatCompletionsClient
+                    monkeypatch.setattr(module, "ChatCompletionsClient", lambda **kwargs: chat_client(
+                        **kwargs, http_client=http_client,
+                    ))
+
+            async def synthetic_auth():
+                return "synthetic-user", "synthetic-token"
+
+            monkeypatch.setattr(module, "ensure_valid_auth", synthetic_auth)
+            monkeypatch.setattr(module, "_build_extra_headers", lambda uid: {
+                "uuid": uid, "X-Siada-Token": "synthetic-token", "X-Siada-User-ID": "synthetic-user",
+                "X-Siada-Dedup": "synthetic-dedup",
+            })
+            monkeypatch.setattr(module, "uuid", SimpleNamespace(uuid4=lambda: "11111111-1111-4111-8111-111111111111"))
+            if protocol == "responses":
+                monkeypatch.setattr(module, "get_username", lambda: "synthetic-user")
+                monkeypatch.setattr(module, "_generate_sticky_key", lambda _: "synthetic-sticky")
+            elif protocol == "chat":
+                monkeypatch.setattr(module, "_generate_session_fingerprint", lambda: "synthetic-dedup")
+                monkeypatch.setattr(module, "_get_version", lambda: "0.0.0")
+            li_provider = LiProvider()
+            model = li_provider.get_model(model_alias or alias)
+        elif model_alias:
+            from siada.provider.default import chat_completions
+            from siada.provider.default.default_provider import DefaultProvider
+
+            monkeypatch.setenv("BASE_URL", "https://synthetic.invalid/v1")
+            monkeypatch.setenv("API_KEY", "synthetic-key")
+            chat_client = chat_completions.ChatCompletionsClient
+            monkeypatch.setattr(chat_completions, "ChatCompletionsClient", lambda **kwargs: chat_client(
+                **kwargs, http_client=http_client,
+            ))
+            default_provider = DefaultProvider()
+            model = default_provider.get_model(model_alias)
+        elif protocol == "gemini":
             google_client = genai.Client(vertexai=False, api_key="synthetic-key", http_options=types.HttpOptions(
                 base_url="https://synthetic.invalid", api_version="v1beta", httpx_async_client=http_client,
                 retry_options=types.HttpRetryOptions(attempts=1),
@@ -115,8 +228,23 @@ async def protocol_runtime(request, baseline, monkeypatch):
         monkeypatch.setattr(provider_factory, "get_provider", lambda _: provider)
         monkeypatch.delenv("SIADA_COMPACT_MODEL", raising=False)
         config = SimpleNamespace(model_name=model.model, provider="default", context_window=100_000)
-        yield SimpleNamespace(protocol=protocol, model=model, info=info, config=config, captured=captured)
+        def return_parallel_tools():
+            nonlocal parallel_next
+            parallel_next = True
+
+        def observe_requests(observer):
+            nonlocal request_observer
+            request_observer = observer
+
+        yield SimpleNamespace(
+            protocol=protocol, route=route, model=model, info=info, config=config, captured=captured,
+            return_parallel_tools=return_parallel_tools, observe_requests=observe_requests,
+        )
     finally:
+        if li_provider is not None:
+            await li_provider.aclose()
+        if default_provider is not None:
+            await default_provider.aclose()
         if transport is not None:
             await transport.aclose()
         if openai_client is not None:
@@ -176,6 +304,264 @@ def retained_images(*, legacy: bool = True) -> tuple[list, list[dict]]:
         ]},
     ]
     return recent, [first, second, third]
+
+
+NATIVE_WIRE_ROUTES = (
+    "gemini", "responses", "chat", "li-responses", "li-chat", "li-gemini",
+    "chat:glm-5.3", "chat:qwen3.7-plus", "chat:deepseek-v4-pro", "chat:kimi-k3",
+    "li-chat:lpai-glm-5.3", "li-chat:kivy-qwen-3.7-plus", "li-chat:kivy-kimi-k3_1-pro",
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("protocol_runtime", NATIVE_WIRE_ROUTES, indirect=True)
+async def test_jsonl_reopen_and_observation_preserve_native_wire_request(protocol_runtime, baseline, monkeypatch, stream):
+    legacy, migrated = await collect_native_wire_requests(
+        protocol_runtime, baseline, monkeypatch, stream=stream, formats=(False, True),
+    )
+    assert legacy == migrated
+
+
+async def collect_native_wire_requests(protocol_runtime, baseline, monkeypatch, *, stream, formats):
+    from itertools import count
+    from uuid import UUID
+
+
+    from siada.services import effective_context_session
+    from siada.services.file_session import FileSession
+
+    monkeypatch.setattr("siada.agent_hub.context_filter.utils._tokenizer_source", lambda _: "synthetic")
+    requests_per_turn = 2 if protocol_runtime.model.model == "lpai-glm-5.3" else 1
+    pair = []
+    for use_jsonl in formats:
+        ids = count(1)
+        admission_ids = count(100)
+        monkeypatch.setattr(effective_context_session, "uuid", SimpleNamespace(
+            uuid4=lambda: UUID(int=next(admission_ids)),
+        ))
+        monkeypatch.setattr("siada.provider.gemini.stream_handler.uuid", SimpleNamespace(
+            uuid4=lambda: SimpleNamespace(hex=f"{next(ids):032x}"),
+        ))
+        workspace = baseline.workspace("wire-jsonl" if use_jsonl else "wire-json")
+        session = baseline.session("wire", workspace=workspace)
+        store = session.openai_session
+        await store.add_items([
+            {"role": "user", "content": "Inspect a synthetic design."},
+            {
+                "type": "function_call", "id": "fc_synthetic", "call_id": "call_synthetic",
+                "name": "inspect", "arguments": "{\"subject\":\"design\"}", "status": "completed",
+            },
+            {"type": "function_call_output", "call_id": "call_synthetic", "output": "Synthetic tool evidence."},
+            {"role": "assistant", "content": "Ready for the next constraint."},
+        ])
+        before = await store.migrate_legacy_context(allow_history_only=True)
+        if use_jsonl:
+            store.migrate_to_jsonl_sync()
+            binding = store.frontend_history_binding("synthetic-client")
+            assert binding is not None
+            assert store.record_frontend_operation(
+                {
+                    **binding, "type": "ui.panel_toggled", "requestId": "wire-observation",
+                    "payload": {"panel": "diff", "open": True},
+                },
+                "synthetic-client", received_at="2026-01-01T00:00:00.000Z",
+            )
+        session.state.openai_session = FileSession.from_file(store.session_file)
+        assert await session.openai_session.get_context_snapshot() == before
+        start = len(protocol_runtime.captured)
+        first = await run_default(
+            baseline, session, protocol_runtime.model, stream=stream,
+            input=[request(inline_image(1), "Apply the next constraint.")],
+        )
+        assert len(protocol_runtime.captured) == start + requests_per_turn
+        first_context = await session.openai_session.get_context_snapshot()
+        session.state.openai_session = FileSession.from_file(store.session_file)
+        second = await run_default(
+            baseline, session, protocol_runtime.model, stream=stream,
+            input="Confirm the result after reopening.",
+        )
+        assert len(protocol_runtime.captured) == start + 2 * requests_per_turn
+        wire = protocol_runtime.captured[start:]
+        if protocol_runtime.route.startswith("li-"):
+            assert wire[0]["path"].startswith("/proxy/")
+            assert wire[0]["headers"]["x-siada-token"] == "synthetic-token"
+        pair.append({
+            "http": wire, "outputs": [first.final_output, second.final_output],
+            "contexts": [before, first_context, await session.openai_session.get_context_snapshot()],
+        })
+    return pair
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "protocol_runtime", ["responses", "li-chat:kivy-kimi-k3_1-pro"], indirect=True,
+)
+async def test_jsonl_chain_matches_json_after_routed_delivery_and_compaction(
+    protocol_runtime, baseline, monkeypatch,
+):
+    pairs = await collect_routed_delivery_and_compaction(
+        protocol_runtime, baseline, monkeypatch, formats=(False, True),
+    )
+    for left, right in zip(pairs[0], pairs[1], strict=True):
+        if isinstance(left, dict):
+            for key in left.keys() | right.keys():
+                assert left[key] == right[key], key
+        else:
+            assert left == right
+
+
+async def collect_routed_delivery_and_compaction(
+    protocol_runtime, baseline, monkeypatch, *, formats, pinned=False,
+):
+    from datetime import datetime, timezone
+    from unittest.mock import AsyncMock
+    from uuid import UUID
+
+    from agents import function_tool
+
+    from siada.agent_hub.hooks.siada_run_hooks import SiadaRunHooks
+    from siada.im.feishu.ipc_handler import IpcMessageHandler
+    from siada.services import background_task_state, effective_context_session, file_session, session_runtime_state
+    from siada.services.session_runtime_state import load_state, notification_identity
+    from tests.session.baseline.test_state_resume import load_and_restore
+
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            fixed = cls(2026, 1, 1, tzinfo=timezone.utc)
+            return fixed.astimezone(tz) if tz is not None else fixed.replace(tzinfo=None)
+
+    monkeypatch.setattr(background_task_state, "datetime", FixedClock)
+    monkeypatch.setattr(background_task_state, "uuid4", lambda: UUID(int=1))
+    monkeypatch.setattr(file_session, "datetime", FixedClock)
+    monkeypatch.setattr("siada.agent_hub.context_filter.utils._tokenizer_source", lambda _: "synthetic")
+    pairs = []
+    for jsonl in formats:
+        ids = iter(range(100, 200))
+        monkeypatch.setattr(effective_context_session, "uuid", SimpleNamespace(uuid4=lambda: UUID(int=next(ids))))
+        usage_ids = iter(range(300, 400))
+        monkeypatch.setattr(session_runtime_state, "uuid", SimpleNamespace(uuid4=lambda: UUID(int=next(usage_ids))))
+        workspace = baseline.workspace("chain-jsonl" if jsonl else "chain-json")
+        session = baseline.session("chain", workspace=workspace)
+        store = session.openai_session
+        for index in range(4):
+            await store.add_items([
+                {"role": "user", "content": f"Inspect synthetic task {index}."},
+                {"role": "assistant", "content": f"Observed synthetic evidence {index}. " * 40},
+            ])
+        await store.migrate_legacy_context(allow_history_only=True)
+        if jsonl:
+            store.migrate_to_jsonl_sync()
+        context = baseline.context(session)
+        start = len(protocol_runtime.captured)
+        calls = []
+
+        @function_tool
+        async def inspect_evidence(index: int) -> str:
+            calls.append(index)
+            return f"Synthetic tool result {index}."
+
+        protocol_runtime.return_parallel_tools()
+        first = await run_default(
+            baseline, session, protocol_runtime.model, stream=True, context=context,
+            input="Start chain.", tools=[inspect_evidence], hooks=SiadaRunHooks(processors=[]),
+        )
+        assert sorted(calls) == [0, 1]
+        assert len(protocol_runtime.captured) == start + 2
+        tool_follow_up = json.dumps(protocol_runtime.captured[-1]["body"])
+        assert "Synthetic tool result 0." in tool_follow_up
+        assert "Synthetic tool result 1." in tool_follow_up
+        sender = SimpleNamespace(
+            send_card_json=AsyncMock(return_value="synthetic-lark-message"),
+            send_im=AsyncMock(return_value="synthetic-lark-notification"),
+        )
+        ipc = IpcMessageHandler(
+            card_sender=sender, get_routed_session_id=lambda *args: session.session_id,
+            get_session=lambda _: session, is_single_chat=lambda _: True,
+            resolve_notify_email=lambda: None, resolve_preferred_language=lambda: "en",
+        )
+        await ipc.enqueue("Synthetic Feishu quote.", source_session_id="synthetic-lark-origin")
+        routing = SimpleNamespace(chats={"synthetic-chat": {}}, open_ids={})
+        await ipc.drain_pending(routing)
+        await ipc.enqueue("Synthetic Feishu notification.")
+        storage_ids = iter(range(200, 300))
+        with monkeypatch.context() as patches:
+            if pinned:
+                # The pinned writer imported uuid inside _add_items_sync.
+                import uuid
+
+                patches.setattr(uuid, "uuid4", lambda: UUID(int=next(storage_ids)))
+            else:
+                patches.setattr(file_session, "uuid4", lambda: UUID(int=next(storage_ids)))
+            await ipc.drain_pending(routing)
+        sender.send_card_json.assert_awaited_once()
+        sender.send_im.assert_awaited_once()
+        routed = (await store.get_context_snapshot())["routed_items"]
+        assert routed[0]["message_id"] == "synthetic-lark-message"
+        background_task_state.record_launch(context, "synthetic-child", "Read synthetic evidence")
+        note = "Synthetic background completion."
+        background_task_state.record_result(context, "synthetic-child", "completed", note)
+        context.hook_pending_contexts.append("Synthetic long-session reminder.")
+        second = await run_default(
+            baseline, session, protocol_runtime.model, stream=True, context=context,
+            input="Process the queued notification.", hooks=SiadaRunHooks(processors=[]),
+        )
+        second_wire = protocol_runtime.captured[-1]["body"]
+        assert json.dumps(second_wire).count(note) == 1
+        assert json.dumps(second_wire).count("Synthetic Feishu notification.") == 1
+        assert json.dumps(second_wire).count("Synthetic long-session reminder.") == 1
+        delivered = load_state(store.session_folder, store.session_id)
+        assert delivered["background_tasks"]["synthetic-child"]["notification_status"] == "delivered"
+
+        snapshot = await store.get_context_snapshot()
+        event = None
+        if jsonl:
+            from siada.services.compaction_event import CompactionEvent
+
+            event = CompactionEvent.for_snapshot(store, snapshot, trigger="manual")
+            assert event is not None
+            await event.start_async("SummarizeWithHeaderCompaction")
+        strategy = SummarizeWithHeaderCompaction(recent_tokens=1)
+        result = await strategy.compact(
+            protocol_runtime.config, snapshot["items"], counting_info=protocol_runtime.info,
+        )
+        assert result.compacted
+        assert len(protocol_runtime.captured) == start + 4
+        summary_wire = protocol_runtime.captured[-1]["body"]
+        assert summary_wire["stream"] is True
+        assert "Create a task checkpoint" in json.dumps(summary_wire)
+        if event is not None:
+            event.commit(result.messages)
+        else:
+            await store.replace_context_items(result.messages, expected_version=snapshot["context_version"])
+        fresh = baseline.session("chain-fresh", workspace=workspace)
+        load_and_restore(session, fresh)
+        assert fresh.openai_session is not store
+        assert fresh.openai_session.context_file.suffix == (".jsonl" if jsonl else ".json")
+        resume_note = fresh.state.pending_session_resume_note
+        resumed = await run_default(
+            baseline, fresh, protocol_runtime.model, stream=True,
+            context=baseline.context(fresh), input="Continue after reopening.", hooks=SiadaRunHooks(processors=[]),
+        )
+        assert "[Session resume notice]" in json.dumps(protocol_runtime.captured[-1]["body"])
+        assert note not in json.dumps(protocol_runtime.captured[-1]["body"])
+        state = load_state(store.session_folder, store.session_id)
+        assert state["pending_notifications"] == []
+        assert state["delivered_notifications"] == [
+            notification_identity(text) for text in (
+                "Synthetic long-session reminder.", note, resume_note,
+            )
+        ]
+        final = await fresh.openai_session.get_context_snapshot()
+        assert final["routed_items"] == routed
+        outputs = [first.final_output, second.final_output, resumed.final_output]
+        assert outputs == [SUMMARY, SUMMARY, SUMMARY]
+        pairs.append((
+            protocol_runtime.captured[start:], outputs, snapshot, final, state,
+        ))
+        assert len(pairs[-1][0]) == 5
+    return pairs
 
 
 @pytest.mark.asyncio
@@ -265,8 +651,46 @@ async def test_shared_compaction_admission_uses_the_actual_protocol_route(protoc
     assert result.compacted
     assert result.messages[-len(recent):] == recent
     assert len(protocol_runtime.captured) == 1
+    assert not protocol_runtime.captured[0]["body"].get("tools")
     assert_wire_images(protocol_runtime, images, stream=True)
     assert history == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_override", [False, True], ids=["main-model", "override-model"])
+@pytest.mark.parametrize("max_tokens", [16_384, None], ids=["configured", "unset"])
+async def test_compaction_serializes_selected_model_output_limit(protocol_runtime, monkeypatch, use_override, max_tokens):
+    summary_model = protocol_runtime.model.model
+    summary_config = ModelBaseConfig(summary_model, context_window=100_000, max_tokens=max_tokens)
+    main_config = summary_config
+    if use_override:
+        main_model = "gpt-4o" if protocol_runtime.protocol != "chat" else "gemini-3.5-flash"
+        main_config = ModelBaseConfig(main_model, context_window=100_000, max_tokens=32_768)
+        monkeypatch.setenv("SIADA_COMPACT_MODEL", summary_model)
+        monkeypatch.setenv("SIADA_REMOTE_MODEL_CONFIG", "0")
+        monkeypatch.setattr(model_base_config, "_user_model_settings", [main_config, summary_config])
+    config = ModelRunConfig(main_config.model_name, model_config=main_config)
+    config.provider = "default"
+
+    summary = await TurnPruneSummaryCompaction().call_llm_to_compact(
+        config, [{"role": "user", "content": "Summarize the synthetic task."}],
+    )
+
+    assert summary == SUMMARY
+    (request,) = protocol_runtime.captured
+    params = request["body"]
+    field = "max_tokens"
+    if protocol_runtime.protocol == "gemini":
+        params = params["generationConfig"]
+        field = "maxOutputTokens"
+    elif protocol_runtime.protocol == "responses":
+        field = "max_output_tokens"
+    if max_tokens is None:
+        assert field not in params
+    else:
+        assert params[field] == max_tokens
+    assert config.model_name == main_config.model_name
+    assert config.max_tokens == main_config.max_tokens
 
 
 @pytest.mark.asyncio

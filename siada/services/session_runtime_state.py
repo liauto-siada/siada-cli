@@ -75,6 +75,7 @@ def validate_state(data: Any, session_id: str) -> dict:
         for task_id, task in tasks.items():
             if (not isinstance(task_id, str) or not isinstance(task, dict)
                     or task.get("task_id") != task_id
+                    or ("agent_id" in task and not isinstance(task["agent_id"], str))
                     or task.get("result_status") not in ("pending", "completed", "failed", "cancelled")
                     or not all(isinstance(task.get(key), str) for key in ("title", "launch_message", "launched_at", "launch_resume_id"))
                     or task.get("notification_status") not in ("none", "pending", "delivered")
@@ -110,10 +111,14 @@ def load_state(folder: Path, session_id: str) -> dict | None:
 def capture_context(context) -> dict:
     session = context.session
     from siada.services.file_session import FileSession
+    from siada.services.managed_agent_session import ManagedAgentSession
 
     store = session.state.openai_session
     state = (load_state(store.session_folder, session.session_id)
              if isinstance(store, FileSession) else None) or empty_state(session.session_id)
+    if isinstance(store, ManagedAgentSession):
+        # Managed parents keep their background launch records in their own context.
+        state["background_tasks"] = copy.deepcopy(context.background_tasks)
     for name in CONTEXT_FIELDS:
         value = getattr(context, name)
         state[name] = [item.model_dump() for item in value] if name == "todos" else copy.deepcopy(value)
@@ -182,7 +187,7 @@ def restore_response_usage(session: Any, data: dict | None, *, context_snapshot:
     state = session.state
     state.throughput_run = None
     if reset_metrics:
-        state.latest_response_timing = None
+        state.throughput_turn = None
         state.timed_response_ids.clear()
         state.ttft_samples = []
         publish_throughput(session, restored=True)

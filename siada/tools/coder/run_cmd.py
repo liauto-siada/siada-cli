@@ -1,13 +1,22 @@
-import os
 import asyncio
+import atexit
+import os
 import re
+import threading
+import time
 import uuid
+from concurrent.futures import Future
+from contextvars import copy_context
 from pathlib import Path
+from time import perf_counter
 from typing import List, Optional
 
 from agents import function_tool, RunContextWrapper
 
 from siada.foundation.code_agent_context import CodeAgentContext
+from siada.foundation.logging import logger
+from siada.services.command_scope import CommandScope, current_command_scope
+from siada.tools.coder import cmd_runner
 from siada.tools.coder.cmd_runner import MAX_OUTPUT_LENGTH, run_cmd_impl
 from siada.tools.coder.observation.observation import FunctionCallResult
 from siada.utils import DirectoryUtils
@@ -17,6 +26,25 @@ from siada.tools.resolve_cwd import resolve_cwd
 
 DEFAULT_TIMEOUT_S = 60   # 1 minute
 MAX_TIMEOUT_S = 600      # 10 minutes
+_CLEANUP_GRACE_S = 1.0
+# ThreadPoolExecutor joins workers before atexit. Own one daemon thread per
+# admitted PTY so a stalled worker cannot force an unbounded interpreter join.
+_pty_workers: dict[threading.Thread, CommandScope] = {}
+_workers_lock = threading.Lock()
+_shutting_down = False
+
+
+@atexit.register
+def _shutdown_pty_workers() -> None:
+    global _shutting_down
+    with _workers_lock:
+        _shutting_down = True
+        active = _pty_workers.copy()
+    deadline = time.monotonic() + _CLEANUP_GRACE_S
+    for scope in set(active.values()):
+        scope.cancel_ptys()
+    for thread in active:
+        thread.join(max(0, deadline - time.monotonic()))
 
 # Model-facing tool description, concatenated from the two parts below:
 # - _RUN_CMD_BEHAVIOR_DOCS: behavior guidance (when to parallelize, what to do
@@ -46,10 +74,24 @@ Args:
 RUN_CMD_DOCS = _RUN_CMD_BEHAVIOR_DOCS + _RUN_CMD_ARGS_DOCS
 
 
+def _command_start(context: RunContextWrapper[CodeAgentContext]) -> float | None:
+    from siada.agent_hub.coder.prompt.selection.model_features import is_gpt63_or_newer_model
+
+    config = getattr(context.context, "model_run_config", None)
+    return perf_counter() if is_gpt63_or_newer_model(getattr(config, "model_name", None)) else None
+
+
+def _command_content(code: int, output: str, elapsed: float | None) -> str:
+    if elapsed is None:
+        return str((code, output))
+    return f"Wall time: {elapsed:.4f} seconds\nProcess exited with code {code}\nOutput:\n{output}"
+
+
 class RunCmdResult(FunctionCallResult):
     """This data class represents the output of a command."""
 
-    def __init__(self, command: str, output: str, code: int, cwd: str = None):
+    def __init__(self, command: str, output: str, code: int, cwd: str = None, *, started: float | None = None):
+        self.elapsed = perf_counter() - started if started is not None else None
         self.command = command
         self.output = output
         self.code = code if code is not None else 1
@@ -64,7 +106,7 @@ class RunCmdResult(FunctionCallResult):
         if self._content_cache is not None:
             return self._content_cache
 
-        raw_content = str((self.code, self.output))
+        raw_content = _command_content(self.code, self.output, self.elapsed)
 
         # Apply tool output truncation strategy
         self._content_cache = _truncate_tool_output_if_needed(
@@ -227,40 +269,122 @@ def _truncate_tool_output_if_needed(content: str, call_id: str, cwd: str) -> str
     return truncated_content
 
 
-def _run_cmd_impl_tool(context: RunContextWrapper[CodeAgentContext], command: str, cwd: str | None = None, timeout: int | None = None) -> FunctionCallResult:
+def _effective_timeout(timeout: int | None) -> int:
+    return min(int(timeout), MAX_TIMEOUT_S) if timeout and timeout > 0 else DEFAULT_TIMEOUT_S
+
+
+def _run_cmd_impl_tool(
+    context: RunContextWrapper[CodeAgentContext], command: str, cwd: str | None = None,
+    timeout: int | None = None, *, reserved_deadline: float | None = None,
+    started: float | None = None,
+) -> FunctionCallResult:
     """Shared implementation for both TUI and IM run_cmd variants."""
     effective_cwd = resolve_cwd(context, cwd)
-    effective_timeout = min(int(timeout), MAX_TIMEOUT_S) if timeout and timeout > 0 else DEFAULT_TIMEOUT_S
+    effective_timeout = _effective_timeout(timeout)
     from siada.tools.coder.cmd_runner import _validate_cwd
+    if reserved_deadline is None:
+        started = _command_start(context)
     cwd_error = _validate_cwd(effective_cwd)
     if cwd_error:
-        return RunCmdResult(command=command, output=cwd_error, code=1, cwd=effective_cwd)
+        return RunCmdResult(command=command, output=cwd_error, code=1, cwd=effective_cwd, started=started)
     if getattr(context.context, "is_subagent", False):
         from siada.tools.coder.cmd_runner import run_cmd_subprocess
         code, output = run_cmd_subprocess(command=command, verbose=False, cwd=effective_cwd, timeout=effective_timeout)
     else:
-        from siada.foundation.logging import logger
-        config = getattr(getattr(context.context, "session", None), "siada_config", None)
         code, output = run_cmd_impl(
-            command=command, verbose=not getattr(config, "acp_mode", False),
+            command=command, verbose=False,
             cwd=effective_cwd, timeout=effective_timeout, error_print=logger.error,
+            reserved_deadline=reserved_deadline,
         )
-    return RunCmdResult(command=command, output=output, code=code, cwd=effective_cwd)
+    return RunCmdResult(command=command, output=output, code=code, cwd=effective_cwd, started=started)
+
+
+async def _submit_pty(
+    context: RunContextWrapper[CodeAgentContext], command: str, cwd: str | None,
+    timeout: int | None, deadline: float, started: float | None, scope: CommandScope,
+) -> asyncio.Future:
+    result: Future[FunctionCallResult] = Future()
+    worker_context = copy_context()
+
+    def execute() -> None:
+        try:
+            if result.set_running_or_notify_cancel():
+                result.set_result(worker_context.run(
+                    _run_cmd_impl_tool, context, command, cwd, timeout,
+                    reserved_deadline=deadline, started=started,
+                ))
+        except BaseException as error:
+            result.set_exception(error)
+        finally:
+            # The worker retains capacity even if the caller's loop exits.
+            cmd_runner.release_pty()
+            with _workers_lock:
+                _pty_workers.pop(thread, None)
+
+    if not cmd_runner.try_acquire_pty(deadline):
+        logger.info("[run_cmd][pty-spawn] stage=waiting")
+        while not cmd_runner.try_acquire_pty(deadline):
+            await asyncio.sleep(min(cmd_runner.PTY_POLL_INTERVAL, deadline - time.monotonic()))
+    try:
+        thread = threading.Thread(target=execute, name="pty-command", daemon=True)
+        with _workers_lock:
+            if _shutting_down:
+                raise cmd_runner.PtySpawnAborted("cancelled")
+            _pty_workers[thread] = scope
+            try:
+                thread.start()
+            except BaseException:
+                del _pty_workers[thread]
+                raise
+    except BaseException:
+        cmd_runner.release_pty()
+        raise
+    return asyncio.wrap_future(result)
+
+
+def _observe_cleanup(task: asyncio.Future) -> None:
+    if not task.cancelled() and (error := task.exception()) is not None:
+        logger.error("[run_cmd] background cleanup failed", exc_info=error)
 
 
 @function_tool(
     name_override="run_cmd", description_override=RUN_CMD_DOCS
 )
 async def run_cmd(context: RunContextWrapper[CodeAgentContext], command: str, cwd: str | None = None, timeout: int | None = None) -> FunctionCallResult:
-    from siada.services.command_scope import CommandScope, current_command_scope
     scope = current_command_scope.get() or CommandScope()
     token = current_command_scope.set(scope)
-    task = asyncio.create_task(asyncio.to_thread(_run_cmd_impl_tool, context, command, cwd, timeout))
+    task = None
     try:
-        return await asyncio.shield(task)
+        if getattr(context.context, "is_subagent", False) or not cmd_runner.uses_acp_pty():
+            task = asyncio.create_task(asyncio.to_thread(_run_cmd_impl_tool, context, command, cwd, timeout))
+            return await asyncio.shield(task)
+        budget = _effective_timeout(timeout)
+        deadline = time.monotonic() + budget
+        started = _command_start(context)
+        try:
+            task = await _submit_pty(context, command, cwd, timeout, deadline, started, scope)
+            remaining = max(0, deadline - time.monotonic()) + _CLEANUP_GRACE_S
+            done, _ = await asyncio.wait([task], timeout=remaining)
+            if done:
+                return task.result()
+            # Bound the wait while the event loop can run. This cannot preempt
+            # a native operation that holds the interpreter lock.
+            task.add_done_callback(_observe_cleanup)
+            logger.warning("[run_cmd][pty] stage=worker_overdue")
+            raise cmd_runner.PtySpawnAborted("timeout")
+        except cmd_runner.PtySpawnAborted as error:
+            output = (f"Command timed out after {budget} seconds" if error.reason == "timeout"
+                      else "Command interrupted by user (Ctrl+C)")
+            return RunCmdResult(command, output, 1, resolve_cwd(context, cwd), started=started)
     except asyncio.CancelledError:
-        await asyncio.to_thread(scope.cancel)
-        await task
+        scope.event.set()
+        if task is not None:
+            cleanup = asyncio.create_task(asyncio.to_thread(scope.cancel))
+            for future in (task, cleanup):
+                future.add_done_callback(_observe_cleanup)
+            _, pending = await asyncio.wait([task, cleanup], timeout=_CLEANUP_GRACE_S)
+            if pending:
+                logger.warning("[run_cmd] cancellation cleanup continues in background")
         raise
     finally:
         current_command_scope.reset(token)

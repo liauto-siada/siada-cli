@@ -81,24 +81,26 @@ def test_view_docx_preserves_text_links_tables_and_images(docx_path: Path):
     assert "c3ludGhldGlj" not in output
 
 
-@pytest.mark.asyncio
-async def test_read_file_docx_uses_document_conversion(docx_path: Path):
+async def _read_document_with_tool(path: Path):
     import json
 
     from agents.tool_context import ToolContext
 
     from siada.tools.coder.native_file_tools import read_file
 
-    arguments = json.dumps({"path": docx_path.name, "view_range": None})
+    arguments = json.dumps({"path": path.name, "view_range": None})
     context = ToolContext(
-        SimpleNamespace(root_dir=str(docx_path.parent), siadaignore_controller=None),
+        SimpleNamespace(root_dir=str(path.parent), siadaignore_controller=None),
         tool_name="read_file",
-        tool_call_id="docx-read-regression",
+        tool_call_id="document-read-regression",
         tool_arguments=arguments,
     )
+    return await read_file.on_invoke_tool(context, arguments)
 
-    result = await read_file.on_invoke_tool(context, arguments)
 
+@pytest.mark.asyncio
+async def test_read_file_docx_uses_document_conversion(docx_path: Path):
+    result = await _read_document_with_tool(docx_path)
     assert "中文正文" in result.content
     assert "[参考链接](https://example.com/reference)" in result.content
     assert "![示意图](data:image/png;base64...)" in result.content
@@ -119,3 +121,66 @@ def test_view_xlsx_preserves_tables(tmp_path: Path):
 
     assert "地图" in output
     assert "| 地图 | https://example.com/reference |" in output
+
+
+def test_pdf_text_preview(tmp_path: Path):
+    import pymupdf
+
+    path = tmp_path / "sample.pdf"
+    with pymupdf.open() as document:
+        document.new_page().insert_text((50, 50), "PDF sample")
+        document.save(path)
+    assert SiadaEditor().view(path).output == (
+        f"Here's the content of the file {path} displayed in Markdown format:\nPDF sample\n\n\n"
+    )
+
+
+def test_slides_include_title_table_and_notes(tmp_path: Path):
+    from pptx import Presentation
+
+    path = tmp_path / "sample.pptx"
+    slides = Presentation()
+    slide = slides.slides.add_slide(slides.slide_layouts[1])
+    slide.shapes.title.text = "Title"
+    slide.placeholders[1].text = "Body"
+    slide.notes_slide.notes_text_frame.text = "Note"
+    slide.shapes.add_table(2, 2, 0, 0, 90000, 90000).table.cell(0, 0).text = "Header"
+    slides.save(path)
+    assert SiadaEditor().view(path).output.endswith(
+        "<!-- Slide number: 1 -->\n# Title\nBody\n\n| Header |  |\n"
+        "| --- | --- |\n|  |  |\n\n### Notes:\nNote\n"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channels", [1, 2, 4, 6])
+async def test_wav_preview_keeps_metadata_when_transcription_fails(tmp_path: Path, monkeypatch, channels):
+    import wave
+    from unittest.mock import Mock
+
+    import speech_recognition as sr
+
+    path = tmp_path / "sample.wav"
+    with wave.open(str(path), "wb") as audio:
+        audio.setparams((channels, 2, 16000, 0, "NONE", ""))
+        audio.writeframes(b"\0" * (3200 * channels))
+    monkeypatch.setattr("siada.tools.coder.editor_documents._audio_metadata", lambda path: ["Title: Sample"])
+    recognize = Mock(return_value=" hello ")
+    monkeypatch.setattr(sr.Recognizer, "recognize_google", recognize)
+    transcript = "hello" if channels <= 2 else "Error. Could not transcribe this audio."
+    expected = f"Title: Sample\n\n### Audio Transcript:\n{transcript}\n"
+    assert SiadaEditor().view(path).output.endswith(expected)
+    result = await _read_document_with_tool(path)
+    assert not result.error
+    assert result.content.endswith(expected)
+    assert recognize.call_count == (2 if channels <= 2 else 0)
+
+
+@pytest.mark.parametrize("extension", ["mp3", "flac", "m4a"])
+def test_compressed_audio_without_decoder(tmp_path: Path, monkeypatch, extension):
+    path = tmp_path / f"sample.{extension}"
+    path.touch()
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    assert SiadaEditor().view(path).output.endswith(
+        "### Audio Transcript:\nTranscription unavailable - ffmpeg/avconv not installed.\n"
+    )

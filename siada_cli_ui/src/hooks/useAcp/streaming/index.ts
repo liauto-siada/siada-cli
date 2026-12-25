@@ -255,6 +255,7 @@ export function useStreamingMessages({ setMessages, setBannerInfo, stdout, worki
           parallelToolCalls: info.parallel_tool_calls,
           quotaUsage: info.quota_usage ?? null,
           memoryEnabled: info.memory_enabled ?? true,
+          startupPending: info.startup_pending === true,
         });
         logger.info('Banner info updated', { info });
       } catch (e) {

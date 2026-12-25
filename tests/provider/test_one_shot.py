@@ -256,7 +256,7 @@ async def test_cancellation_propagates(provider):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("options", [
-    {"tools": ["synthetic"]}, {"handoffs": ["synthetic"]},
+    {"handoffs": ["synthetic"]},
     {"extra_args": {"stream": True}}, {"extra_args": {"tools": ["synthetic"]}},
     {"model_settings": ModelSettings(extra_args={"api_key": "synthetic-key"})},
 ])
@@ -266,6 +266,17 @@ async def test_rejects_non_standalone_options_before_provider_lookup(provider, o
         await one_shot.one_shot_completion("hello", model="gpt-4o", **options)
     base.get_model.assert_not_called()
     model.get_response.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_explicit_tool_definitions_are_forwarded_without_an_agent_loop(provider):
+    _, model = provider
+    tools = [SimpleNamespace(name="read")]
+
+    await one_shot.one_shot_completion("hello", model="gpt-4o", tools=tools, stream=False)
+
+    sent = model.get_response.await_args.kwargs
+    assert sent["tools"] is tools
 
 
 @pytest.mark.asyncio
@@ -477,3 +488,23 @@ async def test_interleaved_completed_tool_pairs_are_repaired_only_for_chat(provi
     sent = model.get_response.await_args.kwargs["input"]
     assert sent[1].get("type") == (None if native else "function_call_output")
     assert history == original
+
+@pytest.mark.asyncio
+async def test_public_one_shot_stream_preserves_text_and_image_messages(provider):
+    base, model = provider
+    async def events(**kwargs):
+        yield SimpleNamespace(type="response.output_text.delta", delta="click")
+        yield completed_event(output=model.get_response.return_value.output)
+    model.stream_response = Mock(side_effect=events)
+    messages = [{"role": "user", "content": [
+        {"type": "text", "text": "inspect screen"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+    ]}]
+    received = [event async for event in one_shot.stream_one_shot_completion(
+        "", model="gpt-4o", provider="li", messages=messages,
+    )]
+    assert received[0].delta == "click"
+    assert received[-1].type == "response.completed"
+    base.get_model.assert_called_once_with("gpt-4o")
+    content = model.stream_response.call_args.kwargs["input"][0]["content"]
+    assert content[1]["image_url"] == "data:image/png;base64,AA=="

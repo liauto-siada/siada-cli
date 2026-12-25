@@ -70,9 +70,6 @@ VALID_KEYS = {
     "ui.theme": str,
     "ui.no_alt_screen": bool,
     "fast_llm_config.model": str,
-    "fast_llm_config.provider": str,
-    "fast_llm_config.base_url": str,
-    "fast_llm_config.api_key": str,
 }
 
 # Top-level keys that are known-but-not-in-VALID_KEYS because their value is

@@ -91,7 +91,9 @@ function loadProjectMetadata(projectDir: string): ProjectMetadata {
  */
 function loadSessionMetadata(sessionDir: string, sessionId: string): SessionMetadata | null {
   const metadataPath = join(sessionDir, 'metadata.json');
-  const apiHistoryPath = join(sessionDir, 'api_history.json');
+  const jsonlPath = join(sessionDir, 'api_history.jsonl');
+  const isJsonl = existsSync(jsonlPath) || existsSync(join(sessionDir, 'api_message.jsonl'));
+  const apiHistoryPath = isJsonl ? jsonlPath : join(sessionDir, 'api_history.json');
   
   const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10MB limit
   const _startTime = Date.now();
@@ -111,6 +113,7 @@ function loadSessionMetadata(sessionDir: string, sessionId: string): SessionMeta
       
       const data = readFileSync(metadataPath, 'utf-8');
       const result = JSON.parse(data);
+      if ((isJsonl || result.history_format === 'jsonl') && !existsSync(jsonlPath)) return null;
       logger.logWithTiming(LogLevel.DEBUG, '[PERF] loadSessionMetadata via metadata.json', _startTime, {
         component: 'sessionLoader',
         operation: 'load_session_metadata',
@@ -123,13 +126,13 @@ function loadSessionMetadata(sessionDir: string, sessionId: string): SessionMeta
     }
   }
   
-  // Fallback: extract from api_history.json
+  // Fallback for sessions with missing or unreadable metadata.
   if (existsSync(apiHistoryPath)) {
     try {
       // Check file size
       const stats = statSync(apiHistoryPath);
       if (stats.size > MAX_FILE_SIZE) {
-        logger.warn('api_history.json too large, skipping', { 
+        logger.warn('Session history too large, skipping', {
           sessionId, 
           size: stats.size 
         });
@@ -143,14 +146,30 @@ function loadSessionMetadata(sessionDir: string, sessionId: string): SessionMeta
       }
       
       const data = readFileSync(apiHistoryPath, 'utf-8');
-      const history = JSON.parse(data);
-      const items = history.items || [];
+      let items;
+      if (isJsonl) {
+        if (!data.endsWith('\n')) return null;
+        const [header, ...rows] = data.slice(0, -1).split('\n').map(line => JSON.parse(line));
+        if (header.type !== 'header' || header.view !== 'history' ||
+            header.session_id !== sessionId || header.jsonl_format_version !== 1 ||
+            header.record_count !== rows.length ||
+            header.has_context_snapshot !== existsSync(join(sessionDir, 'api_message.jsonl'))) return null;
+        const messages = rows.filter(row => row.type === 'message')
+          .sort((left, right) => left.item_index - right.item_index);
+        if (messages.some((row, index) => row.item_index !== index || !row.payload ||
+            typeof row.payload !== 'object' || Array.isArray(row.payload))) return null;
+        items = messages.map(row => row.payload).filter(item => !item._injected);
+      } else {
+        items = JSON.parse(data).items || [];
+      }
       
       // Extract first user message
       let firstUserMessage = 'Untitled Session';
       for (const item of items) {
         if (item.role === 'user') {
-          const text = item.text || (typeof item.content === 'string' ? item.content : '');
+          const text = item.text || (typeof item.content === 'string' ? item.content
+            : Array.isArray(item.content) ? item.content.find((part: { type?: string; text?: string }) =>
+              part.type === 'input_text' || part.type === 'text')?.text : '');
           if (text) {
             firstUserMessage = stripTaskTags(text).substring(0, 100);
             break;
@@ -158,7 +177,7 @@ function loadSessionMetadata(sessionDir: string, sessionId: string): SessionMeta
         }
       }
       
-      logger.logWithTiming(LogLevel.DEBUG, '[PERF] loadSessionMetadata via api_history.json (fallback, full read+parse)', _startTime, {
+      logger.logWithTiming(LogLevel.DEBUG, '[PERF] loadSessionMetadata via session history', _startTime, {
         component: 'sessionLoader',
         operation: 'load_session_metadata_fallback',
         sessionId,
@@ -173,7 +192,7 @@ function loadSessionMetadata(sessionDir: string, sessionId: string): SessionMeta
         first_user_message: firstUserMessage || 'Untitled Session',
       };
     } catch (error) {
-      logger.warn('Failed to extract metadata from api_history.json', { sessionId, error });
+      logger.warn('Failed to extract metadata from session history', { sessionId, error });
     }
   }
   
@@ -189,7 +208,8 @@ export function loadCurrentProjectSessions(
 ): SessionInfo[] {
   const _startTime = Date.now();
   const sessions: SessionInfo[] = [];
-  const sessionsDir = getProjectSessionsDir(projectRoot);
+  const projectHash = getProjectHash(projectRoot);
+  const sessionsDir = join(getGlobalTempDir(), projectHash, 'sessions');
   
   if (!existsSync(sessionsDir)) {
     logger.info('Sessions directory does not exist', { sessionsDir });
@@ -231,6 +251,7 @@ export function loadCurrentProjectSessions(
           isCurrentSession: sessionId === currentSessionId,
           projectRoot: projectRoot || 'Unknown',
           projectName: projectName || 'Unknown',
+          projectHash,
           displayName: metadata.custom_name || undefined,
         });
       } catch (error) {
@@ -326,6 +347,7 @@ export function loadAllProjectsSessions(currentSessionId?: string): SessionInfo[
             isCurrentSession: sessionId === currentSessionId,
             projectRoot: projectMetadata.project_root || 'Unknown',
             projectName: projectMetadata.project_name || 'Unknown',
+            projectHash,
             displayName: metadata.custom_name || undefined,
           });
         } catch (error) {

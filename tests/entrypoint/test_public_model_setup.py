@@ -241,7 +241,7 @@ def test_invalid_models_json_keeps_protocol_stdout_and_values_private(
     monkeypatch.setattr(model_base_config, "_user_model_settings", None)
     monkeypatch.setattr(InputOutput, "_instance", None)
     if io_present:
-        InputOutput(pretty=False, fancy_input=False)
+        InputOutput(fancy_input=False)
 
     model_setup.merge_provider_models_into_user_settings([_catalog_entry("new-model")])
 

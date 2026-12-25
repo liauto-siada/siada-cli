@@ -13,6 +13,7 @@ from siada.agent_hub.coder.prompt.models.gpt6 import templates
 # Reviewed template bytes after removing unsupported question-tool guidance.
 # Do not regenerate these hashes as part of a structural refactor.
 EXPECTED_TEMPLATE_SHA256 = {
+    "gpt-6.3-astra": "e038d1228b8d040d77f826fe1fdb52befa2bac67a8d32690b75760ec9658b812",
     "gpt-6.2-astra": "ca3d9a4f10a08e6937e6eb8550bc22c44f404c879e9e21d504003fd39b8ea138",
     "gpt-6.2-sol": "ca3d9a4f10a08e6937e6eb8550bc22c44f404c879e9e21d504003fd39b8ea138",
     "gpt-6-astra": "b0196c4f0184707e66bcd7bf7e4eb2230ea397c59a1c66db1fdf2aaf5cc73ac5",

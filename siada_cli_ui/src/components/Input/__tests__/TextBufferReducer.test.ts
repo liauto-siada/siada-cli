@@ -86,6 +86,37 @@ describe('TextBufferReducer', () => {
       const redoneState = textBufferReducer(state, { type: 'redo' });
       expect(redoneState.lines).toEqual(['Hello World']);
     });
+
+    it('restores an attachment for undo/redo and drops redo on a new edit', () => {
+      const token = '[Image #1]';
+      const path = '/synthetic/first.png';
+      let state = textBufferReducer(createInitialState(), { type: 'insert', payload: token, attachment: path });
+      state = textBufferReducer(state, { type: 'backspace' });
+      expect(state.lines).toEqual(['[Image #1']);
+      expect(state.attachments.size).toBe(0);
+
+      state = textBufferReducer(state, { type: 'undo' });
+      expect(state.attachments.get(token)).toBe(path);
+      expect(state.cursorCol).toBe(token.length);
+      state = textBufferReducer(state, { type: 'redo' });
+      expect(state.attachments.size).toBe(0);
+      state = textBufferReducer(state, { type: 'undo' });
+      state = textBufferReducer(state, { type: 'clear' });
+      expect(state.redoStack).toEqual([]);
+      expect(state.attachments.size).toBe(0);
+      expect(textBufferReducer(state, { type: 'undo' }).attachments.get(token)).toBe(path);
+    });
+
+    it('drops removed payloads when their last undo snapshot ages out', () => {
+      let state = textBufferReducer(createInitialState(), {
+        type: 'insert', payload: '[Image #1]', attachment: '/synthetic/first.png',
+      });
+      state = textBufferReducer(state, { type: 'clear' });
+      for (let i = 0; i < 100; i++) state = textBufferReducer(state, { type: 'insert', payload: 'a' });
+
+      expect(state.undoStack).toHaveLength(100);
+      expect(state.undoStack.some(entry => entry.attachments.size > 0)).toBe(false);
+    });
   });
 
   describe('Chinese/CJK text support', () => {

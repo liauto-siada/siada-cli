@@ -1,4 +1,4 @@
-"""Edit argument completion and execution results share a stable ACP call identity."""
+"""Exercise live tool details sent through the TUI ACP stream."""
 
 import asyncio
 import json
@@ -15,6 +15,7 @@ from openai.types.responses import (
 )
 
 from siada.entrypoint.interaction.turn.conversation_turn import ConversationTurn
+from siada.io.io import InputOutput
 from siada.tools.coder.file_edit_presentation import FILE_EDIT_START, FILE_EDIT_END
 
 
@@ -33,8 +34,12 @@ def _call(call_id: str, *, truncated: bool = False):
     args = json.dumps({"command": "str_replace", "path": "example.rs", "old_str": "old", "new_str": "new"})
     if truncated:
         args = args[:-3]
+    return _call_events(call_id, "edit_file", args)
+
+
+def _call_events(call_id: str, name: str, args: str):
     item = ResponseFunctionToolCall.model_construct(
-        id=f"item-{call_id}", call_id=call_id, name="edit_file", arguments=args,
+        id=f"item-{call_id}", call_id=call_id, name=name, arguments=args,
         type="function_call", status="completed",
     )
     return [
@@ -113,6 +118,26 @@ def test_custom_result_text_survives_execution_update():
     assert updates[-1]["status"] == "unverified"
     assert output in updates[-1]["details"]
     assert "newString" not in updates[-1]
+
+
+def test_curr_time_emits_one_tui_tool_message_with_the_utc_result(capsys, monkeypatch):
+    turn, events = _turn()
+    io = InputOutput(fancy_input=False)
+    monkeypatch.setattr(io, "acp_enabled", True)
+    monkeypatch.setattr(io, "acp_adapter", object())
+    monkeypatch.setattr(io, "_send_lifecycle_event", events.append)
+    turn.config.io = io
+    output = "It is 2026-12-17 09:00:00 UTC."
+
+    asyncio.run(turn.output_stream_content(_Result([
+        _created(), *_call_events("clock", "curr_time", "{}"), _output("clock", output),
+    ])))
+
+    messages = [event for event in events if event["type"] == "tool_use"]
+    assert len(messages) == 1
+    assert messages[0]["delta"] == f"curr_time · {output}"
+    assert messages[0]["is_final"] and messages[0]["stream_end"]
+    assert capsys.readouterr().out == ""
 
 
 def test_results_are_correlated_for_interleaved_calls():

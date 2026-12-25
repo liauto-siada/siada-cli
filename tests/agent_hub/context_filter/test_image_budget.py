@@ -38,7 +38,7 @@ def test_inline_images_are_charged_by_detail_not_base64_length(synthetic_images,
     assert first["image_tokens"] == (85 if detail == "auto" else 255)
     assert bigger["image_tokens"] == (85 if detail == "auto" else 765)
     assert first["image_estimator"] == ("local:auto_floor" if detail == "auto" else "local:high_tiles")
-    assert first["tokenizer_source"].startswith("char_fallback:json/4" if with_file else "litellm:")
+    assert first["tokenizer_source"].startswith("char_fallback:json/4" if with_file else "tiktoken:")
     assert estimate_tokens(small_request) == estimate_tokens(request(image(detailed, detail), *attachments))
     assert small_request == before
 
@@ -57,7 +57,7 @@ def test_referenced_images_get_a_budget_without_fetching_urls(monkeypatch):
     count = calculate_tokens(info.model_name, request(*attachments), counting_info=info, diagnostics=details)
     assert details["image_tokens"] == 2 * 1445
     assert details["image_estimator"] == "local:unknown_reserve"
-    assert details["tokenizer_source"].startswith("litellm:")
+    assert details["tokenizer_source"].startswith("tiktoken:")
     assert count > 2_890
 
 

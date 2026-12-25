@@ -54,16 +54,7 @@ class LarkSessionResolver:
 
         try:
             running_config = self._ctrl._build_running_config()
-            loaded = self._ctrl.switch_and_resume_session(
-                "__ipc_load__", session_id, running_config,
-            )
-            if loaded:
-                self._ctrl._session_cache[session_id] = loaded
-                logger.info(
-                    "Loaded session %s from disk for IPC history write",
-                    session_id,
-                )
-                return loaded
+            return self._ctrl.load_routed_session(session_id, running_config)
         except Exception as e:
             logger.warning(
                 "Failed to load session %s from disk: %s", session_id, e,
@@ -95,7 +86,7 @@ class LarkSessionResolver:
 
         Resolution order:
         1. Return from _session_cache if already present
-        2. Try switch_and_resume_session to restore from disk
+        2. Restore from disk using the existing routing entry
         3. Fall back to get_or_create (creates brand new)
 
         The returned session is always present in _session_cache.
@@ -108,12 +99,8 @@ class LarkSessionResolver:
             "Session %s not in cache, loading from disk for chat_id=%s",
             session_id, msg.chat_id,
         )
-        loaded = self._ctrl.switch_and_resume_session(
-            msg.chat_id, session_id, running_config,
-            is_single_chat=(msg.chat_type == "p2p"),
-        )
+        loaded = self._ctrl.load_routed_session(session_id, running_config)
         if loaded:
-            self._ctrl._session_cache[session_id] = loaded
             return loaded
 
         logger.warning(
@@ -185,9 +172,7 @@ class LarkSessionResolver:
     ) -> None:
         """Load a single session into cache at startup (resume from disk or create fresh)."""
         try:
-            session = self._ctrl.switch_and_resume_session(
-                chat_id, session_id, running_config,
-            )
+            session = self._ctrl.load_routed_session(session_id, running_config)
             if not session:
                 from siada.session.session_manager import RunningSessionManager
                 session = RunningSessionManager.create_session(
@@ -226,9 +211,9 @@ class LarkSessionResolver:
     async def _switch_and_notify(
         self, msg: "IMMessage", target_session_id: str,
         running_config: "RunningConfig",
-        *, is_single_chat: bool = True,
+        *, is_single_chat: bool = True, raise_on_active: bool = False,
     ) -> Optional["RunningSession"]:
-        """Resume a session from disk, update routing/cache, and notify user on success.
+        """Resume a session, update routing/cache, and notify user on success.
 
         Works for both P2P (``is_single_chat=True``) and group chats; the
         routing table is selected accordingly.
@@ -244,7 +229,8 @@ class LarkSessionResolver:
         ``/resume`` would read/write the P2P table, producing a wrong hint,
         corrupted routing, and an effectively no-op resume.
 
-        Returns the resumed session, or None if resume failed.
+        Returns the resumed session, or None if resume failed. With
+        ``raise_on_active``, lease contention is reported to the caller.
         """
         logger.info(
             "[_switch_and_notify] chat_id=%s, target_session_id=%s, is_single_chat=%s",
@@ -257,7 +243,7 @@ class LarkSessionResolver:
 
         session = self._ctrl.switch_and_resume_session(
             msg.chat_id, target_session_id, running_config,
-            is_single_chat=is_single_chat,
+            is_single_chat=is_single_chat, raise_on_active=raise_on_active,
         )
         if session:
             # switch_and_resume_session() already updates routing + cache

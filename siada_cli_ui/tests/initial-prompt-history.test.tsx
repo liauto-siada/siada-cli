@@ -4,9 +4,17 @@ import { render } from '@jrichman/ink';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ClientConfig, Message } from '../src/types/index.js';
 
-const observed = vi.hoisted(() => ({ messages: [] as Message[], client: null as any }));
+const observed = vi.hoisted(() => ({
+  messages: [] as Message[],
+  client: null as any,
+  submissionPending: undefined as boolean | undefined,
+}));
 vi.mock('../src/components/layouts/MainLayout.js', () => ({
-  MainLayout: (props: { messages: Message[] }) => { observed.messages = props.messages; return null; },
+  MainLayout: (props: { messages: Message[]; submissionPending: boolean }) => {
+    observed.messages = props.messages;
+    observed.submissionPending = props.submissionPending;
+    return null;
+  },
 }));
 vi.mock('../src/components/Banner/Banner.js', () => ({ Banner: () => null }));
 vi.mock('../src/hooks/useMemoryMonitor.js', () => ({ useMemoryMonitor: () => {} }));
@@ -29,6 +37,7 @@ const config = { workingDir: '/sample/project', model: 'synthetic' } as ClientCo
 beforeEach(() => {
   observed.messages = [];
   observed.client = null;
+  observed.submissionPending = undefined;
   vi.spyOn(SiadaACPAdapter.prototype, 'start').mockResolvedValue(undefined);
   vi.spyOn(SiadaACPClient.prototype, 'connect').mockImplementation(async function () {
     observed.client = this;
@@ -53,7 +62,7 @@ function notify(method: string, params: object = {}) {
   expect(adapter.tryParseACPJson(JSON.stringify({ jsonrpc: '2.0', method, params }))).toBe(true);
 }
 
-async function mount() {
+async function mount(startupPending = false) {
   app = render(<App config={config} initialPrompt="Continue the task" />, {
     stdout: Object.assign(new PassThrough(), { columns: 100, rows: 30 }),
     stdin: new PassThrough(), patchConsole: false, exitOnCtrlC: false, maxFps: 0,
@@ -62,6 +71,7 @@ async function mount() {
   (observed.client.adapter as any).handleACPSessionUpdate({ params: {
     reason: 'banner_info', content: JSON.stringify({
       version: 'synthetic', working_dir: config.workingDir, model: 'synthetic',
+      ...(startupPending ? { startup_pending: true } : {}),
     }),
   } });
   observed.client.emit('ready');
@@ -90,6 +100,18 @@ describe('initial submission with real ACP hooks', () => {
     notify('ui/startupComplete');
     await vi.waitFor(() => expect(observed.client.sendMessage).toHaveBeenCalledTimes(1));
     await vi.waitFor(() => expect(observed.messages.map(message => message.content)).toEqual(['Continue the task']));
+  });
+
+  it('renders the layout while input is waiting for the new session binding', async () => {
+    await mount(true);
+    await vi.waitFor(() => expect(observed.submissionPending).toBe(true));
+    notify('ui/historyOperationBinding', { sessionId: 'new', binding: 'bound' });
+    expect(observed.submissionPending).toBe(true);
+    notify('ui/startupComplete');
+    await vi.waitFor(() => expect(observed.submissionPending).toBe(false));
+    await vi.waitFor(() => expect(observed.client.sendMessage).toHaveBeenCalledTimes(1));
+    expect(observed.client.adapter.createHistoryOperation('ui.prompt_submitted', {}))
+      .toMatchObject({ sessionId: 'new', binding: 'bound' });
   });
 
   it('commits history before submitting when completion arrives in the same batch', async () => {

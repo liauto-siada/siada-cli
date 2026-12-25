@@ -9,6 +9,7 @@ import { UseACPResult, DiffViewState, DiffFileSummary } from './types.js';
 import { useACPState } from './state/index.js';
 import { useStreamingMessages } from './streaming/index.js';
 import { useClientEvents } from './events/index.js';
+import { createSystemMessage } from './systemMessage.js';
 import { slashCommandService } from '../../services/slashCommandService.js';
 import { beginProgramStatusTurn, interruptProgramStatusTurn, reportProgramStatus, resumeProgramStatusInput } from '../../utils/programStatus.js';
 
@@ -46,6 +47,7 @@ export function useACP(config: ClientConfig): UseACPResult {
     setStartupComplete: state.setStartupComplete,
     setActiveStep: state.setActiveStep,
     setTokenUsage: state.setTokenUsage,
+    interactiveInputRef: state.interactiveInputRef,
     setInteractiveInput: state.setInteractiveInput,
     setLoginState: state.setLoginState,
     setMessages: state.setMessages,
@@ -112,7 +114,10 @@ export function useACP(config: ClientConfig): UseACPResult {
     });
   }, [state.client, diffRequestId, diffScope, diffWorkingDir, diffHasFiles]);
 
-  const closeDiffView = useCallback(() => state.setDiffView(null), []);
+  const closeDiffView = useCallback(() => {
+    if (state.diffView) state.client?.reportPanelToggle('diff', false);
+    state.setDiffView(null);
+  }, [state.diffView, state.client]);
 
   /**
    * Open the /diff pane from a pointer affordance instead of the composer.
@@ -234,7 +239,11 @@ export function useACP(config: ClientConfig): UseACPResult {
       ? { ...previous, scope: 'working' } : previous);
   }, [state.diffView, state.setDiffView]);
 
-  const sendMessage = useCallback(async (content: string, imagePaths?: string[], options?: { queueId?: string }) => {
+  const sendMessage = useCallback(async (
+    content: string,
+    imagePaths?: string[],
+    options?: { queueId?: string; sessionRefs?: import('../../types/index.js').SessionRefHint[] },
+  ) => {
     if (!state.client) {
       state.setMessages(prev => [...prev, {
         id: `warning_${Date.now()}`,
@@ -292,6 +301,7 @@ export function useACP(config: ClientConfig): UseACPResult {
     // a mid-turn pullHistory could later re-render the already-injected item
     // (signature divergence), causing duplicates.
     if (options?.queueId) {
+      // TODO: Reconcile queue rows by queueId for mid-turn injection and ordered queue IDs for a merged flush.
       try {
         await state.client.sendMessage(content, imagePaths, options);
       } catch (error) {
@@ -316,7 +326,8 @@ export function useACP(config: ClientConfig): UseACPResult {
 
     // Deferred rendering: send pullHistory notification before user message
     // This triggers cross-channel session sync (IM → TUI)
-    const userMsgId = `user_${Date.now()}`;
+    const submissionId = randomUUID();
+    const userMsgId = `user_${submissionId}`;
     state.pendingHistoryRef.current = true;
     state.historyBufferRef.current = [];
     // Only track the pending user message id when we will actually render it.
@@ -355,18 +366,19 @@ export function useACP(config: ClientConfig): UseACPResult {
     }, 3000);
 
     if (!isBtwCommand) {
+      const commandEchoRequestId = state.client.reportCommandEcho?.(trimmedContent, submissionId);
       state.setMessages(prev => [...prev, {
         id: userMsgId,
         type: 'user',
         content,
         timestamp: new Date().toISOString(),
         author: 'You',
-        metadata: { sendPending: true },
+        metadata: { sendPending: true, commandEchoRequestId, localSubmissionId: submissionId },
       }]);
     }
 
     try {
-      await state.client.sendMessage(content, imagePaths, options);
+      await state.client.sendMessage(content, imagePaths, { ...options, requestId: submissionId });
       if (!isBtwCommand) state.setMessages(previous => previous.map(message =>
         message.id === userMsgId ? { ...message, metadata: { ...message.metadata, sendPending: false } } : message));
     } catch (error) {
@@ -394,16 +406,11 @@ export function useACP(config: ClientConfig): UseACPResult {
     if (!state.client || !state.client.isConnected()) return;
     interruptProgramStatusTurn();
     try {
-      await state.client.interrupt();
+      await state.client.interrupt({ silent: !showInterruptMessage });
       state.setInteractiveInput(null);
       if (showInterruptMessage) {
-        state.setMessages(prev => [...prev, {
-          id: `system_${Date.now()}`,
-          type: 'system',
-          content: 'Execution interrupted',
-          timestamp: new Date().toISOString(),
-          author: 'System',
-        }]);
+        const message = createSystemMessage('Execution interrupted');
+        state.setMessages(prev => [...prev, message]);
       }
     } catch (error) {
       logger.error('Failed to interrupt execution', error);
@@ -434,7 +441,7 @@ export function useACP(config: ClientConfig): UseACPResult {
     if (!state.client || !state.client.isConnected()) return;
     resumeProgramStatusInput();
     try {
-      await state.client.sendMessage(input);
+      await state.client.sendMessage(input, undefined, { historyObservation: false });
       state.setInteractiveInput(null);
       state.setLoading(true);
     } catch (error) {

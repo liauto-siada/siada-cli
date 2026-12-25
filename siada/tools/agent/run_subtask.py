@@ -9,19 +9,10 @@ tool in the agent's tool list, the matching capability bullet is dropped from
 the system prompt, and this module's own entry point rejects any call that
 still reaches it (see the ``subagent_enabled`` check in ``run_subtask``).
 
-Two independent boolean parameters control how the sub-agent is launched:
-
-- ``fork``: when True, the sub-agent's tools, system prompt, and message
-  history are aligned byte-for-byte with the parent agent's current turn
-  (see ``_run_fork_subtask``), so the model provider's prompt cache — which
-  matches strictly on the ``tools -> system -> messages`` prefix — can be
-  reused instead of starting cold. When False (default), the sub-agent gets
-  its own trimmed tool set / prompt / empty history exactly as before.
-- ``async_mode`` (model-facing name: ``async``): when True, the sub-agent run
-  is scheduled as a background asyncio task and the tool returns immediately
-  with a task id instead of waiting for completion. See
-  ``siada.tools.agent.subagent_async`` for the background-task registry and
-  parent-notification mechanism.
+Every launch runs in the background. The tool acknowledges launch admission;
+the parent receives the summary through the session's notification queue.
+``fork`` controls whether a generic child inherits the parent's prompt, tools
+and history. Named agents use their own definition.
 """
 import asyncio
 import copy
@@ -37,7 +28,6 @@ from agents import RunContextWrapper, RunConfig, RunResultStreaming, FunctionToo
 from siada.foundation.agent_logging import LoggingRunner as Runner
 from agents.items import ToolCallItem, ToolCallOutputItem, MessageOutputItem, ReasoningItem
 from agents.tracing import trace as agent_trace
-from pydantic import Field
 
 from siada.agent_hub.coder.sub_task_agent import SubTaskAgent, _build_default_tools
 from siada.agent_hub.coder.prompt.selection.model_features import is_gpt6_or_newer_model
@@ -63,7 +53,12 @@ from siada.services.sub_agent_run_config import (
     adapt_fork_tools_for_effective_model,
     build_sub_agent_run_config,
 )
-from siada.tools.agent.subagent_async import register_background_subtask, wait_for_background_launch
+from siada.tools.agent.subagent_async import (
+    ManagedAgentLaunch,
+    background_session_id,
+    register_background_subtask,
+    wait_for_background_launch,
+)
 from siada.tools.agent.subagent_guard import is_blocked_for_subagent, rejection_message_for
 from siada.tools.agent.subagent_recursion import (
     MAX_NESTING_DEPTH,
@@ -79,6 +74,7 @@ from siada.tools.agent.sub_agent_compaction_filter import (
 )
 from siada.tools.agent.sub_agent_notifier import (
     finish_sub_agent,
+    new_sub_agent_id,
     push_sub_agent_message,
     start_sub_agent,
 )
@@ -125,17 +121,15 @@ Args:
         continuation of what you're doing rather than an isolated side-task.
         Defaults to False. Ignored when `agent` names a user-defined agent, which
         always brings its own configuration.
-    async: Whether to run the sub-agent in the background instead of waiting for
-        it to finish. Set this to True when you do NOT need the result immediately
-        and can keep making progress on other parts of the task while it runs;
-        you will be notified with its summary once it completes. Defaults to False
-        (wait for the result before continuing).
 
 Returns:
-    When async is False: a plain-text summary of what was done, which files were
-    modified, and key decisions made.
-    When async is True: a short acknowledgement that the sub-agent was started in
-    the background; the actual summary arrives later as an injected notification.
+    A JSON receipt with the child's agent_id and the notification's task_id.
+    The first turn has been accepted. Continue independent work.
+    Siada queues the completion summary for your next model call and wakes
+    an idle parent session. If you have no independent work left, you can run
+    a short sleep in the main session and read any notifications after it
+    returns. To wait for one specific child, use manage_agent(action="wait")
+    with the agent_id from this receipt.
 """
 
 NEUTRAL_RUN_SUBTASK_DOCS = (
@@ -417,9 +411,13 @@ async def run_subtask_impl(
     child_depth: int = 1,
     agent_definition: Optional[UserAgentDefinition] = None,
     display_name: Optional[str] = None,
+    fork_materials: Optional[dict] = None,
+    launch: ManagedAgentLaunch | None = None,
 ):
     """Create a reusable child identity and execute its first isolated turn."""
-    from siada.services.agent_control import get_agent_control
+    from siada.services.agent_control import AgentControlError, get_agent_control
+    from siada.services.agent_identity import legacy_agent_name, short_agent_name
+    from siada.services.managed_agent_session import ManagedAgentSession
 
     root_id = (
         getattr(agent_context, "root_session_id", None)
@@ -427,48 +425,60 @@ async def run_subtask_impl(
     )
     # Standalone callers without a session retain the historical one-shot API.
     if not isinstance(root_id, str) or not root_id:
+        if launch is not None:
+            raise ValueError("Launching a managed sub-agent requires a parent session ID")
         return await _run_subtask_turn(
             instruction, agent_context, run_config, fork=fork, run_ctx=run_ctx,
             child_depth=child_depth, agent_definition=agent_definition,
-            model_run_config=model_run_config,
+            model_run_config=model_run_config, fork_materials=fork_materials,
         )
     control = get_agent_control(root_id)
     if getattr(agent_context, "subagent_self_id", None) is None:
         control.bind_root(agent_context)
-    parent_id = getattr(agent_context, "subagent_self_id", None) or root_id
-    sa_item = start_sub_agent(agent_context, instruction)
-    from siada.services.managed_agent_session import ManagedAgentSession
+    agent_id = launch.agent_id if launch else new_sub_agent_id()
+    if agent_id == root_id or agent_id in control.identities.items:
+        raise AgentControlError(f"Agent identity already exists: {agent_id}")
     memory_session = ManagedAgentSession(
-        sa_item.id, control.storage_dir / f"{sa_item.id}.json" if control.storage_dir else None,
+        agent_id, control.storage_dir / f"{agent_id}.json" if control.storage_dir else None,
     )
-    from siada.services.agent_identity import legacy_agent_name, short_agent_name
-    memory_session.meta["displayName"] = short_agent_name(
-        display_name or (agent_definition.name if isinstance(agent_definition, UserAgentDefinition) else None)
-        or legacy_agent_name(sa_item.title)
-    )
-    await _install_managed_agent(
-        control, agent_context, sa_item, memory_session, fork=fork,
-        run_ctx=run_ctx, child_depth=child_depth, agent_definition=agent_definition,
-        run_config=run_config, model_run_config=model_run_config, initial_turn=True,
-    )
+    sa_item = start_sub_agent(agent_context, instruction, agent_id=agent_id)
+    task = None
     try:
-        task = control.start(sa_item.id, instruction)
-    except BaseException as error:
-        await control.close(sa_item.id)
-        finish_sub_agent(agent_context, sa_item.id, "failed", str(error))
-        raise
-    try:
+        memory_session.meta["displayName"] = short_agent_name(
+            display_name or (agent_definition.name if isinstance(agent_definition, UserAgentDefinition) else None)
+            or legacy_agent_name(sa_item.title)
+        )
+        await _install_managed_agent(
+            control, agent_context, sa_item, memory_session, fork=fork,
+            run_ctx=run_ctx, child_depth=child_depth, agent_definition=agent_definition,
+            run_config=run_config, model_run_config=model_run_config, initial_turn=True,
+            fork_materials=fork_materials, launch=launch,
+        )
+        task = control.start(agent_id, instruction)
+        if launch is not None:
+            return await task
         return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        if asyncio.current_task().cancelling() or not control.was_interrupted(sa_item.id):
-            raise
-        return f"Sub-agent {sa_item.id} was interrupted; its history is retained."
+    except BaseException as error:
+        if task is None or (launch is not None and not launch.ready.done()):
+            try:
+                if agent_id in control._agents and control._agents[agent_id].session is memory_session:
+                    await control.close(agent_id)
+            finally:
+                status = "cancelled" if isinstance(error, asyncio.CancelledError) else "failed"
+                finish_sub_agent(agent_context, agent_id, status, str(error))
+        elif (
+            isinstance(error, asyncio.CancelledError)
+            and not asyncio.current_task().cancelling()
+            and control.was_interrupted(agent_id)
+        ):
+            return f"Sub-agent {agent_id} was interrupted; its history is retained."
+        raise
 
 
 async def _install_managed_agent(
     control, agent_context, sa_item, memory_session, *, fork=False, run_ctx=None,
     child_depth=1, agent_definition=None, run_config=None, initial_turn=False,
-    model_run_config=None,
+    model_run_config=None, fork_materials=None, launch: ManagedAgentLaunch | None = None,
 ):
     """Build a fresh execution adapter around a persisted, independently owned session."""
     from dataclasses import asdict
@@ -476,7 +486,8 @@ async def _install_managed_agent(
     from siada.services.session_runtime_state import capture_context, apply_state
 
     parent_id = getattr(agent_context, "subagent_self_id", None) or control.root_id
-    fork_materials = {}
+    if fork_materials is None:
+        fork_materials = {}
     child_context = _clone_context_for_subagent(
         agent_context, depth=child_depth, self_id=sa_item.id,
     )
@@ -515,9 +526,11 @@ async def _install_managed_agent(
     base_run_config = run_config
     saved = memory_session.meta
     if not initial_turn and child_context.session is not None and saved.get("model"):
-        from siada.models.model_run_config import ModelRunConfig
-        config = ModelRunConfig(saved.get("runningModel") or saved["model"])
-        config.provider = saved.get("provider") or child_context.model_run_config.provider
+        from siada.services.sub_agent_run_config import make_sub_agent_model_config
+        config = make_sub_agent_model_config(
+            saved.get("runningModel") or saved["model"],
+            agent_context.model_run_config.provider,
+        )
         for name, value in saved.get("reasoningSettings", {}).items():
             setattr(config, name, value)
         child_context.session.siada_config.llm_config = config
@@ -543,19 +556,21 @@ async def _install_managed_agent(
         publish_cache_usage(control.root_id, sa_item.id, memory_session.cache_usage, control.emit)
 
     async def execute(next_instruction: str) -> str:
-        nonlocal first_turn, base_run_config
+        nonlocal first_turn, base_run_config, launch
         initial = first_turn
         first_turn = False
         await control.save(sa_item.id)
+        if initial and launch is not None:
+            launch.ready.set_result(None)
+            launch = None
         if not initial:
             sa_item.status = "running"
             sa_item.summary = ""
         if base_run_config is None or saved.get("model") is not None:
-            if saved.get("model") and child_context.session is not None:
-                from siada.models.model_run_config import ModelRunConfig
+            if saved.get("model") and child_context.session is not None and saved["model"] != child_context.model_run_config.model_name:
+                from siada.services.sub_agent_run_config import make_sub_agent_model_config
                 previous = child_context.session.siada_config.llm_config
-                config = ModelRunConfig(saved["model"])
-                config.provider = saved.get("provider") or previous.provider
+                config = make_sub_agent_model_config(saved["model"], previous.provider)
                 config.carry_over_reasoning_settings(previous)
                 child_context.session.siada_config.llm_config = config
             base_run_config = build_sub_agent_run_config(
@@ -571,11 +586,11 @@ async def _install_managed_agent(
             saved["runningConfigVersion"] = saved.get("configVersion", 0)
             memory_session.model_name = effective_model
         if child_context.session is not None:
-            saved.setdefault("provider", child_context.model_run_config.provider)
+            saved["provider"] = child_context.model_run_config.provider
             saved["reasoningSettings"] = {
                 name: getattr(child_context.model_run_config, name, None)
                 for name in ("reasoning_effort", "user_reasoning_effort", "enable_thinking",
-                             "thinking_tokens", "temperature")
+                             "thinking_tokens", "temperature", "parallel_tool_calls")
             }
         if initial:
             memory_session.note("user", next_instruction, origin=f"agent:{parent_id}")
@@ -600,7 +615,7 @@ async def _install_managed_agent(
                 memory_session.context_state = capture_context(child_context)
             await memory_session.save()
 
-    if sa_item.id in control._agents:
+    if not initial_turn and sa_item.id in control._agents:
         agent = control._agents[sa_item.id]
         agent.execute, agent.changed, agent.context = execute, changed, child_context
     else:
@@ -608,7 +623,9 @@ async def _install_managed_agent(
             sa_item.id, parent_id, execute, changed,
             session=memory_session, context=child_context,
         )
-    await control.save(sa_item.id)
+    # A new background child saves its reserved first turn before acknowledging.
+    if launch is None:
+        await control.save(sa_item.id)
 
 
 async def restore_managed_agent(control, parent_context, agent):
@@ -771,9 +788,10 @@ async def _run_subtask_turn(
             from siada.services.managed_agent_session import ManagedAgentSession
             if isinstance(in_memory_session, ManagedAgentSession):
                 await in_memory_session.consume_pending()
+                await in_memory_session.admit_notifications(child_context)
                 from siada.services.agent_control import get_agent_control
                 owner = get_agent_control(child_context.root_session_id)
-                owner.emit("context/agentSnapshot", owner.view(child_context.subagent_self_id))
+                owner.emit("context/agentSnapshot", owner.history_view(child_context.subagent_self_id))
             return await original_filter(data)
 
         run_config.call_model_input_filter = managed_filter
@@ -863,13 +881,6 @@ async def _run_subtask_turn(
         # Preserve order and repeated messages; fork history is not a new-run
         # input admission and must not be deduplicated by content.
         await in_memory_session.add_items(seeded_history)
-
-    if child_context is not None and child_context.hook_pending_contexts:
-        notes = list(child_context.hook_pending_contexts)
-        await in_memory_session.add_items([
-            {"role": "system", "content": note} for note in notes
-        ])
-        del child_context.hook_pending_contexts[:len(notes)]
 
     sa_item = sa_item or start_sub_agent(agent_context, instruction)
 
@@ -1192,7 +1203,6 @@ async def run_subtask(
     instruction: str,
     agent: Optional[str] = None,
     fork: bool = False,
-    async_mode: bool = Field(default=False, alias="async"),
     display_name: Optional[str] = None,
 ):
     agent_context = run_ctx.context
@@ -1232,6 +1242,8 @@ async def run_subtask(
     if is_null_placeholder(display_name):
         display_name = None
 
+    launch = ManagedAgentLaunch(new_sub_agent_id(), asyncio.get_running_loop().create_future())
+
     # ---- Recursive-mode extras: nesting-depth + concurrency cap ----
     #
     # Only consulted when sub_agent.allow_recursive_subagents is on
@@ -1241,10 +1253,11 @@ async def run_subtask(
     # bookkeeping happens at all, so this branch is a pure addition with zero
     # effect on the default path.
     recursive_enabled = bool(agent_context and agent_context.allow_recursive_subagents)
+    root_session_id = getattr(agent_context, "root_session_id", None)
     child_depth = 1
     if recursive_enabled:
         parent_depth = getattr(agent_context, "subagent_depth", 0)
-        decision = check_can_spawn(parent_depth, agent_context.root_session_id)
+        decision = check_can_spawn(parent_depth, root_session_id)
         if not decision.allowed:
             logging.info(f"[run_subtask][recursive] spawn rejected: {decision.reason}")
             return decision.reason
@@ -1254,55 +1267,42 @@ async def run_subtask(
         # parallel tool calls) can't all pass the cap check before any of
         # them registers — released in the finally blocks below regardless
         # of how the run ends.
-        register_alive(agent_context.root_session_id)
+        register_alive(root_session_id)
 
-    # `background: true` in an agent definition means every spawn of that agent
-    # runs in the background, regardless of what the caller passed.
-    if agent_definition is not None and agent_definition.background:
-        if not async_mode:
-            logging.info(
-                f"[run_subtask] agent '{agent_definition.name}' forces background execution"
+    async def run_and_release():
+        try:
+            return await run_subtask_impl(
+                instruction=instruction,
+                agent_context=agent_context,
+                fork=fork,
+                run_ctx=run_ctx,
+                child_depth=child_depth,
+                agent_definition=agent_definition,
+                display_name=display_name,
+                fork_materials=fork_materials,
+                launch=launch,
             )
-        async_mode = True
+        finally:
+            if recursive_enabled:
+                release_alive(root_session_id)
 
-    if async_mode:
-        async def _run_and_release():
-            try:
-                return await run_subtask_impl(
-                    instruction=instruction,
-                    agent_context=agent_context,
-                    fork=fork,
-                    run_ctx=run_ctx,
-                    child_depth=child_depth,
-                    agent_definition=agent_definition,
-                    display_name=display_name,
-                )
-            finally:
-                if recursive_enabled:
-                    release_alive(agent_context.root_session_id)
-
-        task_id = register_background_subtask(
-            agent_context, _run_and_release, instruction=instruction,
-            on_launch_failure=(lambda: release_alive(agent_context.root_session_id)) if recursive_enabled else None,
-        )
-        from siada.services.background_task_state import launch_message
-
-        await wait_for_background_launch(agent_context.session_id or "unknown-session", task_id)
-        return launch_message(task_id)
+    from siada.services.background_task_state import launch_message
 
     try:
-        return await run_subtask_impl(
-            instruction=instruction,
-            agent_context=agent_context,
-            fork=fork,
-            run_ctx=run_ctx,
-            child_depth=child_depth,
-            agent_definition=agent_definition,
-            display_name=display_name,
+        # Capture the caller's turn before the receipt lets it advance its history.
+        fork_materials = None
+        if fork and agent_definition is None:
+            fork_materials = {"value": await _build_fork_materials(run_ctx)}
+        task_id = register_background_subtask(
+            agent_context, run_and_release, instruction=instruction, launch=launch,
+            on_launch_failure=(lambda: release_alive(root_session_id)) if recursive_enabled else None,
         )
-    finally:
+    except BaseException:
         if recursive_enabled:
-            release_alive(agent_context.root_session_id)
+            release_alive(root_session_id)
+        raise
+    await wait_for_background_launch(background_session_id(agent_context), task_id)
+    return launch_message(task_id, launch.agent_id)
 
 
 def create_run_subtask_tool(model_name: str | None) -> FunctionTool:

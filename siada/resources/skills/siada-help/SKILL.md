@@ -165,13 +165,11 @@ python {skill_dir}/scripts/config_manager.py validate
 | `ui.theme` | string |
 | `ui.no_alt_screen` | bool |
 | `fast_llm_config.model` | string |
-| `fast_llm_config.provider` | string |
-| `fast_llm_config.base_url` | string |
-| `fast_llm_config.api_key` | string |
 
 The table lists the scalar keys supported by `set`. For objects and lists, including
-`fast_llm_config.extra_headers` and the `models.json` field `effort_choices`, show the user
-which file and field to edit. See `references/configuration.md` for examples.
+`llm_config.extra_headers`, `fast_llm_config.extra_headers` and the `models.json` field
+`effort_choices`, show the user which file and field to edit. See
+`references/configuration.md` for examples.
 
 
 ---

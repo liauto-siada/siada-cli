@@ -1,6 +1,10 @@
 import asyncio
 import copy
 import time
+import weakref
+from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
+from functools import wraps
 
 from siada.foundation.context import set_context_var, set_session_id, MODEL_PROVIDER_NAME, LLM_CONFIG, AGENT_NAME
 from siada.foundation.log_context import logged_request
@@ -23,16 +27,49 @@ from agents import RunConfig
 from siada.models.model_setting_converter import ModelSettingsConverter
 from siada.services.input_processor import process_input
 from siada.services.model_wrapper import ModelProviderWrapper
+from siada.services.response_throughput import ThroughputTurn, begin_throughput_run
 from siada.agent_hub.context_filter.context_capture_filter import context_capture_filter
 from siada.session import RunningSessionManager
 
 from siada.services.memory.combined_memory import build_combined_memory
 
 
+_mcp_run_owner: ContextVar[tuple[weakref.ReferenceType[asyncio.Task], asyncio.Future] | None] = ContextVar(
+    "mcp_run_owner", default=None,
+)
+
+
+def _hold_mcp_for_run[**P, R](run: Callable[P, Awaitable[R]]) -> Callable[P, Awaitable[R]]:
+    """A streamed run continues using MCP after run_agent returns to its caller."""
+    @wraps(run)
+    async def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
+        owner = asyncio.get_running_loop().create_future()
+        # Long-lived MCP workers inherit the context and must not retain the caller.
+        task = asyncio.current_task()
+        assert task is not None
+        token = _mcp_run_owner.set((weakref.ref(task), owner))
+        try:
+            result = await run(*args, **kwargs)
+            producer = getattr(result, "run_loop_task", None)
+            if isinstance(producer, asyncio.Future) and not producer.done():
+                producer.add_done_callback(lambda _: owner.set_result(None))
+            else:
+                owner.set_result(None)
+            return result
+        except BaseException:
+            owner.set_result(None)
+            raise
+        finally:
+            _mcp_run_owner.reset(token)
+
+    return wrapped
+
+
 class SiadaRunner:
 
     _context_cache: dict[tuple, object] = {}
     _agent_cache: dict[str, object] = {}
+    _agent_cache_generation = 0
     _agent_cache_refreshing: set[str] = set()
 
     @staticmethod
@@ -132,12 +169,20 @@ class SiadaRunner:
         session_id = running_session.session_id if running_session else None
         cache_key = (agent.name, workspace_path, session_id)
         if cache_key not in SiadaRunner._context_cache:
-            previous = getattr(getattr(running_session, "state", None), "agent_context", None)
+            state = getattr(running_session, "state", None)
+            previous = getattr(state, "agent_context", None)
+            # Agent controls can create a context before the first resumed turn.
+            # The staged state still owns recovery until turn preparation applies it.
+            if getattr(state, "pending_runtime_state", None) is not None:
+                previous = None
             if previous is not None and getattr(previous, "session", None) is running_session:
                 from siada.services.session_runtime_state import save_context
 
                 await asyncio.to_thread(save_context, previous)
             context = await SiadaRunner._build_agent_context(agent, workspace, running_session)
+            if running_session is not None:
+                # Agent controls can publish this context before PreTurn persists hook output.
+                context.bound_session_id = session_id
             if previous is not None:
                 from siada.services.session_runtime_state import apply_state, load_state
 
@@ -243,7 +288,7 @@ class SiadaRunner:
         # session restore (recursive sub-agent mode only — see
         # subagent_persistence.py / ResumeService._build_subagent_resume_note).
         # Injected via the same hook_pending_contexts channel used for
-        # background run_subtask(async=True) completion notices, so it
+        # background run_subtask completion notices, so it
         # surfaces as a system message before the main agent's next real
         # LLM call.
         if running_session.state.pending_subagent_resume_note is not None:
@@ -281,8 +326,7 @@ class SiadaRunner:
         workspace resources (user_memory / rule_memory / siadaignore),
         and agent configuration (preferred_language).
 
-        Session binding and checkpoint operations are handled in build_context
-        (per-run) and are intentionally excluded here to allow safe caching.
+        Callers bind the context to its session and prepare turn checkpoints.
         """
         context = await agent.get_context()
 
@@ -462,6 +506,7 @@ class SiadaRunner:
         stream: Literal[True],
         runtime_source: str = RuntimeSource.CLI,
         extra_mcp_servers: Optional[list] = None,
+        throughput_turn: ThroughputTurn | None = None,
     ) -> RunResultStreaming: ...
 
     @overload
@@ -475,10 +520,12 @@ class SiadaRunner:
         stream: Literal[False],
         runtime_source: str = RuntimeSource.CLI,
         extra_mcp_servers: Optional[list] = None,
+        throughput_turn: ThroughputTurn | None = None,
     ) -> RunResult: ...
 
     @staticmethod
     @logged_request
+    @_hold_mcp_for_run
     async def run_agent(
         agent_name: str,
         user_input: str | list[TResponseInputItem],
@@ -488,6 +535,8 @@ class SiadaRunner:
         runtime_source: str = RuntimeSource.CLI,
         run_config: Optional["RunConfig"] = None,
         extra_mcp_servers: Optional[list] = None,
+        *,
+        throughput_turn: ThroughputTurn | None = None,
     ) -> RunResult | RunResultStreaming:
         """
         Run the specified Agent.
@@ -501,6 +550,7 @@ class SiadaRunner:
             run_config: Optional pre-built RunConfig. When provided, bypasses
                 _build_run_config so callers (e.g. cron tasks) can pin model/provider
                 while still going through the full SiadaRunner telemetry path.
+            throughput_turn: Optional live aggregate shared by runs serving the same input turn.
 
         Returns:
             Union[RunResult, RunResultStreaming]: Returns a regular or streaming result based on the stream parameter.
@@ -536,7 +586,10 @@ class SiadaRunner:
         # the fork-agent pattern used in side_question.py.
         if extra_mcp_servers:
             agent = copy.copy(agent)
-            agent.mcp_servers = list(getattr(agent, "mcp_servers", None) or []) + list(extra_mcp_servers)
+            existing_servers = list(getattr(agent, "mcp_servers", None) or [])
+            if any(server.name == "siada-desktop" for server in extra_mcp_servers):
+                existing_servers = [server for server in existing_servers if server.name != "agent-desktop"]
+            agent.mcp_servers = existing_servers + list(extra_mcp_servers)
             agent.mcp_config = {"convert_schemas_to_strict": True}
             logging.info("[Runner] Attached %d extra MCP server(s) for this run", len(extra_mcp_servers))
         
@@ -568,15 +621,19 @@ class SiadaRunner:
         except Exception:
             pass
 
+        from siada.services.session_reference import merge_session_references_into_input
+
+        user_input = merge_session_references_into_input(
+            user_input,
+            workspace=workspace or getattr(context, "root_dir", None),
+        )
         user_input = SiadaRunner._maybe_merge_goal_reminder(context, user_input)
 
 
         # Execute agent with run_config and openai_session
         start_time = time.time()
 
-        from siada.services.response_throughput import begin_throughput_run
-
-        throughput_run = begin_throughput_run(context)
+        throughput_run = begin_throughput_run(context, throughput_turn)
         try:
             with display_scope(display_processor), eval_observer.main_run(
                 agent.name, context, user_input, run_config, session,
@@ -665,16 +722,39 @@ class SiadaRunner:
         return user_input
 
     @staticmethod
+    def _retain_agent_connections(generation: int) -> bool:
+        from siada.services.mcp.manager_service import _mcp_manager_service
+
+        task = asyncio.current_task()
+        assert task is not None
+        run = _mcp_run_owner.get()
+        # Direct get_agent callers and child tasks own their own borrow.
+        owner = run[1] if run is not None and run[0]() is task else task
+        return _mcp_manager_service.retain_connections(generation, owner)
+
+    @staticmethod
+    def _current_agent_cache() -> dict[str, object]:
+        from siada.services.mcp.manager_service import _mcp_manager_service
+
+        generation = _mcp_manager_service.generation
+        if SiadaRunner._agent_cache_generation != generation:
+            # A refresh started before reload may still write to its old dictionary.
+            SiadaRunner._agent_cache = {}
+            SiadaRunner._agent_cache_generation = generation
+        return SiadaRunner._agent_cache
+
+    @staticmethod
     async def _refresh_agent_background(agent_name: str) -> None:
 
         """Rebuild agent in background and update cache (stale-while-revalidate)."""
         SiadaRunner._agent_cache_refreshing.add(agent_name)
         try:
+            cache = SiadaRunner._current_agent_cache()
             class_path = get_agent_class_path(agent_name)
             agent_class = import_agent_class(class_path)
             agent = agent_class()
             await SiadaRunner._configure_mcp_servers(agent)
-            SiadaRunner._agent_cache[agent_name] = agent
+            cache[agent_name] = agent
             logging.info(f"[get_agent] Background refresh complete: {agent_name}")
         except Exception as e:
             logging.warning(f"[get_agent] Background refresh failed for {agent_name}: {e}")
@@ -700,11 +780,16 @@ class SiadaRunner:
         """
         # Return cached agent immediately; trigger a background refresh so the next
         # turn gets an updated instance (stale-while-revalidate).
-        if agent_name in SiadaRunner._agent_cache:
+        cache = SiadaRunner._current_agent_cache()
+        generation = SiadaRunner._agent_cache_generation
+        cached = cache.get(agent_name)
+        if cached is not None and (
+            not getattr(cached, "mcp_servers", None) or SiadaRunner._retain_agent_connections(generation)
+        ):
             logging.info(f"[get_agent] Returning cached agent: {agent_name}")
             if agent_name not in SiadaRunner._agent_cache_refreshing:
                 asyncio.create_task(SiadaRunner._refresh_agent_background(agent_name))
-            return SiadaRunner._agent_cache[agent_name]
+            return cached
 
         logging.info(f"[get_agent] Starting to load agent: {agent_name}")
 
@@ -732,7 +817,7 @@ class SiadaRunner:
             logging.debug(f"[get_agent] MCP servers configured (took {elapsed:.3f}s)")
 
             logging.info(f"[get_agent] Agent {agent_name} loaded successfully")
-            SiadaRunner._agent_cache[agent_name] = agent
+            cache[agent_name] = agent
             return agent
         except (ImportError, AttributeError) as e:
             raise ImportError(f"Failed to import agent class '{class_path}': {e}")
@@ -763,6 +848,9 @@ class SiadaRunner:
                 logging.debug("Checking lark-mcp token status...")
                 await _mcp_manager_service.check_and_refresh_lark_token()
 
+            # Token refresh may itself reload the MCP configuration.
+            generation = _mcp_manager_service.generation
+            if _mcp_manager_service.has_config():
                 # Lazy initialization: establish connections in the current event loop.
                 # This ensures MCP stdio connections live in the same loop that uses them.
                 if not _mcp_manager_service.is_initialized:
@@ -848,7 +936,13 @@ class SiadaRunner:
                 logging.warning(f"Failed to load plugin MCP servers: {plugin_err}")
 
             # ── Attach merged server list to agent ───────────────────────────
+            # A reload during plugin connection can retire the global servers.
+            if mcp_servers and not SiadaRunner._retain_agent_connections(generation):
+                mcp_servers = []
             all_servers = mcp_servers + plugin_mcp_servers
+            if mcp_servers and getattr(_mcp_manager_service, "orca", None):
+                from siada.services.mcp.orca_connections import merge_orca_tools
+                all_servers = merge_orca_tools(mcp_servers, plugin_mcp_servers)
             if all_servers:
                 agent.mcp_servers = all_servers
                 agent.mcp_config = {"convert_schemas_to_strict": True}

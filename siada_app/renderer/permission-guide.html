@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>设置 Siada 语音输入</title>
+  <link rel="stylesheet" href="assets/siada-theme.css">
+  <link rel="stylesheet" href="permission-guide.css">
+  <script type="module" src="permission-guide.js"></script>
+</head>
+<body>
+  <header class="guide-header">
+    <nav aria-label="语音输入设置步骤"><span class="current" id="permissions-step" aria-current="step">设置权限</span><span aria-hidden="true">›</span><span id="ready-step">开始使用</span></nav>
+    <div class="progress-track"><div id="progress"></div></div>
+  </header>
+  <main>
+    <section class="guide-content" aria-labelledby="guide-title">
+      <div class="eyebrow">SIADA · 语音输入</div>
+      <h1 id="guide-title">在您的计算机上设置 Siada</h1>
+      <p class="intro" id="guide-intro">让说出的话，出现在您想输入的地方。</p>
+      <div class="permission-cards">
+        <section class="permission-card" id="accessibility-card" aria-labelledby="accessibility-title">
+          <div class="card-heading"><h2 id="accessibility-title">允许 Siada 在光标处输入文字</h2><span class="permission-check" id="accessibility-check" aria-label="已允许" hidden>✓</span></div>
+          <div id="accessibility-detail">
+            <p id="accessibility-description">开启辅助功能后，转录文字可自动写入当前输入框，并支持 Fn 快捷键。</p>
+            <div class="card-actions"><button class="primary" id="allow-accessibility" type="button">允许</button><button class="text-button" id="skip-accessibility" type="button">暂不开启</button></div>
+            <p class="card-note">暂不开启也能录音，文字会复制到剪贴板，供您手动粘贴。</p>
+          </div>
+          <p class="skipped-note" id="accessibility-skipped" hidden>已跳过 · 以后不再自动提示，可在「设置 → 语音转录」中重新申请。</p>
+        </section>
+        <section class="permission-card" id="microphone-card" aria-labelledby="microphone-title">
+          <div class="card-heading"><h2 id="microphone-title">允许 Siada 使用您的麦克风</h2><span class="permission-check" id="microphone-check" aria-label="已允许" hidden>✓</span></div>
+          <div id="microphone-detail" hidden>
+            <p id="microphone-description">Siada 仅在您主动开始录音时访问麦克风。</p>
+            <div class="card-actions"><button class="primary" id="allow-microphone" type="button">允许</button><button class="text-button" id="skip-microphone" type="button">暂不开启</button></div>
+            <p class="card-note">若暂不开启，下次开始录音时会再次询问。</p>
+          </div>
+        </section>
+      </div>
+      <p id="guide-status" class="guide-status" role="status" aria-live="polite"></p>
+      <div class="guide-footer"><span id="footer-note">权限由 macOS 管理，您可以随时更改。</span><button class="primary" id="continue" type="button" hidden>开始使用 <span aria-hidden="true">→</span></button></div>
+    </section>
+    <aside class="guide-visual" aria-label="权限设置说明">
+      <div class="visual-orbit" aria-hidden="true"></div>
+      <div class="system-preview" id="accessibility-preview">
+        <div class="preview-toolbar"><span class="preview-dots" aria-hidden="true">● ● ●</span><span>隐私与安全性</span></div>
+        <div class="preview-body"><div class="permission-symbol" aria-hidden="true">⌘</div><h3>辅助功能</h3><p>允许 Siada 将语音转录文字<br>输入到您正在使用的应用中。</p><div class="app-permission"><span class="app-icon">S</span><strong>Siada</strong><span class="mock-switch" aria-hidden="true"></span></div><div class="preview-caption">在系统设置中找到 Siada，打开开关。<br>如有提示，请使用 Touch ID 或密码确认。</div></div>
+      </div>
+      <div class="system-preview microphone-preview" id="microphone-preview" hidden>
+        <div class="preview-body"><div class="permission-symbol mic-symbol" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5M8 22h8"/></svg></div><h3>允许「Siada」访问麦克风？</h3><p>用您的声音输入文字。<br>只有开始录音时，麦克风才会开启。</p><div class="mock-dialog-actions" aria-hidden="true"><span>不允许</span><span class="mock-allow">允许</span></div></div>
+      </div>
+      <div class="ready-preview" id="ready-preview" hidden><div class="ready-check" aria-hidden="true">✓</div><h3>准备好了，试着说点什么</h3><p>点击浮窗上的小话筒开始录音，<br>再次点击，即可完成转录。</p><div class="shortcut-key" id="shortcut-preview">Fn</div><p id="shortcut-description">也可以轻按 Fn，开始或结束录音。</p></div>
+      <p class="visual-note" id="visual-note">说出想法，Siada 帮您写下来。</p>
+    </aside>
+  </main>
+</body>
+</html>

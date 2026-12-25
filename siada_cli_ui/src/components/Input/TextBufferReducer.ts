@@ -36,15 +36,14 @@ export interface HistoryEntry {
   lines: string[];
   cursorRow: number;
   cursorCol: number;
+  // Exact, visible placeholder -> pasted text or image path. Maps are never mutated in place.
+  attachments: ReadonlyMap<string, string>;
 }
 
 /**
  * Text buffer state
  */
-export interface TextBufferState {
-  lines: string[];
-  cursorRow: number;
-  cursorCol: number;
+export interface TextBufferState extends HistoryEntry {
   preferredCol: number | null; // For vertical movement
   undoStack: HistoryEntry[];
   redoStack: HistoryEntry[];
@@ -55,8 +54,9 @@ export interface TextBufferState {
  * Text buffer actions
  */
 export type TextBufferAction =
-  | { type: 'set_text'; payload: string; pushToUndo?: boolean }
-  | { type: 'insert'; payload: string }
+  | { type: 'set_text'; payload: string; pushToUndo?: boolean; attachments?: ReadonlyMap<string, string> }
+  | { type: 'insert'; payload: string; attachment?: string }
+  | { type: 'reset'; state?: TextBufferState }
   | { type: 'backspace'; count?: number }
   | { type: 'delete'; count?: number }
   | { type: 'delete_word_left' }
@@ -96,18 +96,17 @@ export interface TextBufferOptions {
  * History limit
  */
 const HISTORY_LIMIT = 100;
+const NO_ATTACHMENTS: ReadonlyMap<string, string> = new Map();
+
+function snapshot({ lines, cursorRow, cursorCol, attachments }: TextBufferState): HistoryEntry {
+  return { lines, cursorRow, cursorCol, attachments };
+}
 
 /**
  * Push current state to undo stack
  */
 function pushUndo(state: TextBufferState): TextBufferState {
-  const snapshot: HistoryEntry = {
-    lines: [...state.lines],
-    cursorRow: state.cursorRow,
-    cursorCol: state.cursorCol,
-  };
-  
-  const newStack = [...state.undoStack, snapshot];
+  const newStack = [...state.undoStack, snapshot(state)];
   if (newStack.length > HISTORY_LIMIT) {
     newStack.shift();
   }
@@ -201,7 +200,30 @@ export function textBufferReducer(
   action: TextBufferAction,
   options: TextBufferOptions = {},
 ): TextBufferState {
+  const next = reduceTextBuffer(state, action, options);
+  if (next.lines === state.lines || next.attachments.size === 0) return next;
+
+  // Keep deleted payloads only in the snapshots that still contain their tokens.
+  // This also covers partial edits, line/word kills, clears and whole-text replacements.
+  let live: Map<string, string> | undefined;
+  for (const token of next.attachments.keys()) {
+    if (!next.lines.some(line => line.includes(token))) {
+      live ??= new Map(next.attachments);
+      live.delete(token);
+    }
+  }
+  return live ? { ...next, attachments: live } : next;
+}
+
+function reduceTextBuffer(
+  state: TextBufferState,
+  action: TextBufferAction,
+  options: TextBufferOptions,
+): TextBufferState {
   switch (action.type) {
+    case 'reset':
+      return action.state ?? createInitialState();
+
     case 'set_text': {
       let nextState = state;
       if (action.pushToUndo !== false) {
@@ -215,6 +237,7 @@ export function textBufferReducer(
       return {
         ...nextState,
         lines,
+        attachments: action.attachments ?? nextState.attachments,
         cursorRow: lastLineIndex,
         cursorCol: cpLen(lines[lastLineIndex] || ''),
         preferredCol: null,
@@ -269,6 +292,9 @@ export function textBufferReducer(
       return {
         ...nextState,
         lines: newLines,
+        attachments: action.attachment === undefined
+          ? nextState.attachments
+          : new Map(nextState.attachments).set(action.payload, action.attachment),
         cursorRow: newCursorRow,
         cursorCol: newCursorCol,
         preferredCol: null,
@@ -277,6 +303,7 @@ export function textBufferReducer(
 
     case 'backspace': {
       const count = action.count ?? 1;
+      if (count <= 0 || (state.cursorRow === 0 && state.cursorCol === 0)) return state;
       const nextState = pushUndo(state);
       const newLines = [...nextState.lines];
       let newCursorRow = nextState.cursorRow;
@@ -593,17 +620,12 @@ export function textBufferReducer(
       const stateToRestore = state.undoStack[state.undoStack.length - 1];
       if (!stateToRestore) return state;
 
-      const currentSnapshot: HistoryEntry = {
-        lines: [...state.lines],
-        cursorRow: state.cursorRow,
-        cursorCol: state.cursorCol,
-      };
-      
       return {
         ...state,
         ...stateToRestore,
+        preferredCol: null,
         undoStack: state.undoStack.slice(0, -1),
-        redoStack: [...state.redoStack, currentSnapshot],
+        redoStack: [...state.redoStack, snapshot(state)],
       };
     }
 
@@ -611,17 +633,12 @@ export function textBufferReducer(
       const stateToRestore = state.redoStack[state.redoStack.length - 1];
       if (!stateToRestore) return state;
 
-      const currentSnapshot: HistoryEntry = {
-        lines: [...state.lines],
-        cursorRow: state.cursorRow,
-        cursorCol: state.cursorCol,
-      };
-      
       return {
         ...state,
         ...stateToRestore,
+        preferredCol: null,
         redoStack: state.redoStack.slice(0, -1),
-        undoStack: [...state.undoStack, currentSnapshot],
+        undoStack: [...state.undoStack, snapshot(state)],
       };
     }
 
@@ -630,6 +647,7 @@ export function textBufferReducer(
     }
 
     case 'clear': {
+      if (state.lines.length === 1 && state.lines[0] === '') return state;
       const nextState = pushUndo(state);
       return {
         ...nextState,
@@ -671,6 +689,7 @@ export function createInitialState(initialText: string = ''): TextBufferState {
     lines,
     cursorRow: lines.length - 1,
     cursorCol: cpLen(lines[lines.length - 1] || ''),
+    attachments: NO_ATTACHMENTS,
     preferredCol: null,
     undoStack: [],
     redoStack: [],

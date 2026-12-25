@@ -1,6 +1,6 @@
 import React from 'react';
-import { PassThrough } from 'node:stream';
 import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { render } from '@jrichman/ink';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ClientConfig } from '../src/types/index.js';
@@ -8,7 +8,7 @@ import type { BannerInfo, LoginState } from '../src/hooks/useAcp/types.js';
 
 const state = vi.hoisted(() => ({
   connectionStatus: { connected: false, connecting: true, ready: false, error: undefined as string | undefined },
-  client: null as object | null,
+  client: null as (EventEmitter & { adapter: EventEmitter }) | null,
   bannerInfo: null as BannerInfo | null,
   loginState: null as LoginState,
   loading: false,
@@ -124,10 +124,11 @@ describe('interactive initial message', () => {
     await rerender('你好');
     expect(state.sendMessage).not.toHaveBeenCalled();
     ready();
+    const client = state.client;
     state.client = null;
     await rerender('你好');
     expect(state.sendMessage).not.toHaveBeenCalled();
-    state.client = Object.assign(new EventEmitter(), { adapter: new EventEmitter() });
+    state.client = client;
     await rerender('你好');
     expectSubmittedOnce('你好');
   });

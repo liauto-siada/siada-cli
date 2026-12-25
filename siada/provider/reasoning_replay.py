@@ -17,9 +17,6 @@ Usage:
     from siada.provider.reasoning_replay import should_replay_reasoning_content
     Converter.items_to_messages(..., should_replay_reasoning_content=should_replay_reasoning_content)
 
-    # In providers that instantiate LitellmModel:
-    from siada.provider.reasoning_replay import should_replay_reasoning_content
-    LitellmModel(..., should_replay_reasoning_content=should_replay_reasoning_content)
 """
 
 from __future__ import annotations
@@ -32,6 +29,33 @@ from agents.models.reasoning_content_replay import (
 # Model-family keywords that require reasoning-content replay in addition to
 # the SDK default (DeepSeek).
 _REASONING_REPLAY_MODEL_KEYWORDS: tuple[str, ...] = ("glm", "kimi", "qwen")
+
+
+def is_anthropic_route(*model_names: str | None) -> bool:
+    """Recognize direct and provider-qualified Claude/Anthropic model names."""
+    return any(
+        isinstance(model_name, str)
+        and ("claude" in model_name.lower() or "anthropic" in model_name.lower())
+        for model_name in model_names
+    )
+
+
+def strip_anthropic_reasoning_items(items: list, *model_names: str | None) -> list:
+    """Drop reasoning replay carriers when client-side compaction changes the prefix.
+
+    Anthropic binds signed thinking blocks to the original conversation prefix.
+    The Agents SDK reconstructs those blocks from top-level ``reasoning`` items,
+    including ``provider_data.thinking_blocks`` and ``encrypted_content``.
+    Removing those items at a compaction boundary keeps text and tool history
+    while preventing invalid signatures from being replayed. Other model
+    families retain their existing reasoning replay behavior.
+    """
+    if not is_anthropic_route(*model_names):
+        return items
+    return [
+        item for item in items
+        if (item.get("type") if isinstance(item, dict) else getattr(item, "type", None)) != "reasoning"
+    ]
 
 
 def should_replay_reasoning_content(context: ReasoningContentReplayContext) -> bool:

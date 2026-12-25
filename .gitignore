@@ -44,7 +44,7 @@ siada.md
 
 # ── Frontend build artefacts ─────────────────────────────────────────────────
 node_modules/
-bundle/*
+/siada_cli_ui/bundle/*
 !siada_cli_ui/bundle/
 !siada_cli_ui/bundle/siada-ui.js
 /siada_cli_ui/bundle/native-clipboard/

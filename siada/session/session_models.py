@@ -4,7 +4,7 @@ from siada.foundation.id_generator import generate_session_id
 
 from siada.entrypoint.interaction.running_config import RunningConfig
 from siada.services.cache_usage import CacheUsage
-from siada.services.response_throughput import ResponseTimingSample
+from siada.services.response_throughput import ThroughputTurn
 from siada.session.task_message_state import TaskMessageState
 
 if TYPE_CHECKING:
@@ -53,6 +53,11 @@ class SessionState:
     def openai_session(self, value: Optional[Any]) -> None:
         self._openai_session = value
         self._openai_session_factory = None
+
+    @property
+    def openai_session_if_loaded(self) -> Optional[Any]:
+        """Return the bound store without creating a fresh session directory."""
+        return self._openai_session
     
     # Task message state
     task_message_state: TaskMessageState = field(default_factory=TaskMessageState)
@@ -87,8 +92,8 @@ class SessionState:
     usage: Optional[Any] = None  # runtime type: agents.usage.Usage; Any avoids heavy import at module level
     cache_usage: Optional[CacheUsage] = None
 
-    latest_response_timing: Optional[ResponseTimingSample] = field(default=None, repr=False, compare=False)
-    """Timing of the latest measured response in this live session, never persisted."""
+    throughput_turn: Optional[ThroughputTurn] = field(default=None, repr=False, compare=False)
+    """Output and decode totals for the current main-agent turn, never persisted."""
     throughput_run: Optional[Any] = field(default=None, repr=False)
     timed_response_ids: set[str] = field(default_factory=set, repr=False, compare=False)
     ttft_samples: List[float] = field(default_factory=list, repr=False, compare=False)

@@ -31,7 +31,9 @@ describe('Chinese terminal guidance', () => {
     })));
     for (const command of await slashCommandService.getCommands()) {
       expect(command.description).toMatch(/[\u4e00-\u9fff]/);
-      if (command.name !== 'language') expect(command.argumentHint).toBe('<value>');
+      if (command.name === 'agents') expect(command.argumentHint).toBeUndefined();
+      else if (command.name === 'language') expect(command.argumentHint).toBe('[en | zh-CN]');
+      else expect(command.argumentHint, command.name).toBe('<value>');
     }
   });
 

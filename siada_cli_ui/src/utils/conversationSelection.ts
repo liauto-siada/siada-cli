@@ -23,6 +23,33 @@ export interface SelectionSurface {
   source?: SelectionTextSource;
   onUpdate?: () => void;
 }
+
+/** Join visible text fragments in a single-row container with single spaces, ignoring alignment gaps. */
+export function buildCompactRowSource(root: DOMElement): SelectionTextSource {
+  const fragments = new Map<DOMElement, { start: number; end: number }>();
+  const parts: string[] = [];
+  let offset = 0;
+  const visit = (node: DOMElement) => {
+    if (node.style.userSelect === 'none') return;
+    if (node.nodeName !== 'ink-text') {
+      for (const child of node.childNodes) if (child.nodeName !== '#text') visit(child);
+      return;
+    }
+    const bounds = getBoundingBox(node);
+    if (!bounds.width || !bounds.height) return;
+    const text = toStyledCharacters(getText(node)).map(character => character.value).join('');
+    if (!text) return;
+    if (parts.length > 0) {
+      parts.push(' ');
+      offset += 1;
+    }
+    fragments.set(node, { start: offset, end: offset + text.length });
+    parts.push(text);
+    offset += text.length;
+  };
+  visit(root);
+  return { text: parts.join(''), fragments };
+}
 type Bounds = ReturnType<typeof getBoundingBox>;
 interface Leaf { node: TextPoint['node']; start: number; end: number }
 interface Glyph { column: number; endColumn: number; start: number; end: number }
@@ -190,10 +217,17 @@ export class ConversationSelectionLayout {
     range: Range | undefined; textRanges: Map<DOMElement, { start: number; end: number }>;
   } {
     const textRanges = new Map<DOMElement, { start: number; end: number }>();
+    const fromIndex = order.get(from.id);
+    const toIndex = order.get(to.id);
+    if (fromIndex === undefined || toIndex === undefined) return { range: undefined, textRanges };
     let first: TextPoint | undefined, last: TextPoint | undefined;
-    for (const [id, entry] of [...this.entries].sort(([a], [b]) => order.get(a)! - order.get(b)!)) {
-      const index = order.get(id)!;
-      if (index < order.get(from.id)! || index > order.get(to.id)!) continue;
+    const ordered = [...this.entries]
+      .filter(([id]) => {
+        const index = order.get(id);
+        return index !== undefined && index >= fromIndex && index <= toIndex;
+      })
+      .sort(([a], [b]) => order.get(a)! - order.get(b)!);
+    for (const [id, entry] of ordered) {
       const start = id === from.id ? from.offset : 0;
       const end = id === to.id ? to.offset : entry.text.length;
       for (const fragment of entry.fragments) {
@@ -229,6 +263,7 @@ export class ConversationTextSelection {
   private readonly boundaries = new Map<string, TextBoundaries>();
   private from: TextAnchor;
   private to: TextAnchor;
+  private lastRange: Range | undefined;
 
   constructor(
     ids: string[], point: TextAnchor, unit: SelectionUnit, layout: ConversationSelectionLayout,
@@ -319,9 +354,161 @@ export class ConversationTextSelection {
 
   paint(layout: ConversationSelectionLayout, selection: Selection | undefined): void {
     if (!selection) return;
-    if (this.empty) { selection.setRange(undefined); return; }
+    if (this.empty) { this.lastRange = undefined; selection.setRange(undefined); return; }
     const { range, textRanges } = layout.project(this.from, this.to, this.order);
-    selection.setRange(range ?? (selection.rangeCount ? selection.getRangeAt(0) : undefined), textRanges);
+    if (range) this.lastRange = range;
+    selection.setRange(range ?? this.lastRange, textRanges);
+  }
+}
+
+export interface RowAnchor { row: number; offset: number }
+
+export interface VisibleRowSlice {
+  visStart: number;
+  visLen: number;
+}
+
+/** Row-indexed text selection for virtualized, horizontally-scrollable diff views. */
+export class DiffTextSelection {
+  readonly unit: SelectionUnit;
+  private readonly origin: { from: RowAnchor; to: RowAnchor };
+  private readonly snapshots = new Map<number, string>();
+  private readonly boundaries = new Map<number, { graphemes: number[]; words: number[] }>();
+  private from: RowAnchor;
+  private to: RowAnchor;
+  private lastRange: Range | undefined;
+
+  constructor(
+    point: RowAnchor,
+    unit: SelectionUnit,
+    private readonly getRowText: (row: number) => string,
+  ) {
+    this.unit = unit;
+    const range = this.span(point);
+    this.origin = { from: { row: point.row, offset: range.start }, to: { row: point.row, offset: range.end } };
+    this.from = this.origin.from;
+    this.to = unit === 'character' ? this.origin.from : this.origin.to;
+  }
+
+  private rowText(row: number): string {
+    let text = this.snapshots.get(row);
+    if (text === undefined) {
+      text = this.getRowText(row);
+      this.snapshots.set(row, text);
+    }
+    return text;
+  }
+
+  private span(point: RowAnchor): { start: number; end: number } {
+    const text = this.rowText(point.row);
+    const offset = Math.max(0, Math.min(text.length, point.offset));
+    if (this.unit === 'line') return { start: 0, end: text.length };
+    let bounds = this.boundaries.get(point.row);
+    if (!bounds) {
+      bounds = {
+        graphemes: [...[...graphemes.segment(text)].map(part => part.index), text.length],
+        words: [...[...words.segment(text)].map(part => part.index), text.length],
+      };
+      this.boundaries.set(point.row, bounds);
+    }
+    const values = this.unit === 'word' ? bounds.words : bounds.graphemes;
+    const candidate = lowerBound(values, offset);
+    const index = Math.max(0, values[candidate] === offset ? candidate : candidate - 1);
+    const start = values[index];
+    const next = values[index + 1] ?? text.length;
+    if (this.unit === 'character') return { start, end: start };
+    return { start, end: next };
+  }
+
+  get empty(): boolean {
+    return this.from.row === this.to.row && this.from.offset === this.to.offset;
+  }
+
+  matchesSource(getCurrentRowText: (row: number) => string): boolean {
+    for (let row = this.from.row; row <= this.to.row; row++) {
+      const snapshot = this.snapshots.get(row);
+      if (snapshot !== undefined && getCurrentRowText(row) !== snapshot) return false;
+    }
+    return true;
+  }
+
+  extend(point: RowAnchor): boolean {
+    const range = this.span(point);
+    const backward = point.row < this.origin.from.row ||
+      (point.row === this.origin.from.row && point.offset < this.origin.from.offset);
+    const from = backward ? { row: point.row, offset: range.start } : this.origin.from;
+    const to = backward ? { ...this.origin.to } : { row: point.row, offset: range.end };
+    if (this.unit === 'character' && point.row === this.origin.from.row && range.start === this.origin.from.offset) {
+      to.offset = from.offset;
+    }
+    if (this.from.row === from.row && this.from.offset === from.offset &&
+      this.to.row === to.row && this.to.offset === to.offset) return false;
+    this.from = from;
+    this.to = to;
+    return true;
+  }
+
+  text(): string {
+    if (this.empty) return '';
+    const lines: string[] = [];
+    for (let row = this.from.row; row <= this.to.row; row++) {
+      const line = this.rowText(row);
+      const start = row === this.from.row ? Math.min(this.from.offset, line.length) : 0;
+      const end = row === this.to.row ? Math.min(this.to.offset, line.length) : line.length;
+      lines.push(line.slice(start, end));
+    }
+    return lines.join('\n');
+  }
+
+  paint(
+    layout: ConversationSelectionLayout,
+    visibleRows: ReadonlyMap<number, VisibleRowSlice>,
+    selection: Selection | undefined,
+  ): { range: Range | undefined; textRanges: Map<DOMElement, { start: number; end: number }> } | null {
+    if (!selection) return null;
+    if (this.empty) {
+      this.lastRange = undefined;
+      selection.setRange(undefined);
+      return null;
+    }
+    const visibleIds: number[] = [];
+    for (const row of visibleRows.keys()) {
+      if (row >= this.from.row && row <= this.to.row && layout.entries.has(String(row))) {
+        visibleIds.push(row);
+      }
+    }
+    visibleIds.sort((a, b) => a - b);
+    if (visibleIds.length === 0) {
+      const emptyRanges = new Map<DOMElement, { start: number; end: number }>();
+      selection.setRange(this.lastRange, emptyRanges);
+      return { range: this.lastRange, textRanges: emptyRanges };
+    }
+    const order = new Map(visibleIds.map((row, index) => [String(row), index]));
+    const firstRow = visibleIds[0]!;
+    const lastRow = visibleIds.at(-1)!;
+    const firstSlice = visibleRows.get(firstRow)!;
+    const lastSlice = visibleRows.get(lastRow)!;
+    const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
+    const startOffset = firstRow === this.from.row
+      ? clamp(this.from.offset - firstSlice.visStart, 0, firstSlice.visLen)
+      : 0;
+    const endOffset = lastRow === this.to.row
+      ? clamp(this.to.offset - lastSlice.visStart, 0, lastSlice.visLen)
+      : lastSlice.visLen;
+    if (firstRow === lastRow && startOffset >= endOffset) {
+      const emptyRanges = new Map<DOMElement, { start: number; end: number }>();
+      selection.setRange(this.lastRange, emptyRanges);
+      return { range: this.lastRange, textRanges: emptyRanges };
+    }
+    const { range, textRanges } = layout.project(
+      { id: String(firstRow), offset: startOffset },
+      { id: String(lastRow), offset: endOffset },
+      order,
+    );
+    if (range) this.lastRange = range;
+    const committedRange = range ?? this.lastRange;
+    selection.setRange(committedRange, textRanges);
+    return { range: committedRange, textRanges };
   }
 }
 

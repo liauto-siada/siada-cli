@@ -459,8 +459,10 @@ def _get_recent_sessions(limit: int = 10) -> str:
     return "\n".join(lines)
 
 
-async def _search_memory_impl_v2(context, query: str, detail_level: str) -> str:
-    """Search, group session hits and summarize the results concurrently."""
+async def _search_memory_impl_v2(
+    context, query: str, detail_level: str, *, raise_on_unavailable: bool = False,
+) -> str:
+    """新版 search_memory 主实现：FTS → session 分组 → 并行 LLM 摘要。"""
     start = time.time()
     logger.info(f"[SearchMemory] START query={query!r} detail_level={detail_level}")
 
@@ -485,8 +487,12 @@ async def _search_memory_impl_v2(context, query: str, detail_level: str) -> str:
     try:
         memory_search = MemorySearch()
         if not memory_search.fts_available:
+            if raise_on_unavailable:
+                raise RuntimeError("Memory search is not available.")
             return "Memory search is not available. The memory database may not be initialized yet."
-        results = memory_search.search(query=query.strip(), limit=20)
+        results = memory_search.search(
+            query=query.strip(), limit=20, raise_on_error=raise_on_unavailable,
+        )
     finally:
         if memory_search is not None:
             memory_search.close()
@@ -512,6 +518,8 @@ async def _search_memory_impl_v2(context, query: str, detail_level: str) -> str:
         tasks.append((rel_path, truncated))
 
     if not tasks:
+        if raise_on_unavailable:
+            raise RuntimeError("Matched memory files could not be read.")
         return f"No results found for query: {query}"
 
     # Summarize sessions concurrently.

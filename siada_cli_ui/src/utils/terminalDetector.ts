@@ -13,6 +13,7 @@ export enum TerminalType {
   KITTY = 'Kitty',
   ALACRITTY = 'Alacritty',
   HYPER = 'Hyper',
+  ORCA = 'Orca',
   UNKNOWN = 'Unknown',
 }
 
@@ -24,6 +25,12 @@ export interface TerminalInfo {
   recommendation?: string;
 }
 
+/** A multiplexer may inherit Orca's environment while handling the PTY itself. */
+export function isOrcaTerminal(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.TERM_PROGRAM === TerminalType.ORCA &&
+    !env.TMUX && !env.STY && env.TERM !== 'dumb';
+}
+
 /**
  * Detect the current terminal emulator
  */
@@ -31,6 +38,10 @@ export function detectTerminal(): TerminalInfo {
   // Check TERM_PROGRAM environment variable (most reliable)
   const termProgram = process.env.TERM_PROGRAM;
   const termProgramVersion = process.env.TERM_PROGRAM_VERSION;
+
+  if (isOrcaTerminal()) {
+    return { type: TerminalType.ORCA, version: termProgramVersion, isStable: true };
+  }
   
   // iTerm2
   if (termProgram === 'iTerm.app') {
@@ -135,6 +146,7 @@ export function isSynchronizedOutputSupported(): boolean {
 
   // Terminals with known DEC 2026 support
   if (
+    isOrcaTerminal() ||
     termProgram === 'iTerm.app' ||
     termProgram === 'WezTerm' ||
     termProgram === 'WarpTerminal' ||

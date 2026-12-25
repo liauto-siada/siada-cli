@@ -1,21 +1,20 @@
 import pytest
-import litellm
+from siada.provider.local_tokenizer import count_messages, count_text
 from agents.models.chatcmpl_converter import Converter
 from agents.tool import FunctionTool
 
 
-class TestLiteLLMTokenCounterReal:
-    """Test real litellm token_counter functionality without mocks"""
+class TestLocalTokenCounter:
+    """Exercise the same local tokenizer used for request admission."""
     
-    def test_litellm_token_counter_with_text(self):
-        """Test litellm token_counter with text parameter"""
+    def test_count_text(self):
         # Arrange
         test_text = "Hello, world! This is a test message."
         model_name = "claude-4-sonnet"  # Use a real model name
         
         # Act
         try:
-            result = litellm.token_counter(model=model_name, text=test_text)
+            result = count_text(model_name, test_text)
             
             # Assert
             assert isinstance(result, int)
@@ -23,10 +22,9 @@ class TestLiteLLMTokenCounterReal:
             print(f"Text: '{test_text}' -> Tokens: {result}")
             
         except Exception as e:
-            pytest.fail(f"litellm.token_counter failed with text: {e}")
+            pytest.fail(f"count_text failed: {e}")
     
-    def test_litellm_token_counter_with_messages(self):
-        """Test litellm token_counter with messages parameter"""
+    def test_count_messages(self):
         # Arrange
         test_messages = [
             {"role": "user", "content": "Hello"},
@@ -36,7 +34,7 @@ class TestLiteLLMTokenCounterReal:
         
         # Act
         try:
-            result = litellm.token_counter(model=model_name, messages=test_messages)
+            result = count_messages(model_name, test_messages)
             
             # Assert
             assert isinstance(result, int)
@@ -44,10 +42,9 @@ class TestLiteLLMTokenCounterReal:
             print(f"Messages: {test_messages} -> Tokens: {result}")
             
         except Exception as e:
-            pytest.fail(f"litellm.token_counter failed with messages: {e}")
+            pytest.fail(f"count_messages failed: {e}")
     
-    def test_litellm_token_counter_different_models(self):
-        """Test litellm token_counter with different model names"""
+    def test_different_models(self):
         # Arrange
         test_text = "This is a test message for token counting."
         test_models = [
@@ -61,7 +58,7 @@ class TestLiteLLMTokenCounterReal:
         for model in test_models:
             try:
                 # Act
-                result = litellm.token_counter(model=model, text=test_text)
+                result = count_text(model, test_text)
                 
                 # Assert
                 assert isinstance(result, int)
@@ -77,15 +74,14 @@ class TestLiteLLMTokenCounterReal:
         # At least one model should have worked
         assert len(results) > 0, "No models were able to count tokens"
     
-    def test_litellm_token_counter_empty_text(self):
-        """Test litellm token_counter with empty text"""
+    def test_empty_text(self):
         # Arrange
         test_text = ""
         model_name = "claude-4-sonnet"
         
         # Act
         try:
-            result = litellm.token_counter(model=model_name, text=test_text)
+            result = count_text(model_name, test_text)
             
             # Assert
             assert isinstance(result, int)
@@ -93,10 +89,9 @@ class TestLiteLLMTokenCounterReal:
             print(f"Empty text -> Tokens: {result}")
             
         except Exception as e:
-            pytest.fail(f"litellm.token_counter failed with empty text: {e}")
+            pytest.fail(f"count_text failed with empty text: {e}")
     
-    def test_litellm_token_counter_long_text(self):
-        """Test litellm token_counter with longer text"""
+    def test_long_text(self):
         # Arrange
         test_text = """
         This is a longer test message to see how litellm handles token counting
@@ -108,7 +103,7 @@ class TestLiteLLMTokenCounterReal:
         
         # Act
         try:
-            result = litellm.token_counter(model=model_name, text=test_text)
+            result = count_text(model_name, test_text)
             
             # Assert
             assert isinstance(result, int)
@@ -116,10 +111,9 @@ class TestLiteLLMTokenCounterReal:
             print(f"Long text ({len(test_text)} chars) -> Tokens: {result}")
             
         except Exception as e:
-            pytest.fail(f"litellm.token_counter failed with long text: {e}")
+            pytest.fail(f"count_text failed with long text: {e}")
     
-    def test_litellm_token_counter_with_converter_items(self):
-        """Test litellm token_counter with Converter.items_to_messages"""
+    def test_count_converted_items(self):
         # Arrange
         from siada.agent_hub.context_filter.utils import compute_message_signature
         
@@ -135,7 +129,7 @@ class TestLiteLLMTokenCounterReal:
         try:
             # Convert items to messages format
             messages = Converter.items_to_messages(test_items)
-            result = litellm.token_counter(model=model_name, messages=messages)
+            result = count_messages(model_name, messages)
             
             # Assert
             assert isinstance(result, int)
@@ -150,9 +144,9 @@ class TestLiteLLMTokenCounterReal:
                 assert len(signature) == 32  # MD5 hash length
                 
         except Exception as e:
-            pytest.fail(f"litellm.token_counter failed with converted items: {e}")
+            pytest.fail(f"count_messages failed with converted items: {e}")
     
-    def test_litellm_token_counter_comparison_text_vs_messages(self):
+    def test_text_vs_messages(self):
         """Compare token counts between text and messages format"""
         # Arrange
         content = "Hello, how are you doing today?"
@@ -160,11 +154,11 @@ class TestLiteLLMTokenCounterReal:
         
         # Test with text format
         try:
-            text_tokens = litellm.token_counter(model=model_name, text=content)
+            text_tokens = count_text(model_name, content)
             
             # Test with messages format
             messages = [{"role": "user", "content": content}]
-            message_tokens = litellm.token_counter(model=model_name, messages=messages)
+            message_tokens = count_messages(model_name, messages)
             
             print(f"Text format: '{content}' -> {text_tokens} tokens")
             print(f"Messages format: {messages} -> {message_tokens} tokens")
@@ -181,7 +175,7 @@ class TestLiteLLMTokenCounterReal:
 class TestPreserveParamsAffectTokenCount:
     """
     Verify that Converter.items_to_messages produces different messages
-    (and therefore different litellm token counts) when
+    (and therefore different local token counts) when
     preserve_thinking_blocks / preserve_tool_output_all_content vary.
     """
 
@@ -316,8 +310,8 @@ class TestPreserveParamsAffectTokenCount:
             preserve_tool_output_all_content=True,
         )
 
-        tokens_with = litellm.token_counter(model=model, messages=msgs_with)
-        tokens_without = litellm.token_counter(model=model, messages=msgs_without)
+        tokens_with = count_messages(model, msgs_with)
+        tokens_without = count_messages(model, msgs_without)
 
         print(f"\nTokens WITH thinking blocks:    {tokens_with}")
         print(f"Tokens WITHOUT thinking blocks: {tokens_without}")
@@ -330,11 +324,7 @@ class TestPreserveParamsAffectTokenCount:
 
     # -- test: preserve_tool_output_all_content --------------------------------
 
-    def test_tool_output_content_affects_converted_messages(self):
-        """
-        With preserve_tool_output_all_content=True, tool messages should
-        contain image content; with False, only text is kept.
-        """
+    def test_tool_output_image_is_preserved_for_counting(self):
         items = self._build_items_with_image_tool_output()
         model = "claude-4-sonnet"
 
@@ -344,24 +334,9 @@ class TestPreserveParamsAffectTokenCount:
             preserve_thinking_blocks=False,
             preserve_tool_output_all_content=True,
         )
-        msgs_without = Converter.items_to_messages(
-            items=items,
-            model=model,
-            preserve_thinking_blocks=False,
-            preserve_tool_output_all_content=False,
-        )
-
-        print("\n=== Messages WITH preserve_tool_output_all_content ===")
-        for i, m in enumerate(msgs_with):
-            print(f"  [{i}] {m}")
-
-        print("\n=== Messages WITHOUT preserve_tool_output_all_content ===")
-        for i, m in enumerate(msgs_without):
-            print(f"  [{i}] {m}")
-
-        assert msgs_with != msgs_without, (
-            "Expected different messages when preserve_tool_output_all_content differs"
-        )
+        text, image = msgs_with[-1]["content"]
+        assert text["text"] == items[-1]["output"][0]["text"]
+        assert image["image_url"]["url"] == items[-1]["output"][1]["image_url"]
 
     def test_tool_output_content_affects_token_count(self):
         """
@@ -376,15 +351,16 @@ class TestPreserveParamsAffectTokenCount:
             preserve_thinking_blocks=False,
             preserve_tool_output_all_content=True,
         )
+        items[-1]["output"] = [items[-1]["output"][0]]
         msgs_without = Converter.items_to_messages(
             items=items,
             model=model,
             preserve_thinking_blocks=False,
-            preserve_tool_output_all_content=False,
+            preserve_tool_output_all_content=True,
         )
 
-        tokens_with = litellm.token_counter(model=model, messages=msgs_with)
-        tokens_without = litellm.token_counter(model=model, messages=msgs_without)
+        tokens_with = count_messages(model, msgs_with)
+        tokens_without = count_messages(model, msgs_without)
 
         print(f"\nTokens WITH all tool content:    {tokens_with}")
         print(f"Tokens WITHOUT all tool content: {tokens_without}")
@@ -471,7 +447,7 @@ class TestPreserveParamsAffectTokenCount:
                 preserve_thinking_blocks=thinking,
                 preserve_tool_output_all_content=tool_all,
             )
-            tokens = litellm.token_counter(model=model, messages=msgs)
+            tokens = count_messages(model, msgs)
             key = (thinking, tool_all)
             results[key] = tokens
             print(
@@ -771,10 +747,7 @@ class TestToolsAffectTokenCount:
         assert "parameters" in result[0]["function"]
         print(f"\nConverted tool param: {result[0]}")
 
-    def test_litellm_token_counter_tools_param(self):
-        """
-        Directly verify litellm.token_counter accepts tools and counts them.
-        """
+    def test_count_messages_includes_tools(self):
         model = "claude-4-sonnet"
         messages = [{"role": "user", "content": "Hello"}]
 
@@ -795,8 +768,8 @@ class TestToolsAffectTokenCount:
             }
         ]
 
-        tokens_no_tools = litellm.token_counter(model=model, messages=messages)
-        tokens_with_tools = litellm.token_counter(
+        tokens_no_tools = count_messages(model, messages)
+        tokens_with_tools = count_messages(
             model=model, messages=messages, tools=tools,
         )
 

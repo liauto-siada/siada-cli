@@ -25,6 +25,12 @@ interface RenderInlineProps {
   defaultColor?: string;
 }
 
+function renderProseText(text: string): string {
+  // Circled digits can occupy different numbers of cells in Ink and the terminal.
+  // Use ASCII for these labels so wrapping cannot put adjacent text off-screen.
+  return decodeHtmlEntities(text).replace(/[⓪①-⑳]/gu, digit => `(${digit.normalize('NFKC')})`);
+}
+
 const RenderInlineInternal: React.FC<RenderInlineProps> = ({
   text,
   defaultColor,
@@ -35,7 +41,7 @@ const RenderInlineInternal: React.FC<RenderInlineProps> = ({
   // Early return for plain text without markdown or URLs
   // But still apply smart highlighting for paths and commands
   if (!/[*_~`<[https?:]/.test(text)) {
-    return <HighlightedText text={decodeHtmlEntities(text)} defaultColor={baseColor} enableCodeHighlight={false} />;
+    return <HighlightedText text={renderProseText(text)} defaultColor={baseColor} enableCodeHighlight={false} />;
   }
 
   const nodes: React.ReactNode[] = [];
@@ -51,7 +57,7 @@ const RenderInlineInternal: React.FC<RenderInlineProps> = ({
       nodes.push(
         <HighlightedText 
           key={`t-${lastIndex}`} 
-          text={decodeHtmlEntities(plainText)}
+          text={renderProseText(plainText)}
           enableCodeHighlight={false}
           defaultColor={baseColor}
         />
@@ -70,7 +76,7 @@ const RenderInlineInternal: React.FC<RenderInlineProps> = ({
       ) {
         renderedNode = (
           <Text key={key} bold color={baseColor}>
-            {decodeHtmlEntities(fullMatch.slice(BOLD_MARKER_LENGTH, -BOLD_MARKER_LENGTH))}
+            {renderProseText(fullMatch.slice(BOLD_MARKER_LENGTH, -BOLD_MARKER_LENGTH))}
           </Text>
         );
       } else if (
@@ -88,7 +94,7 @@ const RenderInlineInternal: React.FC<RenderInlineProps> = ({
       ) {
         renderedNode = (
           <Text key={key} italic color={baseColor}>
-            {decodeHtmlEntities(fullMatch.slice(ITALIC_MARKER_LENGTH, -ITALIC_MARKER_LENGTH))}
+            {renderProseText(fullMatch.slice(ITALIC_MARKER_LENGTH, -ITALIC_MARKER_LENGTH))}
           </Text>
         );
       } else if (
@@ -98,7 +104,7 @@ const RenderInlineInternal: React.FC<RenderInlineProps> = ({
       ) {
         renderedNode = (
           <Text key={key} strikethrough color={baseColor}>
-            {decodeHtmlEntities(fullMatch.slice(
+            {renderProseText(fullMatch.slice(
               STRIKETHROUGH_MARKER_LENGTH,
               -STRIKETHROUGH_MARKER_LENGTH,
             ))}
@@ -128,7 +134,7 @@ const RenderInlineInternal: React.FC<RenderInlineProps> = ({
           const url = linkMatch[2];
           renderedNode = (
             <Text key={key} color={baseColor}>
-              {decodeHtmlEntities(linkText)}
+              {renderProseText(linkText)}
               <Text color={theme.text.link}> ({decodeHtmlEntities(url)})</Text>
             </Text>
           );
@@ -141,7 +147,7 @@ const RenderInlineInternal: React.FC<RenderInlineProps> = ({
       ) {
         renderedNode = (
           <Text key={key} underline color={baseColor}>
-            {decodeHtmlEntities(fullMatch.slice(
+            {renderProseText(fullMatch.slice(
               UNDERLINE_TAG_START_LENGTH,
               -UNDERLINE_TAG_END_LENGTH,
             ))}
@@ -163,7 +169,7 @@ const RenderInlineInternal: React.FC<RenderInlineProps> = ({
     nodes.push(
       renderedNode ?? (
         <Text key={key} color={baseColor}>
-          {decodeHtmlEntities(fullMatch)}
+          {renderProseText(fullMatch)}
         </Text>
       ),
     );
@@ -176,7 +182,7 @@ const RenderInlineInternal: React.FC<RenderInlineProps> = ({
     nodes.push(
       <HighlightedText 
         key={`t-${lastIndex}`} 
-        text={decodeHtmlEntities(remainingText)}
+        text={renderProseText(remainingText)}
         enableCodeHighlight={false}
         defaultColor={baseColor}
       />

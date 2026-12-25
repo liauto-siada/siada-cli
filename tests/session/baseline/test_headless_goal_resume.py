@@ -41,7 +41,6 @@ def test_resumed_goal_verification_failure_exits_nonzero(baseline, monkeypatch, 
     monkeypatch.setattr(siadahub, "_try_restore_session", restore)
     monkeypatch.setattr(siadahub, "_apply_login", lambda *args: None)
     monkeypatch.setattr(siadahub, "_ensure_agents_ready", lambda: None)
-    monkeypatch.setattr(siadahub, "_ensure_litellm_ready", lambda: None)
     # The post-run quota lookup is unrelated to Goal resume and must stay offline.
     monkeypatch.setattr(SiadaRunner, "find_session_context", lambda _: context)
     monkeypatch.setattr(ConversationTurn, "execute", execute)

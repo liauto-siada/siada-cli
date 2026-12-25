@@ -2,6 +2,7 @@ import os
 import platform
 import re
 import uuid
+from time import perf_counter
 from typing import Optional
 
 from agents import function_tool, RunContextWrapper
@@ -13,6 +14,8 @@ from siada.tools.coder.observation.observation import FunctionCallResult
 from siada.tools.coder.run_cmd import (
     DEFAULT_TIMEOUT_S,
     MAX_TIMEOUT_S,
+    _command_content,
+    _command_start,
     _truncate_tool_output_if_needed,
 )
 from siada.tools.resolve_cwd import resolve_cwd
@@ -65,7 +68,8 @@ Args:
 class RunPowerShellResult(FunctionCallResult):
     """Output of a PowerShell command execution."""
 
-    def __init__(self, command: str, output: str, code: int, cwd: str = None):
+    def __init__(self, command: str, output: str, code: int, cwd: str = None, *, started: float | None = None):
+        self.elapsed = perf_counter() - started if started is not None else None
         self.command = command
         self.output = output
         self.code = code if code is not None else 1
@@ -77,7 +81,7 @@ class RunPowerShellResult(FunctionCallResult):
     def content(self) -> str:
         if self._content_cache is not None:
             return self._content_cache
-        raw_content = str((self.code, self.output))
+        raw_content = _command_content(self.code, self.output, self.elapsed)
         self._content_cache = _truncate_tool_output_if_needed(
             content=raw_content,
             call_id=self.call_id,
@@ -130,13 +134,14 @@ def _run_powershell_impl_tool(
     effective_timeout = (
         min(int(timeout), MAX_TIMEOUT_S) if timeout and timeout > 0 else DEFAULT_TIMEOUT_S
     )
+    started = _command_start(context)
     code, output = run_powershell_impl(
         command=command,
         verbose=True,
         cwd=effective_cwd,
         timeout=effective_timeout,
     )
-    return RunPowerShellResult(command=command, output=output, code=code, cwd=effective_cwd)
+    return RunPowerShellResult(command=command, output=output, code=code, cwd=effective_cwd, started=started)
 
 
 @function_tool(

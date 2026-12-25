@@ -10,6 +10,12 @@ logger = logging.getLogger("siada.tool_call_format")
 from partial_json_parser import loads, MalformedJSON, ensure_json
 
 
+def format_curr_time(output: object = None) -> str:
+    if isinstance(output, str) and output.strip():
+        return f"curr_time · {output.strip()}"
+    return "curr_time"
+
+
 class DefaultFormatter(ToolCallFormatter):
 
 

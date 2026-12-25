@@ -64,7 +64,8 @@ export function DemoWorkStatus({ goalState, tasks, agents, width, rows, onTask, 
     return () => onHoverTipChange?.(null);
   }, [active, hovered, expanded, onHoverTipChange, uiLanguage]);
   const goal = goalState?.goal;
-  const sections = [goal ? 'goal' : '', tasks.length ? 'tasks' : '', agents.length ? 'agents' : ''].filter(Boolean);
+  const hasGoalHistory = Boolean(goalState?.results?.length);
+  const sections = [goal || hasGoalHistory ? 'goal' : '', tasks.length ? 'tasks' : '', agents.length ? 'agents' : ''].filter(Boolean);
   const done = tasks.filter(task => task.status === 'completed').length;
   const todoRange = getTodoVisibleRange(tasks, taskFocused ? taskIndex : -1);
   const running = agents.filter(agent => agent.status === 'running').length;
@@ -176,10 +177,14 @@ export function DemoWorkStatus({ goalState, tasks, agents, width, rows, onTask, 
       idleColor={enabled ? undefined : colors.content.tertiary} />
   </Box>;
   return <Box width={width} paddingRight={1} flexDirection="column">
-    {placement !== 'below' && (goal || goalNotice) && <Box height={1} flexShrink={0}
+    {placement !== 'below' && (goal || goalNotice || hasGoalHistory) && <Box height={1} flexShrink={0}
       backgroundColor={focusedSection === 'goal' ? '#8aa8c8' : undefined}>
-      <GoalStatusBar goalState={goalState ?? null} width={width - 1} isCollapsed compact notice={goalNotice}
-        onLabelRef={goalLabelRef} hoverColor={hovered === 'goal' ? hoverTone : undefined} />
+      {goal || goalNotice
+        ? <GoalStatusBar goalState={goalState ?? null} width={width - 1} isCollapsed compact notice={goalNotice}
+            onLabelRef={goalLabelRef} hoverColor={hovered === 'goal' ? hoverTone : undefined} />
+        : <Box ref={goalLabelRef}><Text color={hovered === 'goal' ? hoverTone : colors.content.secondary}>
+            {t('目标验证历史', 'Goal verification history')}
+          </Text></Box>}
     </Box>}
     {placement !== 'below' && tasks.length > 0 && <Box height={1} flexShrink={0}
       backgroundColor={taskFocused ? '#8aa8c8' : undefined}>

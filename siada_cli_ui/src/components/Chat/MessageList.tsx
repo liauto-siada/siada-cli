@@ -575,6 +575,9 @@ export const MessageList: React.FC<MessageListProps> = React.memo(({ messages, h
             case 'sub_agent':
               parts.push(count === 1 ? 'Delegate 1 sub-agent task' : `Delegate ${count} sub-agent tasks`);
               break;
+            case 'curr_time':
+              parts.push(count === 1 ? 'Get current time' : `${count} time checks`);
+              break;
             case 'lark':
               parts.push(count === 1 ? '1 Lark notification' : `${count} Lark notifications`);
               break;

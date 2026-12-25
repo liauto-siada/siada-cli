@@ -79,7 +79,10 @@ async def test_effective_context_checkpoint_and_new_model_preserve_native_chain(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("strategy_type", [SummarizeWithHeaderCompaction, TurnPruneSummaryCompaction])
-async def test_effective_context_compacts_standard_items_and_replays_retained_signatures(baseline, monkeypatch, stream, strategy_type):
+@pytest.mark.parametrize("jsonl", [False, True], ids=["json", "jsonl"])
+async def test_effective_context_compacts_standard_items_and_replays_retained_signatures(
+    baseline, monkeypatch, stream, strategy_type, jsonl,
+):
     from siada.agent_hub.context_filter.api_message_transfer_filter import ApiMessageTransferFilter
 
     session = baseline.session()
@@ -103,6 +106,8 @@ async def test_effective_context_compacts_standard_items_and_replays_retained_si
         ])
     await store.add_items(history)
     await store.migrate_legacy_context(allow_history_only=True)
+    if jsonl:
+        store.migrate_to_jsonl_sync()
     strategy = strategy_type(recent_tokens=1)
     monkeypatch.setattr(strategy, "call_llm_to_compact", AsyncMock(return_value="<context>Continue the task.</context>"))
     compactions = []
@@ -110,6 +115,8 @@ async def test_effective_context_compacts_standard_items_and_replays_retained_si
     async def compact_once(_filter, **kwargs):
         if compactions:
             return kwargs["real_api_messages"]
+        if _filter._compaction_event is not None:
+            await _filter._compaction_event.start_async(type(strategy).__name__)
         result = await strategy.compact(kwargs["model_config"], kwargs["real_api_messages"])
         assert result.compacted
         compactions.append(copy.deepcopy(result.messages))
@@ -299,7 +306,8 @@ async def test_persisted_gemini_history_is_portable_on_responses_and_remains_nat
 
         (wire,) = responses_requests
         assert wire["model"] == sol_name and wire.get("stream", False) is stream
-        expected = [history[0]]
+        assert "instructions" not in wire
+        expected = [{"role": "developer", "content": "# Context"}, history[0]]
         if with_tool:
             saved_call, saved_result = history[2:4]
             expected.extend([

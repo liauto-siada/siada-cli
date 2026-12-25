@@ -15,7 +15,7 @@ On resume, ``ResumeService.restore_to_running_session`` must:
 
 ``SiadaRunner._prepare_context_for_run`` then drains that staged note into
 ``context.hook_pending_contexts`` exactly once, the same injection channel
-used for background ``run_subtask(async=True)`` completion notices, so it
+used for ``run_subtask`` completion notices, so it
 surfaces as a system message before the main agent's next real LLM call.
 """
 import tempfile

@@ -250,15 +250,15 @@ async def download_message_resource(
         return None
 
 
-async def _try_single_download(
+async def fetch_message_resource(
     lark_client,
     message_id: str,
     file_key: str,
     resource_type: str,
     *,
-    cache_dir: Optional[Path] = None,
-) -> Optional[DownloadedMedia]:
-    """Make one API call to download a resource.  Returns None on any failure."""
+    max_bytes: int | None = None,
+) -> tuple[bytes, str, str] | None:
+    """Fetch the original bytes, server filename and MIME type for a resource."""
     try:
         from lark_oapi.api.im.v1 import GetMessageResourceRequest
 
@@ -297,7 +297,7 @@ async def _try_single_download(
             logger.warning("No file object in response for resource key=%s", file_key)
             return None
 
-        raw_bytes: bytes = file_obj.read()
+        raw_bytes: bytes = file_obj.read() if max_bytes is None else file_obj.read(max_bytes + 1)
         if not raw_bytes:
             logger.warning("Empty content for resource key=%s", file_key)
             return None
@@ -313,7 +313,28 @@ async def _try_single_download(
                 content_type = ct.split(";")[0].strip()
         if content_type == "application/octet-stream" and file_name:
             content_type = _get_mime_for_filename(file_name)
+        return raw_bytes, file_name, content_type.lower()
 
+    except _UnsupportedResourceError:
+        raise
+    except Exception as e:
+        logger.warning(
+            "Error fetching media key=%s type=%s: %s",
+            file_key, resource_type, e, exc_info=True,
+        )
+        return None
+
+
+async def _try_single_download(
+    lark_client, message_id: str, file_key: str, resource_type: str, *,
+    cache_dir: Optional[Path] = None,
+) -> Optional[DownloadedMedia]:
+    """Download content into the Agent's temporary file or session cache."""
+    try:
+        resource = await fetch_message_resource(lark_client, message_id, file_key, resource_type)
+        if resource is None:
+            return None
+        raw_bytes, file_name, content_type = resource
         # Classify the content type
         is_image = content_type.startswith("image/")
         is_video = content_type.startswith("video/") or content_type.startswith("audio/")

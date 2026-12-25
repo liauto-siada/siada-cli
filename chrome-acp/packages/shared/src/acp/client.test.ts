@@ -563,7 +563,7 @@ describe("ACPClient Trace lifecycle integration", () => {
   });
 });
 
-describe("ACPClient file operation errors", () => {
+describe("ACPClient session history and file operations", () => {
   async function connected() {
     const { client } = newClient();
     const promise = client.connect();
@@ -574,11 +574,31 @@ describe("ACPClient file operation errors", () => {
     return { client, ws };
   }
 
+  test("lists the configured workspace before creating a chat and respects an explicit scope", async () => {
+    const { client, ws } = await connected();
+    const cwd = "~/code/project";
+    client.updateSettings({ ...settings, cwd });
+
+    const history = client.listSessions();
+    expect(ws.sent.at(-1)).toEqual({ type: "list_sessions", payload: { cwd } });
+    ws.message({ type: "session_list", payload: { sessions: [] } });
+    await history;
+
+    const explicit = client.listSessions({ cwd: "/other", cursor: "next" });
+    expect(ws.sent.at(-1)).toEqual({
+      type: "list_sessions", payload: { cwd: "/other", cursor: "next" },
+    });
+    ws.message({ type: "session_list", payload: { sessions: [] } });
+    await explicit;
+    client.disconnect();
+  });
+
   test("directory failure rejects immediately without reaching chat or session operations", async () => {
     const { client, ws } = await connected();
     const errors: string[] = [];
     client.setErrorHandler(message => errors.push(message));
     const sessions = client.listSessions();
+    expect(ws.sent.at(-1)).toEqual({ type: "list_sessions" });
     const listing = client.listDir("target/classes/db");
     const requestId = (ws.sent.at(-1)?.payload as { requestId: number }).requestId;
     ws.message({

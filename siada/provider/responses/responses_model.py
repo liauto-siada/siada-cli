@@ -33,6 +33,7 @@ from openai.types.responses.response_reasoning_item import Summary as ReasoningS
 from openai.types.responses.response_usage import InputTokensDetails
 
 from siada.foundation.logging import logger
+from siada.models.model_base_config import get_gpt_model_version
 from siada.provider.responses.cache_diagnostics import (
     log_response_diagnostics, request_diagnostics_scope,
 )
@@ -65,6 +66,9 @@ def is_responses_only_model(model_name: str | None) -> bool:
     gpt-6-codex, ...) speak the Responses API only. Providers use this to
     route between their Chat Completions path and ``ResponsesModel``.
     """
+    if (model_name == "codex-mini-latest" or (model_name or "").startswith(("openai/responses/", "responses/"))
+            or ((model_name or "").startswith("gpt-") and "codex" in model_name)):
+        return True
     version = _gpt_main_version(model_name)
     return version is not None and version >= 5
 
@@ -181,16 +185,29 @@ class ResponsesModel(Model):
         """Build OpenAI Responses API compatible request parameters."""
         converted = OpenAIResponsesConverter.convert_tools(tools, handoffs) if tools or handoffs else None
 
+        sanitized_input = sanitize_input_reasoning_items(input)
         request_params: dict[str, Any] = {
             "model": self.model,
-            "input": sanitize_input_reasoning_items(input),
+            "input": sanitized_input,
         }
 
         if system_instructions:
-            request_params["instructions"] = system_instructions
+            version = get_gpt_model_version(self.model)
+            if not conversation_id and version is not None and version >= (6, 2):
+                # GPT-6.2 and later render top-level instructions after the
+                # cacheable prefix. Prepend the developer message only to the wire body.
+                if isinstance(sanitized_input, str):
+                    sanitized_input = [{"role": "user", "content": sanitized_input}]
+                request_params["input"] = [
+                    {"role": "developer", "content": system_instructions},
+                    *sanitized_input,
+                ]
+            else:
+                # Server-managed conversations persist submitted input items.
+                request_params["instructions"] = system_instructions
 
         if converted:
-            request_params["tools"] = sanitize_responses_tools_for_openai(converted.tools)
+            request_params["tools"] = sanitize_responses_tools_for_openai(converted.tools, tools)
 
         # Ask for the opaque encrypted reasoning tokens.  They are what carries
         # the model's reasoning state across turns, and

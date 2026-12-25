@@ -1,7 +1,7 @@
 """
 Repeated Tool Call Reminder Processor (shared by GLM and DeepSeek)
 
-Event-triggered — not periodic — reminder for the main coding agent on the
+Event-triggered — not periodic — reminder for main and notebook page coding agents on the
 GLM-5.2-and-later and DeepSeek families. Consecutive model turns in the current
 human turn each making exactly one completed call to the same tool with
 equivalent (normalized) arguments earn escalating hidden ``role=user``
@@ -65,8 +65,8 @@ _MAX_STREAK_CALLS = REPEAT_THRESHOLDS[-1] + 1
 # Checkpoint provenance is inspected separately without parsing old arguments.
 _MAX_SCANNED_ITEMS = 400
 
-# Only the main coding agent (the ``name`` CodeGenAgent registers with).
-_MAIN_AGENT_NAMES = {"CodeGenAgent"}
+# Explicit coding entry points; unrelated agents and sub-agents remain excluded.
+_CODING_AGENT_NAMES = {"CodeGenAgent", "JournalInteractiveCode"}
 
 _TOOL_OUTPUT_TYPES = {
     "function_call_output",
@@ -317,7 +317,7 @@ class RepeatedToolReminderProcessor(AgentHooks):
             if hasattr(siada_context, "pending_repeated_tool_reminder_items"):
                 siada_context.pending_repeated_tool_reminder_items = []
 
-            if getattr(agent, "name", None) not in _MAIN_AGENT_NAMES:
+            if getattr(agent, "name", None) not in _CODING_AGENT_NAMES:
                 return
             if getattr(siada_context, "is_subagent", False):
                 return

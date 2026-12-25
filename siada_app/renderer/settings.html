@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Siada 设置</title>
+  <link rel="stylesheet" href="assets/siada-theme.css">
+  <link rel="stylesheet" href="settings.css">
+  <link rel="stylesheet" href="assets/scrollbars.css">
+  <script type="module" src="settings.js"></script>
+</head>
+<body>
+  <header class="settings-header">
+    <h1>设置</h1>
+  </header>
+  <div class="settings-body">
+    <nav aria-label="设置分类" id="settings-navigation" hidden></nav>
+    <main>
+      <form id="settings-form" novalidate>
+        <fieldset id="settings-fields"></fieldset>
+      </form>
+    </main>
+  </div>
+  <footer>
+    <p id="settings-status" role="status" aria-live="polite"></p>
+    <button type="button" id="settings-retry" hidden>重新读取</button>
+    <button type="button" id="settings-reset" hidden disabled>撤销修改</button>
+    <button type="submit" id="settings-save" form="settings-form" hidden disabled>保存设置</button>
+  </footer>
+</body>
+</html>

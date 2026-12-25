@@ -21,7 +21,7 @@ from .utils import calculate_tokens, compute_message_signature
 
 
 # Bump when local input projection or reasoning replay semantics change.
-_REQUEST_TOKEN_DOMAIN_VERSION = 2
+_REQUEST_TOKEN_DOMAIN_VERSION = 3
 _SIGNATURE_COMPONENTS = frozenset({
     "domain", "instructions", "tools", "output", "instructions_core",
     "instructions_skills", "instructions_agents", "instructions_memory",
@@ -93,13 +93,14 @@ def request_token_model_name(context: Any, agent: Any) -> str:
 
 def request_token_signature(
     context: Any, agent: Any, instructions: str | None, *, components: dict[str, str] | None = None,
+    resolved_tools: list | None = None,
 ) -> str | None:
-    """Sign counting semantics/instructions/wire schemas, excluding deferred MCP."""
+    """Sign counting semantics/instructions/wire schemas, including resolved MCP when supplied."""
     runtime = getattr(context, "runtime_session", None)
     if components is not None:
         components.clear()
 
-    if getattr(agent, "mcp_servers", None):
+    if resolved_tools is None and getattr(agent, "mcp_servers", None):
         # MCP discovery is intentionally deferred. Sign/count only agent.tools;
         # this signature cannot detect changes in server-provided schemas.
         logger.info(

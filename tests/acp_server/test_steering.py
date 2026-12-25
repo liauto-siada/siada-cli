@@ -107,7 +107,7 @@ async def test_injection_is_session_scoped_and_storage_failure_retains_input():
 async def test_runtime_handles_steering_received_during_final_response():
     runner = SiadaTurnRunner()
     entered, finish = asyncio.Event(), asyncio.Event()
-    prompts, saved = [], []
+    prompts, saved, turns = [], [], []
     context = SimpleNamespace(session=SimpleNamespace(session_id="test"))
 
     async def stream(session_id, prompt):
@@ -124,7 +124,8 @@ async def test_runtime_handles_steering_received_during_final_response():
         yield update_agent_message_text("answer")
 
     # Simulate a final response that already crossed its request boundary.
-    async def first_stream(session_id, prompt):
+    async def first_stream(session_id, prompt, throughput_turn):
+        turns.append(throughput_turn)
         if prompt:
             prompts.append(prompt)
             entered.set()
@@ -145,7 +146,10 @@ async def test_runtime_handles_steering_received_during_final_response():
     finish.set()
     assert len(await task) == 2
     assert prompts == ["start", ""]
+    assert turns[0] is turns[1]
     assert saved == [{"role": "user", "content": "<user_input>late correction</user_input>"}]
     assert current_steering.get() is None
     with pytest.raises(RuntimeError, match="No active"):
         runner.steer("test", "too late")
+    assert len(await collect()) == 1
+    assert turns[2] is not turns[0]

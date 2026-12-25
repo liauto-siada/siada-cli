@@ -60,7 +60,7 @@ class MCPConfigLoader:
                 config_files = cls._find_config_files()
                 if not config_files:
                     logger.debug("MCP config file not found in any location, using default configuration")
-                    return MCPConfig(enabled=False)
+                    return MCPConfig(enabled=False, source_missing=True)
                 
                 # Load and merge configurations
                 merged_config = cls._load_and_merge_configs(config_files)

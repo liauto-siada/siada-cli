@@ -38,10 +38,11 @@ export function ManagedAgentBar({ current, agents, width, onRetry, onSelect, onB
   const controlsAvailable = !connectionStatus || connectionStatus === 'connected';
   const pending = current.status === 'running' && current.nextModel && current.nextModel !== current.model
     ? ` → ${current.nextModel}` : '';
+  const pendingCount = current.pendingCount ?? current.pending?.length ?? 0;
   const state = width >= 60
     ? !controlsAvailable
       ? connectionStatus === 'connecting' ? t('正在连接', 'Connecting') : t('连接未确认', 'Unconfirmed')
-      : `${agentStatusSymbol(current.status)} ${current.status}${width >= 80 ? ` ${current.model ?? ''}${pending}` : ''}${current.pending?.length ? ` +${current.pending.length}` : ''}`
+      : `${agentStatusSymbol(current.status)} ${current.status}${width >= 80 ? ` ${current.model ?? ''}${pending}` : ''}${pendingCount ? ` +${pendingCount}` : ''}`
     : '';
   const stateWidth = Math.min(Math.floor(inner / 2), stringWidth(state));
   const pathWidth = Math.max(1, inner - stateWidth - Number(stateWidth > 0));

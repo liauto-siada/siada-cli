@@ -8,13 +8,25 @@ Used for process-to-process communication (e.g., with siada-cli-ui).
 import sys
 import asyncio
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from concurrent.futures import Future
+from threading import get_ident
 from typing import Optional
 from siada.io.acp.message_builder import ACPMessage
 from .base import ACPTransport, ConnectionError, SendError, ReceiveError
 from siada.foundation.logging import logger
 from siada.foundation.log_context import log_fields
 from .ordered_writer import OrderedWriter
+
+
+_StreamFrame = tuple[bytes, Future[None]]
+_stream_output: ContextVar[
+    tuple["StdioTransport", int, asyncio.Task | None, list[_StreamFrame]] | None
+] = ContextVar(
+    "stdio_stream_output", default=None,
+)
 
 
 class StdioTransport(ACPTransport):
@@ -130,10 +142,40 @@ class StdioTransport(ACPTransport):
     
     def send_sync(self, message: ACPMessage) -> None:
         """Wait for delivery from a synchronous caller outside the event loop."""
-        self.enqueue(message, coalesce=False).result()
+        self._enqueue(message, coalesce=False, capture_stream_output=False).result()
 
     def enqueue(self, message: ACPMessage, *, coalesce: bool = True) -> Future[None]:
         """Queue a notification without waiting for stdout capacity."""
+        return self._enqueue(message, coalesce=coalesce, capture_stream_output=True)
+
+    @contextmanager
+    def capture_stream_output(self) -> Iterator[list[_StreamFrame]]:
+        """Collect the reliable frames produced while rendering one stream event."""
+        frames: list[_StreamFrame] = []
+        token = _stream_output.set((self, get_ident(), asyncio.current_task(), frames))
+        try:
+            yield frames
+        except BaseException:
+            for _, delivery in frames:
+                delivery.cancel()
+            raise
+        finally:
+            _stream_output.reset(token)
+
+    async def flush_stream_output(self, frames: list[_StreamFrame]) -> None:
+        """Admit the rendered frames in order before reading the next event."""
+        index = 0
+        try:
+            for data, delivery in frames:
+                await self._output.submit_wait(data, done=delivery)
+                index += 1
+        finally:
+            for _, delivery in frames[index:]:
+                delivery.cancel()
+
+    def _enqueue(
+        self, message: ACPMessage, *, coalesce: bool, capture_stream_output: bool,
+    ) -> Future[None]:
         try:
             # Convert message to JSON
             payload = dict(message.to_dict())
@@ -156,16 +198,25 @@ class StdioTransport(ACPTransport):
                 entry = params.get("entry") or {}
                 if entry.get("id") and entry.get("isComplete") is False:
                     key = (message.method, params.get("rootId"), params.get("agentId", params.get("id")), entry["id"])
-            return self._output.submit(
-                data, key=key, priority=message.method == "context/agentResponse",
-            )
+            priority = message.method == "context/agentResponse"
+            if capture_stream_output and key is None and not priority:
+                capture = _stream_output.get()
+                if capture is not None:
+                    transport, owner_thread, owner_task, frames = capture
+                    if transport is self and owner_thread == get_ident() and owner_task is asyncio.current_task():
+                        delivery: Future[None] = Future()
+                        frames.append((data, delivery))
+                        return delivery
+            return self._output.submit(data, key=key, priority=priority)
 
         except Exception as e:
             raise SendError(f"Failed to send message: {e}") from e
     
     async def send(self, message: ACPMessage) -> None:
         """Await ordered delivery without blocking the event loop."""
-        delivery = asyncio.wrap_future(self.enqueue(message, coalesce=False))
+        delivery = asyncio.wrap_future(
+            self._enqueue(message, coalesce=False, capture_stream_output=False),
+        )
         # Cancellation relinquishes the wait, not an already admitted frame.
         delivery.add_done_callback(lambda done: None if done.cancelled() else done.exception())
         await asyncio.shield(delivery)

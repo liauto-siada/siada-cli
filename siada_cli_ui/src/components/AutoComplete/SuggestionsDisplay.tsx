@@ -8,9 +8,9 @@ import { PANEL_TIPS } from '../../constants/tips.js';
 import { t, useUiLanguage } from '../../i18n/index.js';
 import { slashCommandService } from '../../services/slashCommandService.js';
 import { Box, Text } from '@jrichman/ink';
-import type { Suggestion } from '../../types/autocomplete.js';
+import { CompletionMode, CommandKind, type Suggestion } from '../../types/autocomplete.js';
+import type { HashSessionScope } from '../../hooks/useHashCompletion.js';
 import { getIcons } from '../../constants/icons.js';
-import { CommandKind } from '../../types/autocomplete.js';
 import { githubTheme } from '../Input/theme.js';
 
 export interface SuggestionsDisplayProps {
@@ -37,6 +37,12 @@ export interface SuggestionsDisplayProps {
   
   /** Expanded suggestion index (for long suggestions) */
   expandedIndex?: number;
+
+  /** Active completion mode */
+  mode?: CompletionMode;
+
+  /** Active scope when mode is HASH */
+  hashScope?: HashSessionScope;
 }
 
 const MAX_LABEL_LENGTH = 90;
@@ -138,10 +144,15 @@ export const SuggestionsDisplay: React.FC<SuggestionsDisplayProps> = ({
   width,
   scrollOffset = 0,
   dualColumnLayout = false,
-  expandedIndex = -1
+  expandedIndex = -1,
+  mode,
+  hashScope,
 }) => {
   useUiLanguage();
   const icons = getIcons();
+  const isHashMode = mode === CompletionMode.HASH;
+  const scopeLabel = hashScope === 'all' ? t('所有项目', 'All Projects') : t('当前项目', 'Current Project');
+  const toggleHint = hashScope === 'all' ? t('Ctrl+A 仅当前项目', 'Ctrl+A current only') : t('Ctrl+A 所有项目', 'Ctrl+A all projects');
   
   // Loading state
   if (isLoading) {
@@ -162,13 +173,38 @@ export const SuggestionsDisplay: React.FC<SuggestionsDisplayProps> = ({
 
   // No suggestions
   if (suggestions.length === 0) {
-    return null;
+    if (!isHashMode) {
+      return null;
+    }
+    return (
+      <Box flexDirection="column" paddingX={1} paddingY={0} width={width}>
+        <Text color="cyan" dimColor={githubTheme.textSettings.useDimColor}>
+          {`${t('引用会话', 'Reference Session')} (${scopeLabel})`}
+        </Text>
+        <Text color="gray">
+          {hashScope === 'all'
+            ? t('未找到匹配的会话', 'No matching sessions found')
+            : t('当前项目暂无其他会话，按 Ctrl+A 查看所有项目', 'No other sessions in this workspace · press Ctrl+A for all projects')}
+        </Text>
+      </Box>
+    );
   }
 
   // Calculate visible range with scrolling window
   const totalSuggestions = suggestions.length;
-  const start = Math.max(0, Math.min(scrollOffset, totalSuggestions - maxHeight));
-  const end = Math.min(totalSuggestions, start + maxHeight);
+  let start = Math.max(0, Math.min(scrollOffset, totalSuggestions - maxHeight));
+  let end = Math.min(totalSuggestions, start + maxHeight);
+  if (mode === CompletionMode.AT) {
+    // Group headings use terminal rows as well. Keep the current option visible
+    // without growing the picker beyond its existing height.
+    const headingCount = (from: number, to: number) => suggestions.slice(from, to).filter(
+      (row, index) => row.group && (index === 0 || row.group !== suggestions[from + index - 1]?.group),
+    ).length;
+    while (end - start > 1 && end - start + headingCount(start, end) > maxHeight) {
+      if (end - 1 <= activeIndex) start += 1;
+      else end -= 1;
+    }
+  }
   const visibleSuggestions = suggestions.slice(start, end);
   
   const hasMoreAbove = start > 0;
@@ -188,7 +224,7 @@ export const SuggestionsDisplay: React.FC<SuggestionsDisplayProps> = ({
       {/* Header with position counter */}
       <Box marginBottom={0} justifyContent='space-between'>
         <Text color="cyan" dimColor={githubTheme.textSettings.useDimColor}>
-        {t('补全建议', 'Suggestions')}
+        {isHashMode ? `${t('引用会话', 'Reference Session')} (${scopeLabel})` : t('补全建议', 'Suggestions')}
         </Text>
         <Text color="cyan" dimColor={githubTheme.textSettings.useDimColor}>
           {hasMoreAbove && ' ▲ '}
@@ -220,7 +256,11 @@ export const SuggestionsDisplay: React.FC<SuggestionsDisplayProps> = ({
         const showMcpBadge = isMcpCommand || isMcpResource;
         
         return (
-          <Box key={globalIndex} flexDirection="row" marginY={0}>
+          <Box key={globalIndex} flexDirection="column">
+          {suggestion.group && (visibleIndex === 0 || suggestion.group !== suggestions[globalIndex - 1]?.group) && (
+            <Text color="gray" wrap="truncate">{suggestion.group}</Text>
+          )}
+          <Box flexDirection="row" marginY={0}>
             {/* Selection indicator */}
             <Text color={isActive ? 'cyan' : 'gray'}>
               {isActive ? `${icons.arrowRight} ` : '  '}
@@ -289,13 +329,14 @@ export const SuggestionsDisplay: React.FC<SuggestionsDisplayProps> = ({
               </Text>
             )}
           </Box>
+          </Box>
         );
       })}
 
       {/* Navigation hint */}
       <Box marginTop={0}>
         <Text color="gray">
-          {PANEL_TIPS.completion}
+          {isHashMode ? `${PANEL_TIPS.completion} · ${toggleHint}` : PANEL_TIPS.completion}
         </Text>
       </Box>
     </Box>

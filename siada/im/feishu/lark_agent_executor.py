@@ -677,10 +677,15 @@ class LarkAgentExecutor:
                 outbound_mentions.append(sender_target)
 
             verbose = ctrl._verbose_config.is_verbose(msg.chat_id, msg.chat_type)
-            await ctrl._stream_consumer.consume_stream(
-                result, msg.request_id, msg.chat_id, workspace,
-                mention_targets=outbound_mentions or None,
-                verbose=verbose,
+            from siada.services.agent_turn_runner import AgentTurnRunner
+
+            await AgentTurnRunner.consume(
+                result,
+                lambda stream: ctrl._stream_consumer.consume_stream(
+                    stream, msg.request_id, msg.chat_id, workspace,
+                    mention_targets=outbound_mentions or None,
+                    verbose=verbose,
+                ),
             )
 
             elapsed_ms = int((time.time() - start_time) * 1000)

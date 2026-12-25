@@ -1,5 +1,5 @@
 """
-Unit tests for the fork / async_mode additions to run_subtask.
+Unit tests for fork and background sub-agent launches.
 
 Covers:
 1. ``_build_fork_materials`` correctly reads tools / system prompt / effective
@@ -9,22 +9,26 @@ Covers:
     effective messages.
 3. The ``run_subtask`` tool function's recursion guard rejects execution
    when ``CodeAgentContext.is_subagent`` is True.
-4. The ``run_subtask`` tool function's ``async_mode`` path schedules a
+4. The ``run_subtask`` tool function schedules a
    background task via ``register_background_subtask`` and returns
    immediately instead of awaiting the sub-agent run.
 
 All tests avoid real network/LLM calls — Runner.run_streamed and
 SubTaskAgent are mocked, mirroring the style of test_run_subtask_display.py.
 """
+import asyncio
+import json
 import unittest
 import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from agents import Agent, RunContextWrapper
+from tests.tools.agent.subtask_fakes import admit_subtask
 
 from siada.foundation.code_agent_context import CodeAgentContext
 from siada.session.session_models import RunningSession
 from siada.tools.agent import subagent_recursion
+from siada.tools.agent.subagent_async import wait_for_session_background_subtasks
 from siada.tools.agent.run_subtask import (
     _build_fork_materials,
     _clone_context_for_subagent,
@@ -283,7 +287,7 @@ class TestCloneContextForSubagent(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# 3 & 4. run_subtask tool function: recursion guard + async_mode scheduling
+# 3 & 4. run_subtask tool function: recursion guard and background scheduling
 # ---------------------------------------------------------------------------
 
 class TestRunSubtaskToolFunction(unittest.IsolatedAsyncioTestCase):
@@ -298,7 +302,7 @@ class TestRunSubtaskToolFunction(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("not available", result)
 
-    async def test_async_mode_schedules_background_task_and_returns_immediately(self):
+    async def test_launch_schedules_background_task_and_returns_receipt(self):
         code_ctx = CodeAgentContext(root_dir="/tmp", is_subagent=False)
         run_ctx = RunContextWrapper(context=code_ctx)
 
@@ -310,28 +314,65 @@ class TestRunSubtaskToolFunction(unittest.IsolatedAsyncioTestCase):
         ):
             result = await run_subtask.on_invoke_tool(
                 _make_tool_context(run_ctx),
-                '{"instruction": "do something", "async": true}',
-            )
-
-        mock_register.assert_called_once()
-        self.assertIn("abc123", result)
-        self.assertIn("background", result)
-
-    async def test_non_async_mode_awaits_run_subtask_impl(self):
-        code_ctx = CodeAgentContext(root_dir="/tmp", is_subagent=False)
-        run_ctx = RunContextWrapper(context=code_ctx)
-
-        with patch(
-            "siada.tools.agent.run_subtask.run_subtask_impl",
-            new=AsyncMock(return_value="synchronous summary"),
-        ) as mock_impl:
-            result = await run_subtask.on_invoke_tool(
-                _make_tool_context(run_ctx),
                 '{"instruction": "do something"}',
             )
 
-        mock_impl.assert_awaited_once()
-        self.assertEqual(result, "synchronous summary")
+        mock_register.assert_called_once()
+        self.assertEqual(json.loads(result), {
+            "agent_id": mock_register.call_args.kwargs["launch"].agent_id, "task_id": "abc123",
+        })
+
+    def test_launch_schema_has_no_execution_mode(self):
+        self.assertEqual(set(run_subtask.params_json_schema["properties"]),
+                         {"instruction", "agent", "fork", "display_name"})
+
+    async def test_nested_fork_keeps_launch_history_and_owns_its_notification(self):
+        parent_id = "sa_synthetic_parent"
+        context = CodeAgentContext(root_dir="/synthetic", is_subagent=True, subagent_depth=1,
+                                   subagent_self_id=parent_id, root_session_id="root",
+                                   allow_recursive_subagents=True)
+        ctx = _make_tool_context(RunContextWrapper(context=context))
+        history = [{"role": "user", "content": "before launch"}]
+        release = asyncio.Event()
+        child_history = []
+
+        async def capture(_):
+            return [], "Parent instructions", list(history)
+
+        async def child(*, fork_materials, launch, **kwargs):
+            launch.ready.set_result(None)
+            await release.wait()
+            child_history.extend(fork_materials["value"][2])
+            return "nested result"
+
+        with patch("siada.tools.agent.run_subtask._build_fork_materials", side_effect=capture), patch(
+            "siada.tools.agent.run_subtask.run_subtask_impl", side_effect=child,
+        ):
+            try:
+                receipt = await run_subtask.on_invoke_tool(ctx, '{"instruction":"inspect","fork":true}')
+                self.assertEqual(set(json.loads(receipt)), {"agent_id", "task_id"})
+                self.assertEqual(subagent_recursion.alive_count("root"), 1)
+                history.append({"role": "assistant", "content": "after launch"})
+            finally:
+                release.set()
+                self.assertTrue(await wait_for_session_background_subtasks(parent_id, 5))
+        self.assertEqual(child_history, history[:1])
+        self.assertEqual(subagent_recursion.alive_count("root"), 0)
+        self.assertIn("nested result", context.hook_pending_contexts[0])
+
+    async def test_failed_launch_admission_releases_recursive_slot(self):
+        context = CodeAgentContext(root_dir="/synthetic", root_session_id="root",
+                                   allow_recursive_subagents=True)
+        with patch("siada.services.background_task_state.record_launch", side_effect=OSError("write failed")), patch(
+            "siada.tools.agent.run_subtask.run_subtask_impl", new=AsyncMock(),
+        ) as child:
+            result = await run_subtask.on_invoke_tool(
+                _make_tool_context(RunContextWrapper(context=context)), '{"instruction":"inspect"}',
+            )
+        self.assertIn("write failed", result)
+        self.assertNotIn('"agent_id"', result)
+        child.assert_not_awaited()
+        self.assertEqual(subagent_recursion.alive_count("root"), 0)
 
     async def test_recursion_off_never_touches_concurrency_registry(self):
         # allow_recursive_subagents defaults to False: the run_subtask tool
@@ -347,7 +388,7 @@ class TestRunSubtaskToolFunction(unittest.IsolatedAsyncioTestCase):
 
         with patch(
             "siada.tools.agent.run_subtask.run_subtask_impl",
-            new=AsyncMock(return_value="ok"),
+            new=AsyncMock(side_effect=admit_subtask),
         ) as mock_impl:
             await run_subtask.on_invoke_tool(
                 _make_tool_context(run_ctx),
@@ -368,14 +409,14 @@ class TestRunSubtaskToolFunction(unittest.IsolatedAsyncioTestCase):
 
         with patch(
             "siada.tools.agent.run_subtask.run_subtask_impl",
-            new=AsyncMock(return_value="ok"),
+            new=AsyncMock(side_effect=admit_subtask),
         ) as mock_impl:
             result = await run_subtask.on_invoke_tool(
                 _make_tool_context(run_ctx),
                 '{"instruction": "do something"}',
             )
 
-        self.assertEqual(result, "ok")
+        self.assertEqual(set(json.loads(result)), {"agent_id", "task_id"})
         _, kwargs = mock_impl.call_args
         self.assertEqual(kwargs["child_depth"], 1)
         # Slot must be released after the (mocked) run completes.

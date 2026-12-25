@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from siada.services.compaction_recovery import append_runtime_snapshot, log_recovery_event
+from siada.provider.reasoning_replay import strip_anthropic_reasoning_items
 
 from .compaction_strategy import require_request_fits
 from .compaction_threshold import get_compaction_target, get_request_token_limit
@@ -80,7 +81,10 @@ def try_basic_compaction(
     if limit <= fixed_overhead:
         return None
     strategy = TurnPruneSummaryCompaction()
-    raw = [item for item in original if strategy.checkpoint_kind(item) is None]
+    raw = strip_anthropic_reasoning_items(
+        [item for item in original if strategy.checkpoint_kind(item) is None],
+        getattr(config, "model_name", None), counting_info.model_name,
+    )
     if not raw:
         return None
     checkpoint = next((item for item in reversed(original) if strategy.checkpoint_kind(item) == "checkpoint"), None)

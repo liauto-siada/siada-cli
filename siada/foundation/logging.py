@@ -750,29 +750,6 @@ def redirect_aiohttp_asyncio_logger():
         file_handler = get_file_handler()
         asyncio_logger.addHandler(file_handler)
 
-def redirect_openhands_aci_logger():
-    """
-    Redirect openhands_aci loggers (e.g. openhands_aci.editor.file_cache) to
-    a dedicated log file so their DEBUG output does not leak to the console.
-
-    The openhands_aci package emits verbose DEBUG messages (FileCache init,
-    size updates, etc.). We route them to ``openhands_aci.log`` under the
-    standard Siada log directory and disable propagation to keep them out of
-    the siada.app console/file handlers.
-    """
-    file_handler = get_named_file_handler('openhands_aci.log', log_level=logging.DEBUG)
-
-    target_logger = logging.getLogger('openhands_aci')
-    target_logger.setLevel(logging.DEBUG)
-    target_logger.propagate = False
-
-    has_handler = any(
-        getattr(handler, 'baseFilename', None) == getattr(file_handler, 'baseFilename', None)
-        for handler in target_logger.handlers
-    )
-    if not has_handler:
-        target_logger.addHandler(file_handler)
-
 
 _MODEL_ERROR_SECRET_FIELDS = frozenset({
     "authorization", "proxy_authorization", "api_key", "apikey", "x_api_key",

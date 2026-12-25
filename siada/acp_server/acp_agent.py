@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterable, Awaitable, Callable, Iterable
+from contextlib import AsyncExitStack, ExitStack
 import inspect
 import json
 import logging
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import uuid4
 from siada.foundation.log_context import logged_request, log_fields
 
@@ -30,11 +32,18 @@ from acp.helpers import (
 from acp.interfaces import Client
 from acp.schema import (
     AgentCapabilities,
+    AudioContentBlock,
     AvailableCommand,
     ClientCapabilities,
+    EmbeddedResourceContentBlock,
+    ImageContentBlock,
     Implementation,
     ListSessionsResponse,
     LoadSessionResponse,
+    McpCapabilities,
+    McpServerStdio,
+    PromptCapabilities,
+    ResourceContentBlock,
     ResumeSessionResponse,
     SessionCapabilities,
     SessionConfigOptionSelect,
@@ -45,6 +54,9 @@ from acp.schema import (
     SetSessionConfigOptionResponse,
     TextContentBlock,
 )
+
+from siada.acp_server.prompt_content import AcpPrompt, prepare_attachments
+from siada.services.background_task_state import ActiveSessionError
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +73,7 @@ def _mcp_servers_to_siada_configs(acp_mcp_servers: list[Any] | None) -> list[Any
     """
     if not acp_mcp_servers:
         return []
-    from siada.config.mcp_config import MCPServerConfig
+    from siada.config.mcp_config import CHROME_ACP_BROWSER_MCP_NAME, MCPServerConfig
 
     def _headers_dict(headers: list[Any] | None) -> dict[str, str]:
         result: dict[str, str] = {}
@@ -87,11 +99,20 @@ def _mcp_servers_to_siada_configs(acp_mcp_servers: list[Any] | None) -> list[Any
         name = getattr(server, "name", None) or "acp-mcp"
         try:
             if server_type == "http":
+                url = getattr(server, "url", None)
+                endpoint = urlsplit(url or "") if name == "browser" else None
+                is_chrome_browser = (
+                    endpoint is not None
+                    and endpoint.scheme == "http"
+                    and endpoint.hostname == "127.0.0.1"
+                    and endpoint.path == "/mcp"
+                )
                 configs.append(
                     MCPServerConfig(
                         type="http",
-                        url=getattr(server, "url", None),
+                        url=url,
                         headers=_headers_dict(getattr(server, "headers", None)),
+                        name=CHROME_ACP_BROWSER_MCP_NAME if is_chrome_browser else None,
                     )
                 )
             elif server_type == "sse":
@@ -102,13 +123,14 @@ def _mcp_servers_to_siada_configs(acp_mcp_servers: list[Any] | None) -> list[Any
                         headers=_headers_dict(getattr(server, "headers", None)),
                     )
                 )
-            elif server_type == "stdio":
+            elif isinstance(server, McpServerStdio) or server_type == "stdio":
                 configs.append(
                     MCPServerConfig(
                         type="stdio",
                         command=getattr(server, "command", None),
                         args=list(getattr(server, "args", None) or []),
                         env=_env_dict(getattr(server, "env", None)),
+                        name=name,
                     )
                 )
             else:
@@ -118,7 +140,7 @@ def _mcp_servers_to_siada_configs(acp_mcp_servers: list[Any] | None) -> list[Any
     return configs
 
 TurnRunner = Callable[
-    [str, str],
+    [str, str | AcpPrompt],
     Iterable[SessionUpdate] | AsyncIterable[SessionUpdate] | Awaitable[Iterable[SessionUpdate] | AsyncIterable[SessionUpdate]],
 ]
 
@@ -140,6 +162,10 @@ def _command_request_id(meta: dict[str, Any]) -> str | None:
     extra = meta.get("_meta") or meta.get("meta") or meta
     log_meta = extra.get("siadaLog") if isinstance(extra, dict) else None
     request_id = log_meta.get("requestId") if isinstance(log_meta, dict) else None
+    if request_id is None and isinstance(extra, dict):
+        observation = extra.get("historyOperation")
+        if isinstance(observation, dict):
+            request_id = observation.get("requestId")
     if not isinstance(request_id, str) or not request_id or len(request_id) > 128:
         return None
     return request_id
@@ -162,6 +188,7 @@ class SiadaAcpAgent(Agent):
         session_lister: Callable[[str | None], list[dict[str, Any]]] | None = None,
         session_restorer: Callable[[str, str, list[Any] | None], Any] | None = None,
         history_lister: Callable[[str], list[dict[str, Any]]] | None = None,
+        saved_history_lister: Callable[[str, str], list[dict[str, Any]]] | None = None,
         # Optional browser-skill ACE wiring (all degrade to no-ops when None):
         #   connection_setter — receive the connected ACP client (runtime
         #     pushes suggestions and asks request_permission through it);
@@ -177,8 +204,13 @@ class SiadaAcpAgent(Agent):
         canceller: Callable[[str], None] | None = None,
         steerer: Callable[..., None] | None = None,
         agent_controller: Callable[..., Any] | None = None,
+        history_store: Callable[[str], Any] | None = None,
+        status_getter: Callable[[str], Awaitable[dict[str, Any]]] | None = None,
     ):
         self._turn_runner = turn_runner
+        self._history_store = history_store
+        self._status_getter = status_getter
+        self._history_nonces: dict[str, str] = {}
         self._session_creator = session_creator
         self._model_lister = model_lister
         self._model_getter = model_getter
@@ -200,8 +232,11 @@ class SiadaAcpAgent(Agent):
         # replay. All three default to None so capabilities degrade
         # gracefully when not wired up.
         self._session_lister = session_lister
+        self._desktop_client = False
         self._session_restorer = session_restorer
         self._history_lister = history_lister
+        self._saved_history_lister = saved_history_lister
+        self._read_only_sessions: set[str] = set()
         self._connection_setter = connection_setter
         self._tab_registrar = tab_registrar
         self._trajectory_handler = trajectory_handler
@@ -232,10 +267,17 @@ class SiadaAcpAgent(Agent):
     ) -> InitializeResponse:
         from siada import __version__
 
+        self._desktop_client = client_info is not None and client_info.name == "siada-desktop"
         return InitializeResponse(
             protocol_version=PROTOCOL_VERSION,
             agent_capabilities=AgentCapabilities(
-                field_meta={"siada": {"steering": self._steerer is not None}},
+                field_meta={"siada": {
+                    "steering": self._steerer is not None,
+                    "historyOperations": self._history_store is not None,
+                    **({"conversationStatus": True} if self._desktop_client and self._status_getter else {}),
+                }},
+                prompt_capabilities=PromptCapabilities(image=True, embedded_context=True),
+                mcp_capabilities=McpCapabilities(http=True, sse=True),
                 # Advertise the full session-history surface implemented by
                 # this agent: session/list (disk-backed via session_lister),
                 # session/load (restore + history replay) and the unstable
@@ -270,16 +312,29 @@ class SiadaAcpAgent(Agent):
                         await result
                 except TypeError:
                     self._session_creator(session_id, cwd)
+            if self._desktop_client and self._history_store is not None:
+                from siada.services.file_session import FileSession
+                from siada.session.ownership import SessionOwner, SessionOwnershipManager
+
+                store = self._history_store(session_id)
+                if isinstance(store, FileSession):
+                    await asyncio.to_thread(
+                        SessionOwnershipManager.set_session_source,
+                        store.session_folder,
+                        SessionOwner.DESKTOP,
+                    )
             self._sessions.add(session_id)
             self._session_cwd[session_id] = cwd
             # Client-declared browser binding (SDK `_meta` → tabId /
             # browserTask) is applied only after the session is registered.
             self._register_browser_meta(session_id, meta)
+            history_meta = await self._record_session_request(session_id, "new", meta)
             await self._advertise_commands(session_id)
             return NewSessionResponse(
                 session_id=session_id,
                 modes=None,
                 config_options=self._build_config_options(session_id),
+                field_meta=history_meta,
             )
         except Exception:
             logger.exception("new_session() failed for cwd=%s", cwd)
@@ -356,11 +411,15 @@ class SiadaAcpAgent(Agent):
         ]
 
     async def set_config_option(
-        self, config_id: str, session_id: str, value: str | bool, **_: Any
+        self, config_id: str, session_id: str, value: str | bool, **meta: Any
     ) -> SetSessionConfigOptionResponse | None:
         try:
             if config_id == MODEL_CONFIG_OPTION_ID and self._model_setter is not None:
                 self._model_setter(session_id, str(value))
+                await asyncio.to_thread(
+                    self._record_history_operation, session_id, "ui.config_selected",
+                    {"setting": "model", "value": value}, meta.get("historyOperation"),
+                )
             return SetSessionConfigOptionResponse(config_options=self._build_config_options(session_id) or [])
         except Exception:
             logger.exception(
@@ -391,7 +450,10 @@ class SiadaAcpAgent(Agent):
                 continue
             if cwd and session_cwd != cwd:
                 continue
-            sessions.append(SessionInfo(session_id=session_id, cwd=session_cwd))
+            sessions.append(SessionInfo(
+                session_id=session_id, cwd=session_cwd,
+                field_meta={"siada": {"empty": True}},
+            ))
         return ListSessionsResponse(sessions=sessions, next_cursor=None)
 
     async def load_session(
@@ -409,11 +471,21 @@ class SiadaAcpAgent(Agent):
         stream the entire history back to the client as user/agent message
         chunk notifications before responding.
         """
-        await self._restore_session_common(session_id, cwd, mcp_servers, meta)
+        try:
+            await self._restore_session_common(session_id, cwd, mcp_servers, meta)
+        except ActiveSessionError as error:
+            if not self._desktop_client or self._saved_history_lister is None:
+                raise
+            self._read_only_sessions.add(session_id)
+            messages = await asyncio.to_thread(self._saved_history_lister, session_id, cwd)
+            await self._replay_history(session_id, messages)
+            return LoadSessionResponse(field_meta={"siada": {"readOnlyReason": str(error)}})
+        history_meta = await self._record_session_request(session_id, "load", meta)
         await self._replay_history(session_id)
         return LoadSessionResponse(
             modes=None,
             config_options=self._build_config_options(session_id),
+            field_meta=history_meta,
         )
 
     async def resume_session(
@@ -430,10 +502,73 @@ class SiadaAcpAgent(Agent):
         client explicitly opts out of the history replay.
         """
         await self._restore_session_common(session_id, cwd, mcp_servers, meta)
+        history_meta = await self._record_session_request(session_id, "resume", meta)
         return ResumeSessionResponse(
             modes=None,
             config_options=self._build_config_options(session_id),
+            field_meta=history_meta,
         )
+
+    def _record_history_operation(
+        self, session_id: str, event_type: str, payload: dict,
+        meta: dict | None = None, *, binding_required: bool = False,
+    ) -> bool:
+        from siada.services.file_session import FileSession
+        from siada.services.session_jsonl import timestamp
+
+        if self._history_store is None:
+            return False
+        store = self._history_store(session_id)
+        nonce = self._history_nonces.get(session_id)
+        if not isinstance(store, FileSession) or nonce is None:
+            return False
+        operation = meta if isinstance(meta, dict) else {}
+        try:
+            if binding_required or "binding" in operation:
+                identity = {"sessionId": operation.get("sessionId"), "binding": operation.get("binding")}
+            else:
+                identity = store.frontend_history_binding(nonce)
+            if identity is None:
+                return False
+            return store.record_frontend_operation(
+                {
+                    **identity, "type": event_type, "payload": payload,
+                    "requestId": operation.get("requestId") or uuid4().hex,
+                    "timestamp": operation.get("timestamp") if "binding" in operation else None,
+                },
+                nonce, received_at=timestamp(),
+            ) is not None
+        except Exception:
+            logger.exception("[acp] Failed to record session operation")
+            return False
+
+    async def _record_session_request(self, session_id: str, action: str, meta: dict) -> dict | None:
+        from siada.services.file_session import FileSession
+
+        if self._history_store is None:
+            return None
+        operation = meta.get("historyOperation")
+        payload = {"action": action, "target_session_id": session_id}
+        if isinstance(operation, dict) and isinstance(operation.get("sessionId"), str):
+            await asyncio.to_thread(
+                self._record_history_operation, operation["sessionId"], "ui.session_requested",
+                payload, operation, binding_required=True,
+            )
+        store = self._history_store(session_id)
+        if not isinstance(store, FileSession):
+            return None
+        nonce = uuid4().hex
+        self._history_nonces[session_id] = nonce
+        try:
+            binding = await asyncio.to_thread(store.frontend_history_binding, nonce)
+        except Exception:
+            logger.exception("[acp] Failed to load session operation binding")
+            return None
+        if binding is None:
+            return None
+        if not isinstance(operation, dict) or not isinstance(operation.get("sessionId"), str):
+            await asyncio.to_thread(self._record_history_operation, session_id, "ui.session_requested", payload)
+        return {"historyOperationBinding": binding}
 
     async def _restore_session_common(
         self,
@@ -455,25 +590,32 @@ class SiadaAcpAgent(Agent):
         mcp_configs = _mcp_servers_to_siada_configs(mcp_servers)
         if mcp_configs:
             logger.info("[acp] load/resume forwarding %d MCP server(s)", len(mcp_configs))
-        result = self._session_restorer(session_id, cwd, mcp_configs or None)
+        # An explicit empty list revokes the previous session's injected servers.
+        result = self._session_restorer(session_id, cwd, mcp_configs if mcp_servers is not None else None)
         if inspect.isawaitable(result):
             await result
+        self._read_only_sessions.discard(session_id)
         self._sessions.add(session_id)
         self._session_cwd[session_id] = cwd
         self._register_browser_meta(session_id, meta)
         await self._advertise_commands(session_id)
 
-    async def _replay_history(self, session_id: str) -> None:
+    async def _replay_history(
+        self, session_id: str, messages: list[dict[str, Any]] | None = None,
+    ) -> None:
         """Stream the restored session's history as session/update chunks.
 
         Preserve tool entries as tool_call updates so clients can collapse
         them instead of concatenating their previews into assistant replies.
         """
-        if self._conn is None or self._history_lister is None:
+        if self._conn is None:
             return
-        messages = self._history_lister(session_id)
-        if inspect.isawaitable(messages):
-            messages = await messages
+        if messages is None:
+            if self._history_lister is None:
+                return
+            messages = self._history_lister(session_id)
+            if inspect.isawaitable(messages):
+                messages = await messages
         for index, message in enumerate(messages):
             if message.get("role") not in ("user", "assistant"):
                 continue
@@ -517,10 +659,19 @@ class SiadaAcpAgent(Agent):
             cwd=entry.get("cwd") or "",
             title=title if title else None,
             updated_at=updated_at if updated_at else None,
+            field_meta=entry.get("meta"),
         )
 
     @logged_request
-    async def prompt(self, session_id: str, prompt: list[TextContentBlock], **_: Any) -> PromptResponse:
+    async def prompt(
+        self,
+        session_id: str,
+        prompt: list[TextContentBlock | ImageContentBlock | EmbeddedResourceContentBlock
+                     | AudioContentBlock | ResourceContentBlock],
+        **_: Any,
+    ) -> PromptResponse:
+        if session_id in self._read_only_sessions:
+            raise RequestError(-32000, "This session is read-only. Reopen it before sending a message.")
         if session_id not in self._sessions:
             self._sessions.add(session_id)
         if self._conn is None:
@@ -531,8 +682,16 @@ class SiadaAcpAgent(Agent):
         active_task = asyncio.current_task()
         if active_task is not None:
             self._active_prompts[session_id] = active_task
+        cleanup: ExitStack | None = None
         try:
+            meta = _.get("_meta") or _.get("meta") or _
             text = "".join(block.text for block in prompt if isinstance(block, TextContentBlock))
+            attachments = []
+            for block in prompt:
+                if isinstance(block, (ImageContentBlock, EmbeddedResourceContentBlock)):
+                    attachments.append(block)
+                elif not isinstance(block, TextContentBlock):
+                    raise RequestError(-32602, "Use inline images or embedded resources for ACP attachments")
             # Clients may send the user's actual message as the last of
             # several text blocks (e.g. an IM bridge prepends a
             # "[上下文: ...]" context block). Slash-command matching must run
@@ -543,28 +702,77 @@ class SiadaAcpAgent(Agent):
                  if isinstance(block, TextContentBlock) and block.text.strip()),
                 "",
             )
+            from siada.services.history_operation import COMMANDS
+
+            command_parts = command_text.split(maxsplit=1) if command_text.startswith("/") else []
+            command = command_parts[0][1:] if command_parts else ""
+            operation = meta.get("historyOperation")
+            if command in COMMANDS:
+                payload = {"command": command}
+                if len(command_parts) == 2:
+                    if command in {"restore", "undo"}:
+                        payload["checkpoint_id"] = command_parts[1]
+                    elif command in {"resume", "fork"} and command_parts[1] != "latest":
+                        payload["target_session_id"] = command_parts[1]
+                await asyncio.to_thread(
+                    self._record_history_operation, session_id, "ui.command_invoked",
+                    payload, operation or {"requestId": _command_request_id(_)},
+                )
+            elif not command:
+                await asyncio.to_thread(
+                    self._record_history_operation, session_id, "ui.prompt_submitted",
+                    {"input_kind": "text" if all(isinstance(block, TextContentBlock) for block in prompt) else "multimodal"},
+                    operation or {"requestId": _command_request_id(_)},
+                )
             if (
                 self._command_matcher is not None
                 and self._command_runner is not None
                 and self._command_matcher(command_text)
             ):
+                if attachments:
+                    raise RequestError(-32602, "Slash commands do not accept ACP attachments")
                 updates = self._command_runner(
                     session_id, command_text, _command_request_id(_),
                 )
             else:
-                updates = self._turn_runner(session_id, text)
+                if self._desktop_client and self._history_store is not None:
+                    from siada.services.file_session import FileSession
+                    from siada.session.ownership import SessionOwnershipManager
+
+                    store = self._history_store(session_id)
+                    if isinstance(store, FileSession):
+                        await asyncio.to_thread(SessionOwnershipManager.record_desktop_prompt, store.session_folder)
+                turn_input: str | AcpPrompt = text
+                if attachments:
+                    parts, cleanup = await prepare_attachments(attachments)
+                    turn_input = AcpPrompt(text, parts)
+                updates = self._turn_runner(session_id, turn_input)
             if inspect.isawaitable(updates):
                 updates = await updates
             if isinstance(updates, AsyncIterable):
-                async for update in updates:
-                    if session_id in self._cancelled:
-                        return PromptResponse(stop_reason="cancelled")
-                    await self._send_attributed_update(session_id, update)
+                async with AsyncExitStack() as stack:
+                    iterator = aiter(updates)
+                    if hasattr(iterator, "aclose"):
+                        stack.push_async_callback(iterator.aclose)
+                    async for update in iterator:
+                        if session_id in self._cancelled:
+                            return PromptResponse(stop_reason="cancelled")
+                        await self._send_attributed_update(session_id, update)
             else:
                 for update in updates:
                     if session_id in self._cancelled:
                         return PromptResponse(stop_reason="cancelled")
                     await self._send_attributed_update(session_id, update)
+            if command in {"undo", "restore"} and self._history_store is not None:
+                store = self._history_store(session_id)
+                nonce = self._history_nonces.get(session_id)
+                if store is not None and nonce is not None and hasattr(self._conn, "ext_notification"):
+                    try:
+                        binding = await asyncio.to_thread(store.frontend_history_binding, nonce)
+                        if binding is not None:
+                            await self._conn.ext_notification("ui/historyOperationBinding", binding)
+                    except Exception:
+                        logger.exception("[acp] Failed to refresh session operation binding")
             return PromptResponse(stop_reason="end_turn")
         except asyncio.CancelledError:
             if session_id in self._cancelled:
@@ -587,10 +795,19 @@ class SiadaAcpAgent(Agent):
             message = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
             raise RequestError(-32603, message) from None
         finally:
-            if self._active_prompts.get(session_id) is active_task:
-                self._active_prompts.pop(session_id, None)
+            try:
+                if cleanup is not None:
+                    cleanup.close()
+            finally:
+                if self._active_prompts.get(session_id) is active_task:
+                    self._active_prompts.pop(session_id, None)
 
     async def ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "session/status" and self._desktop_client and self._status_getter is not None:
+            session_id = params.get("sessionId")
+            if not isinstance(session_id, str) or session_id not in self._sessions:
+                raise RequestError(-32602, "Unknown session")
+            return await self._status_getter(session_id)
         if method == "session/model_options":
             session_id = params.get("sessionId")
             if not isinstance(session_id, str) or session_id not in self._sessions:
@@ -603,6 +820,12 @@ class SiadaAcpAgent(Agent):
             if params.get("rootId") not in self._sessions:
                 raise RequestError(-32602, "Unknown root session")
             try:
+                agent_id = params.get("agentId")
+                if agent_id != params["rootId"]:
+                    await asyncio.to_thread(
+                        self._record_history_operation, params["rootId"], "ui.subagent_control_requested",
+                        {"agent_id": agent_id, "action": params.get("action")}, params.get("historyOperation"),
+                    )
                 return await self._agent_controller(params)
             except (ValueError, RuntimeError) as error:
                 raise RequestError(-32000, str(error)) from None
@@ -629,6 +852,10 @@ class SiadaAcpAgent(Agent):
                 self._steerer(session_id, text)
         except RuntimeError as exc:
             raise RequestError(-32000, str(exc)) from None
+        await asyncio.to_thread(
+            self._record_history_operation, session_id, "ui.steering_submitted", {"input_kind": "text"},
+            params.get("historyOperation") or {"requestId": request_id},
+        )
         return {"accepted": True}
 
     async def _send_attributed_update(self, session_id: str, update) -> None:
@@ -644,6 +871,13 @@ class SiadaAcpAgent(Agent):
         Only enqueues into the runtime's managed task queue — the SDK reader
         loop never waits on permission prompts here.
         """
+        if method == "ui/historyOperation" and isinstance(params, dict):
+            if isinstance(params.get("sessionId"), str):
+                await asyncio.to_thread(
+                    self._record_history_operation, params["sessionId"], params.get("type"),
+                    params.get("payload"), params, binding_required=True,
+                )
+            return
         if self._trajectory_handler is None:
             return
         if method == "trajectory_event" and isinstance(params, dict):
@@ -657,7 +891,7 @@ class SiadaAcpAgent(Agent):
         except Exception:
             logger.exception("[acp] trajectory_handler failed for method=%s", method)
 
-    async def cancel(self, session_id: str, **_: Any) -> None:
+    async def cancel(self, session_id: str, **meta: Any) -> None:
         self._cancelled.add(session_id)
         active_task = self._active_prompts.get(session_id)
         if active_task is not None:
@@ -668,3 +902,7 @@ class SiadaAcpAgent(Agent):
                 self._canceller(session_id)
             except Exception:
                 logger.exception("[acp] canceller failed for session=%s", session_id)
+        await asyncio.to_thread(
+            self._record_history_operation, session_id, "ui.cancel_requested",
+            {"target_kind": "turn"}, meta.get("historyOperation"),
+        )

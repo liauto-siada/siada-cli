@@ -73,7 +73,7 @@ def _request():
     return context, Agent(name="synthetic", model="glm-test")
 
 
-@pytest.mark.parametrize("block", ["core", "skills", "agents", "memory", "tools", "domain", "output"])
+@pytest.mark.parametrize("block", ["core", "skills", "agents", "memory", "tools", "domain", "output", "counter_version"])
 def test_saved_components_identify_real_changes_without_allowing_reuse(monkeypatch, caplog, block):
     from agents import function_tool
     from pydantic import BaseModel
@@ -85,7 +85,10 @@ def test_saved_components_identify_real_changes_without_allowing_reuse(monkeypat
     caplog.set_level(logging.DEBUG, logger=logger.name)
     instructions = "# Intro\nprivate core\n# Skills\nprivate skills\n# AGENT TYPES\nprivate agents\n# Combined Memory\nprivate memory"
     components = {}
-    signature = estimator.request_token_signature(context, agent, instructions, components=components)
+    with monkeypatch.context() as previous:
+        if block == "counter_version":
+            previous.setattr(estimator, "_REQUEST_TOKEN_DOMAIN_VERSION", 2)
+        signature = estimator.request_token_signature(context, agent, instructions, components=components)
     items = [{"role": "user", "content": "private history"}]
     usage = Usage(requests=1, input_tokens=900, output_tokens=100, total_tokens=1000)
     anchor = estimator.RequestTokenBaseline.from_response(
@@ -108,7 +111,7 @@ def test_saved_components_identify_real_changes_without_allowing_reuse(monkeypat
         agent.tools = [synthetic_tool]
     elif block == "domain":
         context.provider = "changed-provider"
-    else:
+    elif block == "output":
         class Output(BaseModel):
             value: str
         agent.output_type = Output
@@ -118,6 +121,8 @@ def test_saved_components_identify_real_changes_without_allowing_reuse(monkeypat
     assert context.session.state.context_token_baseline is None
     changed = next(record.getMessage() for record in caplog.records if "status=mismatch" in record.getMessage())
     expected = f"instructions_{block}" if block in ("core", "skills", "agents", "memory") else block
+    if block == "counter_version":
+        expected = "domain"
     assert expected in changed.split("changed_components=")[1].split(",")
     assert "reason=signature_mismatch" in caplog.text and "private" not in caplog.text
 
@@ -142,7 +147,7 @@ def test_budget_logs_split_raw_headroom_and_provenance(monkeypatch, caplog):
     items = [{"role": "user", "content": "private history"}]
     assert estimator.estimate_request_tokens(context, agent, items, "# private instructions") == 231
     assert "raw_tokens=210 safety_tokens=21 budget_tokens=231" in caplog.text
-    assert "tokenizer_source=litellm:openai/glm-test:tiktoken:cl100k_base" in caplog.text
+    assert "tokenizer_source=tiktoken:cl100k_base" in caplog.text
     context.session.state.context_token_baseline = estimator.RequestTokenBaseline.from_response(
         estimator.request_token_signature(context, agent, "# private instructions"), items,
         Usage(requests=1, input_tokens=900, output_tokens=100, total_tokens=1000), session_id="synthetic",
@@ -151,7 +156,7 @@ def test_budget_logs_split_raw_headroom_and_provenance(monkeypatch, caplog):
     delta = [{"role": "user", "content": "private delta"}]
     assert estimator.estimate_request_tokens(context, agent, items + delta, "# private instructions") == 1027
     assert "raw_tokens=1025 safety_tokens=2 budget_tokens=1027" in caplog.text
-    assert "tokenizer_source=server_usage+litellm:openai/glm-test:tiktoken:cl100k_base" in caplog.text
+    assert "tokenizer_source=server_usage+tiktoken:cl100k_base" in caplog.text
     assert counter.call_count == 3 and counter.call_args.args == ("glm-test", delta)
     caplog.clear()
     assert estimator.estimate_request_tokens(context, agent, items, "# private instructions") == 1000
@@ -170,14 +175,14 @@ def test_char_fallback_keeps_existing_margin_and_reports_source(monkeypatch, val
 
 
 def test_encoding_diagnostic_failure_does_not_change_budget(monkeypatch):
-    from litellm.litellm_core_utils import token_counter
+    from siada.provider import local_tokenizer
 
     monkeypatch.setattr(utils, "_calculate_tokens", Mock(return_value=100))
-    monkeypatch.setattr(token_counter, "_get_count_function", Mock(side_effect=RuntimeError("private failure")))
+    monkeypatch.setattr(local_tokenizer, "encoding_name", Mock(side_effect=RuntimeError("diagnostic failure")))
     diagnostics = {}
     assert utils.calculate_tokens("glm-test", "synthetic", diagnostics=diagnostics) == 110
     assert diagnostics == {"raw_tokens": 100, "safety_tokens": 10, "budget_tokens": 110,
-                           "tokenizer_source": "litellm:openai/glm-test:encoding_unavailable"}
+                           "tokenizer_source": "tiktoken:encoding_unavailable"}
 
 
 @pytest.mark.parametrize("model_name", ["glm-5.1", "bailian-glm-5.3"])

@@ -101,22 +101,35 @@ async def test_standalone_consumers_default_to_streaming(monkeypatch, tmp_path, 
 
 
 @pytest.mark.asyncio
-async def test_fast_config_is_independent_of_main_context(monkeypatch):
+@pytest.mark.parametrize("provider", ["li", "default"])
+async def test_fast_config_inherits_the_configured_main_provider(monkeypatch, provider):
+    from siada.models.model_base_config import ModelBaseConfig
+
     config = {
-        "model": "gpt-4o-mini", "base_url": "https://aux.test/v1", "api_key": "synthetic-aux-key",
+        "model": "gpt-4o-mini", "provider": "default",
+        "base_url": "https://aux.test/v1", "api_key": "synthetic-aux-key",
         "extra_headers": {"X-Synthetic": "auxiliary"},
     }
     monkeypatch.setattr(fast_llm, "_get_user_fast_llm_config", lambda: config)
+    monkeypatch.setattr(fast_llm, "_get_user_llm_config", lambda: ("gpt-4o", provider))
+    monkeypatch.setattr(fast_llm, "get_model_settings", lambda: [
+        ModelBaseConfig(model_name="managed-fast", context_window=4096, is_other_fast_model=True),
+    ])
     completion = AsyncMock(return_value=sdk_response("answer"))
     monkeypatch.setattr(one_shot, "one_shot_completion", completion)
     main = SimpleNamespace(model_name="gpt-4o", provider="synthetic-main")
     with context_var_scope(LLM_CONFIG, main):
         await fast_llm.fast_completion("hello")
     sent = completion.await_args.kwargs
-    assert sent["model"] == "gpt-4o-mini" and sent["provider"] == "default"
-    assert sent["api_base"] == config["base_url"] and sent["api_key"] == config["api_key"]
-    assert sent["extra_headers"] == config["extra_headers"]
-    assert sent["extra_headers"] is not config["extra_headers"]
+    assert sent["provider"] == provider
+    assert "api_base" not in sent and "api_key" not in sent
+    if provider == "li":
+        assert sent["model"] == "managed-fast"
+        assert "extra_headers" not in sent
+    else:
+        assert sent["model"] == "gpt-4o-mini"
+        assert sent["extra_headers"] == config["extra_headers"]
+        assert sent["extra_headers"] is not config["extra_headers"]
     assert main.model_name == "gpt-4o" and main.provider == "synthetic-main"
 
 
@@ -169,7 +182,7 @@ async def test_browser_skill_keeps_timeout_and_reasoning_settings(monkeypatch):
     monkeypatch.setattr(fast_llm, "fast_completion", completion)
     assert await llm_utils.call_fast_llm("classify", agent_name="synthetic-browser") == '{"match": true}'
     completion.assert_awaited_once_with(
-        "classify", agent_name="synthetic-browser", timeout=50, extra_body={"reasoning_effort": "low"},
+        "classify", agent_name="synthetic-browser", timeout=50, reasoning_effort="low",
     )
 
 

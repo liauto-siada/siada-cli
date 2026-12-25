@@ -1,0 +1,1 @@
+"""Product UI resources and the browser ACP client host."""

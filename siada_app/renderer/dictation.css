@@ -1,0 +1,606 @@
+:root {
+  color-scheme: light dark;
+  font-family: "Instrument Sans", "PingFang SC", system-ui, sans-serif;
+  color: var(--ink);
+  background: var(--bg);
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { max-width: 880px; margin: 0 auto; padding: 48px clamp(24px, 6vw, 56px) 36px; }
+header, .controls, .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+:is(.controls, .actions) button .icon { margin-inline-end: 6px; vertical-align: middle; }
+header { justify-content: space-between; padding-bottom: 14px; border-bottom: 1px solid var(--border); }
+.brand { font-size: 17px; font-weight: 750; letter-spacing: -.02em; }
+#backend, #status { color: var(--muted); font-size: 13px; }
+h1 { margin: 26px 0 17px; font-size: 32px; letter-spacing: -.04em; }
+.editor { display: grid; grid-template-columns: 1fr; gap: 16px; margin-top: 22px; }
+.editor section { display: grid; gap: 12px; min-width: 0; }
+.live-caption { display: none; }
+label { font-weight: 650; font-size: 14px; }
+textarea {
+  width: 100%;
+  min-height: 240px;
+  resize: vertical;
+  background: var(--surface);
+  color: inherit;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 14px 16px;
+  font: inherit;
+  line-height: 1.65;
+}
+textarea::placeholder { color: var(--muted); }
+button {
+  width: fit-content;
+  min-height: 40px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: inherit;
+  padding: 7px 16px;
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+button.primary { background: var(--brand); color: var(--on-accent); border-color: transparent; }
+button.primary:enabled:hover:not([data-recording="true"]) { background: var(--brand-deep); }
+button[data-recording="true"] { background: #a03027; color: #fff; }
+button:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+
+.dock-stack,
+.drag-overlay { display: none; }
+
+.dictation-overlay { background: transparent; overflow: hidden; user-select: none; }
+.dictation-overlay main {
+  display: flex;
+  width: 100vw;
+  height: 100vh;
+  max-width: none;
+  margin: 0;
+  padding: 6px;
+}
+.dictation-overlay header,
+.dictation-overlay h1,
+.dictation-overlay .editor { display: none; }
+
+.dictation-overlay .overlay-stage {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 100%;
+}
+.dictation-overlay[data-dock="left"] .overlay-stage {
+  flex-direction: row;
+  justify-content: flex-start;
+  align-items: center;
+}
+.dictation-overlay[data-dock="right"] .overlay-stage {
+  flex-direction: row-reverse;
+  justify-content: flex-start;
+  align-items: center;
+}
+.dictation-overlay[data-dock="bottom"] .overlay-stage {
+  flex-direction: column-reverse;
+  justify-content: flex-start;
+  align-items: center;
+  transform: translateY(calc(-1 * var(--dock-bottom-inset, 0px)));
+  transition: transform 220ms cubic-bezier(.22, 1, .36, 1);
+}
+
+.dictation-overlay {
+  --dock-size: 36px;
+  --dock-gap: 12px;
+  --dock-step: calc(var(--dock-size) + var(--dock-gap));
+  --dock-edge-inset: 11px;
+  --dock-surface-depth: 2px;
+  --dock-surface-end: 9px;
+  --dock-handle-thickness: 6px;
+  --dock-handle-offset: calc(var(--dock-edge-inset) - var(--dock-surface-depth));
+  --dock-accent: var(--focus);
+  /* Match the desktop composer's primary ink and Journal navigation's secondary ink. */
+  --dock-ink: var(--accent);
+  --dock-secondary: var(--secondary);
+  --dock-glass-light: color-mix(in srgb, var(--selected) 90%, transparent);
+  --dock-glass-shade: color-mix(in srgb, var(--line-strong) 90%, transparent);
+  --dock-glow: color-mix(in srgb, var(--selected) 60%, transparent);
+  --dock-glow-edge: color-mix(in srgb, var(--focus) 15%, transparent);
+}
+
+.dictation-overlay .dock-stack {
+  display: none;
+  position: relative;
+  isolation: isolate;
+  flex-direction: column;
+  gap: var(--dock-gap);
+  flex: none;
+}
+.dictation-overlay:is([data-ui="handle"], [data-ui="menu"], [data-ui="active"], [data-ui="toast"]) .dock-stack {
+  display: flex;
+}
+.dictation-overlay[data-dock="left"] .dock-stack {
+  margin-left: calc(var(--dock-edge-inset) - 6px);
+}
+.dictation-overlay[data-dock="right"] .dock-stack {
+  margin-right: calc(var(--dock-edge-inset) - 6px);
+}
+.dictation-overlay[data-dock="bottom"] .dock-stack {
+  flex-direction: row;
+  margin-bottom: calc(var(--dock-edge-inset) - 6px);
+}
+.dictation-overlay .dock-stack > button {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: var(--dock-size);
+  height: var(--dock-size);
+  padding: 0;
+  min-height: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: color-mix(in oklab, var(--dock-ink) var(--dock-energy, 0%), var(--dock-idle-ink, var(--dock-secondary)));
+}
+.dictation-overlay .dock-trigger { --dock-idle-ink: var(--dock-ink); }
+
+.dictation-overlay :is(.dock-surface, .dock-face, .dock-reflection) {
+  position: absolute;
+  pointer-events: none;
+  opacity: 0;
+}
+
+.dictation-overlay :is(.dock-surface, .dock-reflection) {
+  inset: calc(-1 * var(--dock-surface-end)) calc(-1 * var(--dock-surface-depth));
+}
+.dictation-overlay[data-dock="bottom"] :is(.dock-surface, .dock-reflection) {
+  inset: calc(-1 * var(--dock-surface-depth)) calc(-1 * var(--dock-surface-end));
+}
+.dictation-overlay .dock-surface {
+  z-index: -1;
+  border-radius: 19px;
+  overflow: clip;
+  background:
+    radial-gradient(ellipse at 11% 17%, var(--dock-glow), transparent 62%),
+    linear-gradient(155deg, var(--dock-glass-light), var(--dock-glass-shade));
+  backdrop-filter: blur(18px) saturate(130%);
+  box-shadow: inset 0 0 0 1px rgb(227 235 250 / 42%), 0 5px 15px rgb(20 35 62 / 24%);
+}
+
+.dictation-overlay .dock-reflection { z-index: -2; }
+.dictation-overlay .dock-rim { display: none; pointer-events: none; }
+.dictation-overlay:is([data-ui="menu"], [data-ui="toast"]) .dock-surface { pointer-events: auto; }
+
+.dictation-overlay .dock-face {
+  inset: 0;
+  display: grid;
+  place-items: center;
+  border-radius: 10px;
+}
+.dictation-overlay:is([data-ui="menu"], [data-ui="active"], [data-ui="toast"]) .dock-surface,
+.dictation-overlay:is([data-ui="menu"], [data-ui="toast"]) .dock-face { opacity: 1; }
+.dictation-overlay :is(.dock-face, .dock-stack .controls :is(#record, #cancel))::after {
+  content: "";
+  position: absolute;
+  inset: 1px;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px rgb(210 233 255 / 85%);
+  pointer-events: none;
+  opacity: 0;
+}
+.dictation-overlay .dock-stack > button:is([data-selected], [aria-expanded="true"], :active) .dock-face::after,
+.dictation-overlay .dock-stack .controls :is(#record, #cancel):enabled:is(:hover, :active)::after {
+  opacity: 1;
+}
+.dictation-overlay .dock-stack > button:focus-visible { outline: 2px solid var(--dock-accent); outline-offset: 1px; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .dictation-overlay .dock-stack > button { transition: color 100ms ease; }
+  .dictation-overlay :is(.dock-face, .dock-stack .controls :is(#record, #cancel))::after { transition: opacity 130ms ease; }
+  .dictation-overlay :is(.dock-surface, .dock-rim, .dock-reflection)::before {
+    content: "";
+    position: absolute;
+    inset: 0 auto auto 0;
+    width: 112px;
+    height: 112px;
+    translate: calc(var(--dock-light-x, 0px) - 50%) calc(var(--dock-light-y, 0px) - 50%);
+    opacity: 0;
+    transition: opacity 150ms ease;
+  }
+  .dictation-overlay .dock-surface::before {
+    background: radial-gradient(circle, var(--dock-glow), var(--dock-glow-edge) 35%, transparent 70%);
+  }
+  .dictation-overlay .dock-reflection::before {
+    width: 92px;
+    height: 36px;
+    translate: calc(var(--dock-light-x, 0px) - 50%) calc(var(--dock-light-y, 0px) - 50% + 20px);
+    background: radial-gradient(ellipse, color-mix(in srgb, var(--focus) 42%, transparent), transparent 72%);
+    filter: blur(7px);
+  }
+  .dictation-overlay:is([data-ui="menu"], [data-ui="active"]) [data-lit] .dock-reflection,
+  .dictation-overlay:is([data-ui="menu"], [data-ui="active"]) [data-lit] :is(.dock-surface, .dock-rim, .dock-reflection)::before { opacity: 1; }
+
+  @supports (mask-composite: exclude) {
+    .dictation-overlay .dock-rim {
+      position: absolute;
+      inset: 0;
+      display: block;
+      padding: 1.5px;
+      border-radius: inherit;
+      mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+      mask-composite: exclude;
+    }
+    .dictation-overlay .dock-rim::before {
+      background: radial-gradient(circle, var(--card) 12%, var(--selected) 32%, var(--focus) 53%, transparent 70%);
+    }
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .dictation-overlay .dock-surface { background: var(--selected); backdrop-filter: none; }
+}
+@media (forced-colors: active) {
+  .dictation-overlay .dock-surface { background: Canvas; border: 1px solid CanvasText; }
+  .dictation-overlay :is(.dock-surface, .dock-rim, .dock-reflection)::before { display: none; }
+  .dictation-overlay :is(.dock-face, .dock-stack .controls :is(#record, #cancel))::after { border: 1px solid Highlight; }
+}
+
+/* Voice assistant shares the dock's native-size icon and glass face. */
+.dictation-overlay .skydive-trigger[hidden] { display: none; }
+.dictation-overlay .skydive-trigger { --dock-idle-ink: var(--dock-ink); cursor: pointer; }
+.dictation-overlay .skydive-trigger[aria-pressed="true"] {
+  color: var(--focus);
+}
+.dictation-overlay .skydive-trigger[aria-pressed="true"] .dock-face {
+  background: color-mix(in srgb, var(--focus) 14%, transparent);
+}
+.dictation-overlay .skydive-trigger .voice-pause { display: none; }
+.dictation-overlay .skydive-trigger[aria-pressed="true"] .voice-wave { display: none; }
+.dictation-overlay .skydive-trigger[aria-pressed="true"] .voice-pause { display: initial; }
+.dictation-overlay .skydive-trigger[data-phase="error"] { color: var(--danger); }
+.dictation-overlay .skydive-trigger:disabled { opacity: .65; cursor: wait; }
+@media (prefers-reduced-motion: no-preference) {
+  .dictation-overlay .skydive-trigger[data-phase="working"] svg {
+    animation: skydive-working 1.2s ease-in-out infinite alternate;
+  }
+  @keyframes skydive-working { from { opacity: .45; } to { opacity: 1; } }
+}
+
+.dictation-overlay:is([data-ui="handle"], [data-ui="menu"], [data-ui="toast"]) :is(.dock-stack, .dock-surface, .dock-stack > button:enabled) {
+  cursor: grab;
+}
+.dictation-overlay:is([data-ui="handle"], [data-ui="menu"], [data-ui="toast"]) :is(.dock-stack, .dock-surface, .dock-stack > button:enabled):active {
+  cursor: grabbing;
+}
+.dictation-overlay .skydive-trigger:disabled { cursor: wait; }
+
+.dictation-overlay .dock-handle {
+  position: absolute;
+  inset: -9px auto -9px calc(-1 * var(--dock-edge-inset));
+  width: 18px;
+  /* Center the handle over the middle slot while keeping it in the drag button. */
+  translate: 0 var(--dock-step);
+}
+
+.dictation-overlay .dock-handle::before {
+  content: "";
+  position: absolute;
+  inset: 6px auto 6px var(--dock-handle-offset);
+  width: var(--dock-handle-thickness);
+  border-radius: 0 999px 999px 0;
+  background: linear-gradient(var(--line), var(--line-strong));
+  box-shadow: inset 0 0 0 1px rgb(223 232 245 / 40%);
+  transform-origin: left center;
+  pointer-events: none;
+}
+.dictation-overlay[data-dock="right"] .dock-handle {
+  left: auto;
+  right: calc(-1 * var(--dock-edge-inset));
+}
+.dictation-overlay[data-dock="right"] .dock-handle::before {
+  left: auto;
+  right: var(--dock-handle-offset);
+  border-radius: 999px 0 0 999px;
+  transform-origin: right center;
+}
+.dictation-overlay[data-dock="bottom"] .dock-handle {
+  inset: auto -9px calc(-1 * var(--dock-edge-inset));
+  width: auto;
+  height: 18px;
+  translate: var(--dock-step) 0;
+}
+.dictation-overlay[data-dock="bottom"] .dock-handle::before {
+  inset: auto 6px var(--dock-handle-offset);
+  width: auto;
+  height: var(--dock-handle-thickness);
+  border-radius: 999px 999px 0 0;
+  transform-origin: center bottom;
+}
+.dictation-overlay:not([data-ui="handle"]) .dock-handle { opacity: 0; pointer-events: none; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .dictation-overlay {
+    --dock-open-ease: cubic-bezier(.23, 1, .32, 1);
+    --dock-close-ease: cubic-bezier(.4, 0, .2, 1);
+  }
+
+  /* The glass and the edge strip are two shapes of the same surface. */
+  .dictation-overlay .dock-stack {
+    --dock-fold-end: calc(var(--dock-step) + 6px - 3px * var(--dock-proximity, 0));
+    --dock-fold-depth: calc(var(--dock-size) + 2 * var(--dock-surface-depth) - var(--dock-handle-thickness) - 3px * var(--dock-proximity, 0));
+    --dock-folded: var(--dock-fold-end) var(--dock-fold-depth) var(--dock-fold-end) 0;
+  }
+  .dictation-overlay[data-dock="right"] .dock-stack {
+    --dock-folded: var(--dock-fold-end) 0 var(--dock-fold-end) var(--dock-fold-depth);
+  }
+  .dictation-overlay[data-dock="bottom"] .dock-stack {
+    --dock-folded: var(--dock-fold-depth) var(--dock-fold-end) 0 var(--dock-fold-end);
+  }
+
+  .dictation-overlay .dock-handle::before { display: none; }
+  .dictation-overlay .dock-surface {
+    opacity: 1;
+    border-radius: 4px;
+    clip-path: inset(var(--dock-folded) round 8px);
+    transition: clip-path 180ms var(--dock-close-ease), border-radius 180ms var(--dock-close-ease);
+  }
+  .dictation-overlay:is([data-ui="menu"], [data-ui="active"], [data-ui="toast"]) .dock-surface {
+    border-radius: 19px;
+    clip-path: inset(-12px round 19px);
+    transition: clip-path 270ms var(--dock-open-ease), border-radius 270ms var(--dock-open-ease);
+  }
+  @starting-style {
+    .dictation-overlay:is([data-ui="menu"], [data-ui="active"], [data-ui="toast"]) .dock-surface {
+      border-radius: 4px;
+      clip-path: inset(var(--dock-folded) round 8px);
+    }
+  }
+  .dictation-overlay .dock-surface::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(150deg, var(--line), var(--line-strong));
+    opacity: 1;
+    transition: opacity 160ms ease;
+  }
+  .dictation-overlay:is([data-ui="menu"], [data-ui="active"], [data-ui="toast"]) .dock-surface::after { opacity: 0; }
+
+  .dictation-overlay .dock-face { transition: opacity 90ms ease; }
+  .dictation-overlay[data-ui="menu"] .dock-face {
+    transition: opacity 150ms var(--dock-open-ease) var(--dock-reveal-delay);
+  }
+  .dictation-overlay .dock-trigger { --dock-reveal-delay: 56ms; }
+  .dictation-overlay .dock-note-trigger { --dock-reveal-delay: 90ms; }
+  .dictation-overlay .skydive-trigger { --dock-reveal-delay: 115ms; }
+  .dictation-overlay .dock-reflection { transition: opacity 140ms ease; }
+  .dictation-overlay .dock-stack > .controls {
+    transition: opacity 140ms var(--dock-open-ease);
+  }
+  .dictation-overlay[data-ui="active"] .dock-stack > .controls {
+    transition-delay: 56ms;
+  }
+}
+
+/* Dragging snap-zone overlay (full workArea) */
+.dictation-overlay[data-ui="dragging"] .overlay-stage { display: none; }
+.dictation-overlay[data-ui="dragging"] .drag-overlay {
+  position: fixed;
+  inset: 0;
+  display: block;
+  background: rgb(0 0 0 / 22%);
+  cursor: grabbing;
+  animation: fade-in 140ms ease;
+}
+@keyframes fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.dictation-overlay .drop-zone {
+  position: fixed;
+  border-radius: 40px;
+  background: rgb(255 255 255 / 46%);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgb(255 255 255 / 55%);
+  box-shadow: 0 8px 32px rgb(0 0 0 / 16%);
+  transition:
+    background 160ms ease,
+    transform 180ms cubic-bezier(.22, 1, .36, 1),
+    box-shadow 180ms ease,
+    border-color 160ms ease;
+  pointer-events: none;
+}
+.dictation-overlay .drop-zone-left {
+  left: 6px;
+  top: 50%;
+  width: 72px;
+  height: 144px;
+  transform: translateY(-50%);
+}
+.dictation-overlay .drop-zone-right {
+  right: 6px;
+  top: 50%;
+  width: 72px;
+  height: 144px;
+  transform: translateY(-50%);
+}
+.dictation-overlay .drop-zone-bottom {
+  bottom: 6px;
+  left: 50%;
+  width: 144px;
+  height: 72px;
+  transform: translateX(-50%);
+}
+.dictation-overlay .drop-zone.is-active {
+  background: rgb(255 255 255 / 88%);
+  border-color: rgb(255 255 255 / 95%);
+  box-shadow: 0 12px 40px rgb(255 255 255 / 32%), 0 8px 28px rgb(0 0 0 / 22%);
+}
+.dictation-overlay .drop-zone-left.is-active {
+  transform: translateY(-50%) scale(1.08);
+}
+.dictation-overlay .drop-zone-right.is-active {
+  transform: translateY(-50%) scale(1.08);
+}
+.dictation-overlay .drop-zone-bottom.is-active {
+  transform: translateX(-50%) scale(1.08);
+}
+.dictation-overlay .drag-ghost {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  background: var(--brand-deep);
+  border: 1px solid rgb(255 255 255 / 35%);
+  color: #fff;
+  display: grid;
+  place-items: center;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 45%);
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+}
+
+.dictation-overlay .live-caption:not([hidden]) {
+  display: block;
+  max-width: 340px;
+  padding: 7px 12px;
+  border-radius: 12px;
+  border: 1px solid rgb(255 255 255 / 20%);
+  background: color-mix(in srgb, var(--brand-deep) 92%, transparent);
+  color: #f5f5f5;
+  font-size: 13px;
+  line-height: 1.45;
+  text-align: left;
+  word-break: break-word;
+  pointer-events: none;
+}
+.dictation-overlay[data-dock="bottom"] .live-caption:not([hidden]) {
+  max-width: 480px;
+  text-align: center;
+}
+.dictation-overlay .dock-stack > .controls {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  grid-template: "record" var(--dock-size) "meter" var(--dock-size) "cancel" var(--dock-size) / var(--dock-size);
+  gap: var(--dock-gap);
+  place-items: center;
+  pointer-events: none;
+  opacity: 0;
+}
+.dictation-overlay[data-dock="bottom"] .dock-stack > .controls {
+  grid-template: "record meter cancel" var(--dock-size) / var(--dock-size) var(--dock-size) var(--dock-size);
+}
+.dictation-overlay:is([data-ui="active"], [data-ui="toast"]) .dock-stack > .controls { opacity: 1; }
+.dictation-overlay .controls :is(#record, #cancel) { display: none; }
+.dictation-overlay[data-ui="active"]:is([data-state="requesting"], [data-state="recording"]) .controls :is(#record, #cancel):not([hidden]) {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--dock-size);
+  height: var(--dock-size);
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--dock-ink);
+  pointer-events: auto;
+}
+.dictation-overlay #record { grid-area: record; }
+.dictation-overlay #cancel { grid-area: cancel; }
+.dictation-overlay .controls :is(#record, #cancel) span { display: none; }
+.dictation-overlay .controls :is(#record, #cancel) .icon {
+  width: 19px;
+  height: 19px;
+  margin-inline-end: 0;
+}
+.dictation-spinner { display: none; }
+.dictation-overlay[data-ui="active"]:not([data-state="recording"]) .dictation-spinner {
+  display: block;
+  grid-area: meter;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  border: 2px solid color-mix(in oklab, var(--dock-ink) 22%, transparent);
+  border-top-color: var(--dock-ink);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .dictation-overlay .dictation-spinner { animation: dictation-spin 720ms linear infinite; }
+}
+@keyframes dictation-spin {
+  to { transform: rotate(360deg); }
+}
+.dictation-overlay #status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.dictation-overlay[data-ui="toast"] #status {
+  top: 0;
+  left: calc(100% + 10px);
+  width: max-content;
+  max-width: min(320px, calc(100vw - 72px));
+  height: auto;
+  padding: 9px 12px;
+  clip-path: none;
+  border-radius: 10px;
+  background: var(--brand);
+  color: var(--on-accent);
+  box-shadow: 0 4px 14px rgb(20 35 62 / 18%);
+}
+.dictation-overlay[data-dock="right"][data-ui="toast"] #status {
+  right: calc(100% + 10px);
+  left: auto;
+}
+.dictation-overlay[data-dock="bottom"][data-ui="toast"] #status {
+  top: auto;
+  bottom: calc(100% + 11px);
+  left: 50%;
+  translate: -50% 0;
+}
+[data-state="recording"] .dictation-meter {
+  display: flex;
+  height: 24px;
+  align-items: center;
+  gap: 2px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--brand-deep);
+}
+.dictation-overlay[data-state="recording"] .dictation-meter {
+  grid-area: meter;
+  flex-direction: column;
+  width: 24px;
+  height: auto;
+  gap: 1.25px;
+  padding: 0;
+  background: transparent;
+}
+.dictation-overlay[data-dock="bottom"][data-state="recording"] .dictation-meter {
+  flex-direction: row;
+  width: auto;
+  height: 24px;
+  gap: 1.25px;
+  padding: 0;
+}
+.dictation-meter i {
+  width: 2px;
+  height: var(--level, 2px);
+  border-radius: 2px;
+  background: #fff;
+}
+.dictation-overlay[data-state="recording"] .dictation-meter i {
+  width: var(--level, 4px);
+  height: 2px;
+  background: var(--dock-ink);
+}
+.dictation-overlay[data-dock="bottom"][data-state="recording"] .dictation-meter i {
+  width: 2px;
+  height: var(--level, 3px);
+}

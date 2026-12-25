@@ -8,7 +8,7 @@ Contract:
   non-threshold counts, calls without results and a new human turn never
   trigger it; hidden runtime user items are transparent. Truncated scans with
   unknown streak boundaries fail closed.
-- Only the main coding agent on GLM-5.2-and-later and DeepSeek models.
+- Only main and notebook page coding agents on GLM-5.2-and-later and DeepSeek models.
   Arguments and tool output never reach the reminder text.
 - A retried call stages a single pending item or reuses an admitted reminder.
   Legacy runs persist through on_llm_end; the bridge owns request-time writes.
@@ -396,6 +396,24 @@ async def test_gating(model_name, agent, is_subagent, completed_calls):
 
     assert _reminders(input_items) == []
     assert context.pending_repeated_tool_reminder_items == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_name", _REPRESENTATIVE_MODELS)
+@pytest.mark.parametrize("completed_calls", [3, 5, 8])
+@pytest.mark.parametrize("is_subagent", [False, True])
+async def test_notebook_coding_entry_point_reuses_reminder_and_keeps_subagent_gate(
+    model_name, completed_calls, is_subagent,
+):
+    context, _ = _context(model_name, is_subagent=is_subagent)
+    input_items = [_human(), *_turns(*[_call(str(i)) for i in range(completed_calls)])]
+    await _start(RepeatedToolReminderProcessor(), context, input_items,
+                 agent=_agent(name="JournalInteractiveCode"))
+    assert len(_reminders(input_items)) == (0 if is_subagent else 1)
+    if not is_subagent:
+        assert _reminders(input_items)[0]["content"] == build_repeated_tool_reminder_text(
+            "run_cmd", completed_calls,
+        )
 
 
 @pytest.mark.asyncio

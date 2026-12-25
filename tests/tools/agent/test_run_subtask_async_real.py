@@ -1,5 +1,5 @@
 """
-Real-LLM verification for run_subtask(async=True) — acceptance criterion #3:
+Real-LLM verification for background run_subtask execution — acceptance criterion #3:
 
 "Async mode confirms observable background SubAgent execution, extra-cache
 cleanup after completion, and the parent Agent receiving the Subagent
@@ -32,7 +32,6 @@ import unittest
 
 from agents import RunContextWrapper
 
-from siada.entrypoint import _configure_litellm, set_current_provider
 from siada.entrypoint.interaction.running_config import RunningConfig
 from siada.foundation.code_agent_context import CodeAgentContext
 from siada.io.io import InputOutput
@@ -71,10 +70,6 @@ def _make_tool_context(run_ctx: RunContextWrapper):
 
 
 class TestRunSubtaskAsyncReal(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        set_current_provider(_PROVIDER)
-        _configure_litellm()
-
     async def test_async_mode_returns_immediately_then_notifies_parent(self):
         with tempfile.TemporaryDirectory() as workspace:
             session = _build_real_session(workspace)
@@ -95,7 +90,7 @@ class TestRunSubtaskAsyncReal(unittest.IsolatedAsyncioTestCase):
             try:
                 ack = await run_subtask.on_invoke_tool(
                     _make_tool_context(run_ctx),
-                    json.dumps({"instruction": instruction, "async": True}),
+                    json.dumps({"instruction": instruction}),
                 )
             except Exception as exc:  # noqa: BLE001 - integration guard
                 self.skipTest(f"Real LLM unavailable: {exc}")
@@ -105,9 +100,10 @@ class TestRunSubtaskAsyncReal(unittest.IsolatedAsyncioTestCase):
 
             # 1. Returns immediately: acknowledgement text, not the sub-agent's
             # actual answer, and well under a real LLM round-trip.
-            self.assertIn("background", ack)
-            self.assertNotIn("completed", ack)  # the ack is not the completion notification
-            self.assertLess(elapsed_ack, 2.0, "run_subtask(async=True) should not block on the LLM call")
+            receipt = json.loads(ack)
+            self.assertEqual(set(receipt), {"agent_id", "task_id"})
+            self.assertEqual(receipt["agent_id"], context.sub_agent_items[0].id)
+            self.assertLess(elapsed_ack, 2.0, "run_subtask should not block on the LLM call")
 
             # 2. Background task observably running.
             session_id = context.session_id

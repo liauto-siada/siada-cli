@@ -100,6 +100,11 @@ export function filterSessions(
   const lowerQuery = query.toLowerCase();
   
   return sessions.filter(session => {
+    // Search in custom display name
+    if (session.displayName && session.displayName.toLowerCase().includes(lowerQuery)) {
+      return true;
+    }
+
     // Search in first user message
     if (session.firstUserMessage.toLowerCase().includes(lowerQuery)) {
       return true;
@@ -107,6 +112,11 @@ export function filterSessions(
     
     // Search in session ID
     if (session.sessionId.toLowerCase().includes(lowerQuery)) {
+      return true;
+    }
+
+    // Search in project name (helpful in all-projects scope)
+    if (session.projectName && session.projectName.toLowerCase().includes(lowerQuery)) {
       return true;
     }
     

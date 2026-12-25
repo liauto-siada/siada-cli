@@ -1,4 +1,4 @@
-"""Local budget projection for typed images on LiteLLM-backed routes."""
+"""Local token budget projection for typed images on Chat-compatible routes."""
 
 from __future__ import annotations
 

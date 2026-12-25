@@ -42,7 +42,8 @@ async def test_cache_diagnostics_cover_real_main_and_verifier_bodies(goal_reques
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", [
-    "gpt-5.4", "gpt-6-astra", "gpt-6-luna", "gpt-6.2-astra", "gpt-6.2-sol",
+    "gpt-5.4", "gpt-6-astra", "gpt-6-luna", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra",
+    "gpt-7-nova",
 ])
 @pytest.mark.parametrize("streaming", [False, True], ids=["run", "streamed"])
 @pytest.mark.parametrize("subagent_enabled", [False, True], ids=["subagents-off", "subagents-on"])
@@ -57,9 +58,17 @@ async def test_main_and_verifier_wire_requests_preserve_cache_prefix(
     )
     pair.assert_cache_prefix_matches()
     assert pair.main["model"] == model_name
+    if model_name in ("gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra", "gpt-7-nova"):
+        assert "instructions" not in pair.main
+        instructions = pair.main["input"][0]["content"]
+    else:
+        instructions = pair.main["instructions"]
     if model_name in ("gpt-6.2-astra", "gpt-6.2-sol"):
-        assert "# Coding Style" in pair.main["instructions"]
-        assert "Disclosure in progress updates alone is not enough." in pair.main["instructions"]
+        assert "# Coding Style" in instructions
+        assert "Disclosure in progress updates alone is not enough." in instructions
+    if model_name in ("gpt-6.3-astra", "gpt-7-nova"):
+        assert "# Completing the user's task" in instructions
+        assert "Exercise independent judgment." in instructions
     assert pair.main["reasoning"] == {"effort": "high", "summary": "detailed", "context": "all_turns"}
     assert pair.main["max_output_tokens"] == 1024
     assert pair.main["parallel_tool_calls"] is True
@@ -69,13 +78,70 @@ async def test_main_and_verifier_wire_requests_preserve_cache_prefix(
     assert pair.verifier["stream"] is True
     assert "text" not in pair.verifier
     tool_names = [tool.get("name", tool["type"]) for tool in pair.main["tools"]]
+    assert ("curr_time" in tool_names) is (model_name in {"gpt-6.3-astra", "gpt-7-nova"})
     assert "apply_patch" in tool_names
     assert ("run_subtask" in tool_names) is subagent_enabled
     assert ("mcp_lookup" in tool_names) is with_mcp
-    assert ("- long-horizon:" in pair.main["instructions"]) is bool(activated_skill_names)
+    for tool in pair.main["tools"]:
+        if tool.get("name") == "run_subtask":
+            assert set(tool["parameters"]["properties"]) == {"instruction", "agent", "fork", "display_name"}
+            assert "short sleep in the main session" in tool["description"]
+        if tool["type"] == "function":
+            if tool["name"] == "mcp_lookup":
+                assert tool["strict"] is False
+            else:
+                assert "strict" not in tool
+    assert ("- long-horizon:" in instructions) is bool(activated_skill_names)
     assert any(item.get("encrypted_content") == "synthetic_seed" for item in pair.main["input"])
     assert any(item.get("type") == "apply_patch_call" for item in pair.main["input"])
     assert any(item.get("type") == "function_call_output" for item in pair.main["input"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_orca_respects_dynamic_tools_on_main_and_verifier(goal_request_fixture, streaming):
+    pair = await goal_request_fixture.run_pair(
+        model_name="gpt-6.3-astra", streaming=streaming, with_mcp=True, with_orca=True,
+    )
+    pair.assert_cache_prefix_matches()
+    names = [tool.get("name", tool["type"]) for tool in pair.main["tools"]]
+    assert names[:2] == ["mcp_lookup", "host_only"]
+    assert names.count("read_file") == names.count("curr_time") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("model_name", ["gpt-6.3-astra", "gpt-6.3-sol", "gpt-6.10-luna", "gpt-7"])
+async def test_gpt_clock_is_on_demand(goal_request_fixture, streaming, model_name):
+    pair = await goal_request_fixture.run_pair(model_name=model_name, streaming=streaming)
+    pair.assert_cache_prefix_matches()
+    assert "instructions" not in pair.main
+    clocks = [t for t in pair.main["tools"] if t.get("name") == "curr_time"]
+    assert len(clocks) == 1 and clocks[0]["type"] == "function"
+    assert clocks[0]["parameters"]["properties"] == {}
+    assert not any(t.get("name") == "clock" for t in pair.main["tools"])
+    for items in (pair.main["input"], pair.verifier["input"], pair.persisted_items):
+        assert "<current_time_reminder>" not in json.dumps(items)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True], ids=["run", "streamed"])
+@pytest.mark.parametrize("model_name", ["gpt-5.4", "gpt-6.2-astra", "gpt-6.3-astra"])
+async def test_migrated_jsonl_replays_identical_responses_requests(
+    goal_request_fixture, tmp_path, model_name, streaming,
+):
+    options = {
+        "workspace": tmp_path / "shared-workspace",
+        "model_name": model_name, "streaming": streaming, "subagent_enabled": True,
+        "activated_skill_names": {"long-horizon"}, "with_mcp": True,
+    }
+    legacy = await goal_request_fixture.run_pair(**options)
+    migrated = await goal_request_fixture.run_pair(**options, jsonl=True)
+    legacy.assert_cache_prefix_matches()
+    migrated.assert_cache_prefix_matches()
+    assert migrated.main == legacy.main
+    assert migrated.verifier == legacy.verifier
+    assert migrated.persisted_items == legacy.persisted_items
 
 
 @pytest.mark.asyncio
@@ -89,7 +155,13 @@ async def test_repeated_request_pairs_keep_current_reasoning_settings(goal_reque
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("missing_field", ["subagent_enabled", "activated_skill_names"])
-async def test_request_fixture_reproduces_omitted_fork_fields(goal_request_fixture, monkeypatch, missing_field):
+@pytest.mark.parametrize(("model_name", "expected_error"), [
+    ("gpt-5.4", "request parameter changed: instructions"),
+    ("gpt-6.3-astra", "input prefix changed"),
+])
+async def test_request_fixture_reproduces_omitted_fork_fields(
+    goal_request_fixture, monkeypatch, missing_field, model_name, expected_error,
+):
     from siada.foundation.code_agent_context import CodeAgentContext
 
     original_construct = CodeAgentContext.model_construct
@@ -100,8 +172,10 @@ async def test_request_fixture_reproduces_omitted_fork_fields(goal_request_fixtu
 
     # Reintroduce each original defect in memory, without editing production files.
     monkeypatch.setattr(CodeAgentContext, "model_construct", classmethod(omit_prompt_field))
-    pair = await goal_request_fixture.run_pair(subagent_enabled=False, activated_skill_names={"long-horizon"})
-    with pytest.raises(AssertionError, match="request parameter changed: instructions"):
+    pair = await goal_request_fixture.run_pair(
+        model_name=model_name, subagent_enabled=False, activated_skill_names={"long-horizon"},
+    )
+    with pytest.raises(AssertionError, match=expected_error):
         pair.assert_cache_prefix_matches()
 
 

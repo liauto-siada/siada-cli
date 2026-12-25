@@ -69,11 +69,11 @@ workflow、goal 的 Harness 专有控制协议、plan-mode 和问答工具、`pr
 
 | 设计点 | DeepSeek Harness `dsh@0.2.1-rc.2` | Siada 现有实现 |
 | --- | --- | --- |
-| 工具入口 | 普通 `subagent` 与 `subagent_fork` 分别绑定 spawn / fork provider。 | 合并为 `run_subtask(instruction, agent, fork, async)`；工具参数、执行回调和审批检查保持不变。 |
+| 工具入口 | 普通 `subagent` 与 `subagent_fork` 分别绑定 spawn / fork provider。 | 统一使用 `run_subtask` 后台启动，`fork` 控制通用子 agent 的上下文继承。 |
 | 独立角色 | 普通子 agent 默认继承父级 preset 的配置，但不继承会话；部署可通过允许列表开放 `agent_preset` 选择。fork 不支持独立 preset。 | 不指定 `agent` 时使用通用 SubTaskAgent；指定时读取用户定义角色，并叠加无人值守规则、工具限制、预加载技能、MCP、effort 和 model。指定角色会忽略 `fork`，不是同时继承父 prompt 与独立角色。 |
 | fork 历史 | 捕获截至最后一个 `turn/end` 的已完成轮次，明确排除进行中轮次。 | 从 FileSession 复制当前有效上下文，不按 `turn/end` 切片；说明为快照而非后续会话同步，不承诺排除当前轮次。 |
 | fork 身份 | 新子 agent 作用域继承 preset 配置；委派身份与父 agent 返回说明使用运行时上下文或任务消息，不额外改变系统提示词前缀。 | 继承父系统提示词和实际工具列表，子任务输入保持原样；专属身份与返回说明未移植，留待后续统一处理。 |
-| 返回与继续通信 | 工具立即返回持久子 agent id；进程内子 agent 可用 `send_message` 报告结果并接受后续消息。 | 默认等待最终结果；`async=True` 返回后台任务 id，角色 `background: true` 强制后台。结果由运行时注入，不宣称支持 `send_message` 或按 id 续聊。 |
+| 返回与继续通信 | 工具立即返回持久子 agent id；进程内子 agent 可用 `send_message` 报告结果并接受后续消息。 | 工具在首轮受理后返回 `agent_id` 和 `task_id`。父 agent 可直接用 `agent_id` 等待或续派，用 `task_id` 关联完成通知。 |
 | 模型与目录 | 工具可按配置开放 provider / model / effort 和 `cwd` 参数。 | 工具没有这些直接参数；模型取子 agent 配置或角色定义，工作目录沿用父 context。 |
 | 递归与权限 | provider 能力、深度限制及子作用域权限由 Harness 校验。 | 保留 Siada 的总开关、递归开关、深度与并发限制和 `is_subagent` 运行时检查；不照搬上游“任何需要审批的操作都会自动拒绝”的保证。 |
 

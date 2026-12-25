@@ -1,14 +1,22 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Box, Text, getBoundingBox, type DOMElement } from '@jrichman/ink';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Box, Text, getBoundingBox, useApp, useStdout, type DOMElement } from '@jrichman/ink';
 import { useKeypress } from '../../hooks/useKeypress.js';
 import { useMouseTracking } from '../../hooks/useMouseTracking.js';
 import type { DiffFileSummary, DiffViewState } from '../../hooks/useAcp/types.js';
-import { gitDiffLines, middleTruncate, sliceByWidth } from '../../utils/gitDiff.js';
+import { gitDiffLines, middleTruncate, sliceByWidth, sliceStartOffsetByWidth } from '../../utils/gitDiff.js';
 import { buildGitGraph, renderGitGraphRow, renderWorkingTreeGraph } from '../../utils/gitGraph.js';
 import { colors } from '../../utils/colors.js';
 import { sanitizeTerminalText } from '../../utils/programStatus.js';
+import { sgrMouseMotionButton, SGR_HOVER, SGR_LEFT_DRAG } from '../../utils/terminalMouse.js';
 import { useThemeVersion } from '../../themes/index.js';
 import stringWidth from '../../utils/terminalWidth.js';
+import { copySelectionToClipboard } from '../../utils/clipboard.js';
+import { HISTORY_TIPS } from '../../constants/tips.js';
+import {
+  ConversationSelectionLayout, DiffTextSelection, buildCompactRowSource,
+  createSelectionFrame, SELECTION_FRAME_MS,
+  type RowAnchor, type SelectionPoint, type SelectionTextSource, type SelectionUnit, type VisibleRowSlice,
+} from '../../utils/conversationSelection.js';
 
 type PatchTone = 'meta' | 'hunk' | 'add' | 'remove' | 'context';
 
@@ -62,6 +70,13 @@ function commitRefs(refs: string): string {
   return [...new Set(names)].join(' · ');
 }
 
+function formatFileRowText(file: DiffFileSummary): string {
+  const count = file.binary ? 'bin'
+    : [file.additions > 0 ? `+${file.additions}` : '',
+      file.deletions > 0 ? `−${file.deletions}` : ''].filter(Boolean).join(' ');
+  return `${file.status} ${file.path}${count ? ` ${count}` : ''}`;
+}
+
 function relativeTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return '';
   const elapsed = Math.max(0, Math.floor(Date.now() / 1000) - seconds);
@@ -91,6 +106,8 @@ export function GitDiffView({ view, width, height, onClose, onToggleFile, onTogg
 }) {
   useThemeVersion();
   useMouseTracking();
+  const { stdout } = useStdout();
+  const { selection } = useApp();
   const [selected, setSelected] = useState(0);
   const [scrollTop, setScrollTop] = useState(0);
   const [scrollLeft, setScrollLeft] = useState(0);
@@ -98,18 +115,105 @@ export function GitDiffView({ view, width, height, onClose, onToggleFile, onTogg
   const [section, setSection] = useState<'files' | 'history'>('files');
   const [selectedCommit, setSelectedCommit] = useState(0);
   const [historyScrollTop, setHistoryScrollTop] = useState(0);
-  const [historyCollapsed, setHistoryCollapsed] = useState(false);
+  const [historyCollapsed, setHistoryCollapsed] = useState(true);
+  const [copyNotice, setCopyNotice] = useState<string | null>(null);
   const rootRef = useRef<DOMElement | null>(null);
+  const bodyRef = useRef<DOMElement | null>(null);
   const scrollbarRef = useRef<DOMElement | null>(null);
   const historyBoxRef = useRef<DOMElement | null>(null);
   const historyToggleRef = useRef<DOMElement | null>(null);
+  const historyListRef = useRef<DOMElement | null>(null);
   const workingTreeRowRef = useRef<DOMElement | null>(null);
   const historyRowRefs = useRef(new Map<string, DOMElement>());
+  const historySelectionRowsRef = useRef(new Map<string, DOMElement>());
   const rowRefs = useRef(new Map<string, DOMElement>());
+  const bodyRowRefs = useRef(new Map<string, DOMElement>());
   const closeRef = useRef<DOMElement | null>(null);
   const toggleAllRef = useRef<DOMElement | null>(null);
-  const pressed = useRef<{ path: string; x: number; y: number; moved: boolean } | null>(null);
   const draggingBar = useRef(false);
+  const layout = useMemo(() => new ConversationSelectionLayout(), []);
+  const selectionSurface = useRef<'body' | 'history'>('body');
+  const diffSelection = useRef<DiffTextSelection | null>(null);
+  const drag = useRef<{
+    point: SelectionPoint; pointer: SelectionPoint | null;
+    filePath: string | null; historyTarget: 'working' | string | null;
+    moved: boolean; movedVertically: boolean; unit: SelectionUnit;
+  } | null>(null);
+  const lastClick = useRef<{ point: SelectionPoint; time: number; count: number } | null>(null);
+  const clipRef = useRef({ x: 0, y: 0, width: 1, height: 1 });
+  const visibleRowSlices = useRef(new Map<number, VisibleRowSlice>());
+  const observedFileTexts = useRef(new Map<number, string>());
+  const observedHistoryTexts = useRef(new Map<number, string>());
+  const updateSelectionRef = useRef<(point: SelectionPoint) => void>(() => {});
+  const selectionFrame = useMemo(() => createSelectionFrame(point => updateSelectionRef.current(point)), []);
+  const edgeTimer = useRef<ReturnType<typeof setInterval> | undefined>(undefined);
+  const stopEdgeScroll = () => { if (edgeTimer.current) clearInterval(edgeTimer.current); edgeTimer.current = undefined; };
+  const ownedSelectionRange = useRef<unknown>(undefined);
+  const ownedSelectionTextRanges = useRef<unknown>(undefined);
+  const copyGeneration = useRef(0);
+  const clipboardAbort = useRef<AbortController | null>(null);
+  const copiedText = useRef<string | null>(null);
+  const copiedResult = useRef<'pending' | 'native' | 'osc52' | 'failed' | null>(null);
+  const clearAfterCopy = useRef(false);
+  const ownsSelection = () => Boolean(
+    selection && (
+      (ownedSelectionTextRanges.current !== undefined && selection.textRanges === ownedSelectionTextRanges.current) ||
+      (ownedSelectionRange.current !== undefined && selection.rangeCount > 0 && selection.getRangeAt(0) === ownedSelectionRange.current)
+    ),
+  );
+  const paintSelection = () => {
+    if (!diffSelection.current) return;
+    diffSelection.current.paint(layout, visibleRowSlices.current, selection);
+    ownedSelectionRange.current = selection?.rangeCount ? selection.getRangeAt(0) : undefined;
+    ownedSelectionTextRanges.current = selection?.textRanges;
+  };
+  const clearSelection = () => {
+    selectionFrame.cancel(); stopEdgeScroll();
+    const hadSelection = Boolean(diffSelection.current);
+    drag.current = null;
+    diffSelection.current = null;
+    copyGeneration.current++;
+    clipboardAbort.current?.abort();
+    if (hadSelection && ownsSelection()) selection?.setRange(undefined);
+    ownedSelectionRange.current = undefined;
+    ownedSelectionTextRanges.current = undefined;
+  };
+  const copySelection = (clearAfter = false) => {
+    const text = diffSelection.current?.text() ?? '';
+    if (!text.trim()) return;
+    clearAfterCopy.current ||= clearAfter;
+    if (copiedText.current === text && copiedResult.current !== 'failed' &&
+      !(clearAfter && copiedResult.current === 'osc52')) {
+      if (clearAfter && copiedResult.current === 'native') clearSelection();
+      return;
+    }
+    clearAfterCopy.current = clearAfter;
+    copiedText.current = text;
+    copiedResult.current = 'pending';
+    clipboardAbort.current?.abort();
+    const abort = new AbortController();
+    clipboardAbort.current = abort;
+    const generation = ++copyGeneration.current;
+    void copySelectionToClipboard(text, stdout, abort.signal).then(result => {
+      if (copyGeneration.current === generation && !abort.signal.aborted) {
+        copiedResult.current = result;
+        const count = [...new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text)].length;
+        setCopyNotice(result === 'native' ? HISTORY_TIPS.copied(count) :
+          result === 'osc52' ? HISTORY_TIPS.oscCopied(count) : HISTORY_TIPS.copyFailed);
+        if (result === 'native' && clearAfterCopy.current) clearSelection();
+      }
+    });
+  };
+  useEffect(() => () => {
+    selectionFrame.cancel(); stopEdgeScroll();
+    copyGeneration.current++; clipboardAbort.current?.abort();
+    if (ownsSelection()) selection?.setRange(undefined);
+  }, [selection, selectionFrame]);
+  useEffect(() => {
+    if (!copyNotice) return;
+    const timer = setTimeout(() => setCopyNotice(null), 2000);
+    return () => clearTimeout(timer);
+  }, [copyNotice]);
   const commits = view.commits ?? null;
   const hasHistory = Array.isArray(commits) && commits.length > 0;
   const scope = view.scope ?? 'working';
@@ -234,15 +338,18 @@ export function GitDiffView({ view, width, height, onClose, onToggleFile, onTogg
   }, [rows, files, selectedPath]);
 
   useEffect(() => {
+    clearSelection();
     setSelected(0);
     setScrollTop(0);
     setScrollLeft(0);
     setSection('files');
     setSelectedCommit(0);
     setHistoryScrollTop(0);
+    setHistoryCollapsed(true);
   }, [view.requestId]);
 
   useEffect(() => {
+    clearSelection();
     setSelected(0);
     setScrollTop(0);
     setScrollLeft(0);
@@ -368,8 +475,238 @@ export function GitDiffView({ view, width, height, onClose, onToggleFile, onTogg
     setScrollLeft(Math.round(Math.max(0, Math.min(1, ratio)) * maxHorizontal));
   };
 
+  const baseOffset = legacy ? legacyOffset : offset;
+  const totalBodyRows = legacy ? legacyRows.length : (files ? rows.length : 0);
+  const totalHistoryRows = commits ? commits.length + 1 : 0;
+  const getRowText = (rowIndex: number): string => {
+    if (legacy) return legacyRows[rowIndex]?.text ?? '';
+    const row = rows[rowIndex];
+    if (!row) return '';
+    if (row.kind === 'patch' || row.kind === 'note') return row.text;
+    return observedFileTexts.current.get(rowIndex) ?? formatFileRowText(row.file);
+  };
+  const formatHistoryRowText = (rowIndex: number): string => {
+    if (rowIndex === 0) {
+      return view.files
+        ? `Working tree ${view.files.length} ${view.files.length === 1 ? 'file' : 'files'}`
+        : 'Working tree';
+    }
+    const commit = commits?.[rowIndex - 1];
+    if (!commit) return '';
+    const refs = commitRefs(commit.refs);
+    const subject = sanitizeTerminalText(commit.subject);
+    const title = refs ? `${subject} ${sanitizeTerminalText(refs)}` : subject;
+    const authorTime = relativeTime(commit.authorTime);
+    const author = width >= 84
+      ? [sanitizeTerminalText(commit.author), authorTime].filter(Boolean).join(' · ')
+      : '';
+    return [commit.shortHash, title, author].filter(Boolean).join(' ');
+  };
+  const getHistoryRowText = (rowIndex: number): string =>
+    observedHistoryTexts.current.get(rowIndex) ?? formatHistoryRowText(rowIndex);
+  const getActiveRowText = (rowIndex: number): string =>
+    selectionSurface.current === 'history' ? getHistoryRowText(rowIndex) : getRowText(rowIndex);
+  const refreshSelectionLayout = (surface = selectionSurface.current) => {
+    if (surface === 'history') {
+      if (historyCollapsed || !historyListRef.current || !commits) {
+        visibleRowSlices.current = new Map();
+        return;
+      }
+      const bounds = getBoundingBox(historyListRef.current);
+      clipRef.current = bounds;
+      const sources = new Map<string, SelectionTextSource>();
+      for (const [id, node] of historySelectionRowsRef.current) {
+        sources.set(id, buildCompactRowSource(node));
+      }
+      layout.refresh(historySelectionRowsRef.current, bounds, sources);
+      const slices = new Map<number, VisibleRowSlice>();
+      const record = (rowIndex: number) => {
+        const entry = layout.entries.get(String(rowIndex));
+        if (entry) observedHistoryTexts.current.set(rowIndex, entry.text);
+        slices.set(rowIndex, { visStart: 0, visLen: entry?.text.length ?? 0 });
+      };
+      record(0);
+      const endCommit = Math.min(commits.length, historyOffset + historyRows);
+      for (let pos = historyOffset; pos < endCommit; pos++) {
+        record(pos + 1);
+      }
+      visibleRowSlices.current = slices;
+      return;
+    }
+    if (!bodyRef.current || totalBodyRows === 0) {
+      visibleRowSlices.current = new Map();
+      return;
+    }
+    const bounds = getBoundingBox(bodyRef.current);
+    clipRef.current = bounds;
+    layout.refresh(bodyRowRefs.current, bounds);
+    const slices = new Map<number, VisibleRowSlice>();
+    const endRow = Math.min(totalBodyRows, baseOffset + pageHeight);
+    for (let rowIndex = baseOffset; rowIndex < endRow; rowIndex++) {
+      const entry = layout.entries.get(String(rowIndex));
+      const visLen = entry?.text.length ?? 0;
+      let visStart = 0;
+      if (legacy) {
+        const raw = legacyRows[rowIndex]?.text ?? '';
+        visStart = raw ? sliceStartOffsetByWidth(raw, horizontal) : 0;
+      } else {
+        const row = rows[rowIndex];
+        if (row?.kind === 'patch') {
+          visStart = sliceStartOffsetByWidth(row.text, Math.max(0, horizontal - 2));
+        } else if (row?.kind === 'file' && entry) {
+          observedFileTexts.current.set(rowIndex, entry.text);
+        }
+      }
+      slices.set(rowIndex, { visStart, visLen });
+    }
+    visibleRowSlices.current = slices;
+  };
+  const hitBodyAnchor = (point: SelectionPoint, snap: boolean, snapRows: boolean): RowAnchor | undefined => {
+    const isHistory = selectionSurface.current === 'history';
+    const rowCount = isHistory ? totalHistoryRows : totalBodyRows;
+    if (rowCount === 0) return undefined;
+    const hit = layout.hit(point, snap, snapRows);
+    if (hit) {
+      const rowIndex = Number(hit.id);
+      const slice = visibleRowSlices.current.get(rowIndex);
+      return { row: rowIndex, offset: (slice?.visStart ?? 0) + hit.offset };
+    }
+    const clip = clipRef.current;
+    if (snap && (snapRows || (point.y >= clip.y && point.y < clip.y + clip.height))) {
+      const clampedY = Math.max(clip.y, Math.min(clip.y + clip.height - 1, point.y));
+      if (isHistory) {
+        const relY = clampedY - clip.y;
+        const rowIndex = relY === 0 ? 0 : historyOffset + relY;
+        if (rowIndex >= 0 && rowIndex < totalHistoryRows) {
+          const slice = visibleRowSlices.current.get(rowIndex);
+          return { row: rowIndex, offset: slice?.visStart ?? 0 };
+        }
+        return undefined;
+      }
+      const rowIndex = baseOffset + (clampedY - clip.y);
+      if (rowIndex >= 0 && rowIndex < totalBodyRows) {
+        const slice = visibleRowSlices.current.get(rowIndex);
+        return { row: rowIndex, offset: slice?.visStart ?? 0 };
+      }
+    }
+    return undefined;
+  };
+  const edgeTick = useRef<() => void>(() => {});
+  edgeTick.current = () => {
+    const current = drag.current;
+    if (!current?.pointer || !current.movedVertically || !diffSelection.current) {
+      stopEdgeScroll();
+      return;
+    }
+    const clip = clipRef.current;
+    const topEdge = selectionSurface.current === 'history' && historyOffset > 0 ? clip.y + 1 : clip.y;
+    const direction = current.pointer.y <= topEdge ? -1
+      : current.pointer.y >= clip.y + clip.height - 1 ? 1 : 0;
+    if (!direction) {
+      stopEdgeScroll();
+      return;
+    }
+    if (selectionSurface.current === 'history') {
+      setHistoryScrollTop(previous => {
+        const next = Math.max(0, Math.min(previous + direction, historyMaximum));
+        if (next === previous) stopEdgeScroll();
+        return next;
+      });
+      return;
+    }
+    const limit = legacy ? legacyMaximum : maximum;
+    setScrollTop(previous => {
+      const next = Math.max(0, Math.min(previous + direction, limit));
+      if (next === previous) stopEdgeScroll();
+      return next;
+    });
+  };
+  updateSelectionRef.current = point => {
+    const current = drag.current;
+    const model = diffSelection.current;
+    if (!current || !model) return;
+    current.moved ||= point.x !== current.point.x || point.y !== current.point.y;
+    current.movedVertically ||= point.y !== current.point.y;
+    current.pointer = point;
+    const clip = clipRef.current;
+    const hitPoint = selectionSurface.current === 'history' && historyOffset > 0 &&
+      current.movedVertically && point.y <= clip.y
+      ? { x: point.x, y: clip.y + 1 }
+      : point;
+    const anchor = hitBodyAnchor(hitPoint, true, true);
+    if (anchor && model.extend(anchor)) paintSelection();
+    const topEdge = selectionSurface.current === 'history' && historyOffset > 0 ? clip.y + 1 : clip.y;
+    const edge = point.y <= topEdge || point.y >= clip.y + clip.height - 1;
+    if (current.movedVertically && edge && !edgeTimer.current) {
+      edgeTimer.current = setInterval(() => edgeTick.current(), SELECTION_FRAME_MS);
+    } else if (!edge) {
+      stopEdgeScroll();
+    }
+  };
+  const prevFocusedRef = useRef(focused);
+  const prevRowsRef = useRef(rows);
+  const prevWidthRef = useRef(width);
+  const prevLegacyRef = useRef(legacy);
+  const prevCommitsRef = useRef(commits);
+  const prevViewFilesRef = useRef(view.files);
+  useLayoutEffect(() => {
+    const lostFocus = prevFocusedRef.current && !focused;
+    prevFocusedRef.current = focused;
+    if (docked && lostFocus) {
+      stopEdgeScroll();
+      setHovered(null);
+      draggingBar.current = false;
+      if (drag.current || diffSelection.current) clearSelection();
+      clipboardAbort.current?.abort();
+      return;
+    }
+    const widthChanged = prevWidthRef.current !== width;
+    prevWidthRef.current = width;
+    if (prevRowsRef.current !== rows || widthChanged || prevLegacyRef.current !== legacy) {
+      prevRowsRef.current = rows;
+      prevLegacyRef.current = legacy;
+      observedFileTexts.current.clear();
+    }
+    if (prevCommitsRef.current !== commits || widthChanged || prevViewFilesRef.current !== view.files) {
+      prevCommitsRef.current = commits;
+      prevViewFilesRef.current = view.files;
+      observedHistoryTexts.current.clear();
+    }
+    if (!diffSelection.current && !drag.current) return;
+    if (selectionSurface.current === 'history' && historyCollapsed) {
+      clearSelection();
+      return;
+    }
+    refreshSelectionLayout();
+    if (diffSelection.current && !diffSelection.current.matchesSource(getActiveRowText)) {
+      clearSelection();
+      return;
+    }
+    if (drag.current?.pointer && drag.current.moved) updateSelectionRef.current(drag.current.pointer);
+    paintSelection();
+  });
+
   useKeypress(key => {
     const isMouse = ['mousemove', 'mouseclick', 'mouserelease', 'wheelup', 'wheeldown'].includes(key.name);
+    const isSelectionCopy = key.name === 'selectioncopy' || ((key.ctrl || key.cmd) && key.name === 'c');
+    const isSelectionClear = key.name === 'selectionclear' || key.name === 'escape';
+    if (isSelectionCopy && diffSelection.current && !diffSelection.current.empty) {
+      if (key.sequence.startsWith('\x1b[<')) {
+        const rightPoint = /^\x1b\[<(\d+);(\d+);(\d+)[Mm]$/.exec(key.sequence);
+        const surfaceNode = selectionSurface.current === 'history' ? historyListRef.current : bodyRef.current;
+        if (!rightPoint || !insideBox(surfaceNode, Number(rightPoint[2]) - 1, Number(rightPoint[3]) - 1)) return;
+      } else if (docked && !focused) {
+        return;
+      }
+      selectionFrame.flush();
+      copySelection(true);
+      return;
+    }
+    if (isSelectionClear && diffSelection.current) {
+      if (docked && !focused) return;
+      clearSelection();
+      return;
+    }
     if (docked && !focused && !isMouse) return;
 
     const point = /^\x1b\[<(\d+);(\d+);(\d+)[Mm]$/.exec(key.sequence);
@@ -387,65 +724,131 @@ export function GitDiffView({ view, width, height, onClose, onToggleFile, onTogg
       }
       const inside = hitPane(x, y);
       if (key.name === 'mousemove') {
+        const button = sgrMouseMotionButton(key.sequence);
+        if (button === SGR_HOVER) {
+          draggingBar.current = false;
+          if (drag.current) {
+            selectionFrame.cancel();
+            stopEdgeScroll();
+            drag.current = null;
+          }
+        }
         if (draggingBar.current) {
-          scrollFromBarX(x);
+          if (button === SGR_LEFT_DRAG) scrollFromBarX(x);
           return;
         }
-        if (pressed.current) {
-          pressed.current.moved ||= x !== pressed.current.x || y !== pressed.current.y;
+        if (drag.current) {
+          if (button === SGR_LEFT_DRAG) selectionFrame.queue({ x, y });
         } else {
           setHovered(inside ? hitFile(x, y) : null);
         }
         return;
       }
       if (key.name === 'mouseclick') {
-        if (!inside) return;
+        if (!inside) {
+          if (drag.current || diffSelection.current) clearSelection();
+          return;
+        }
         onFocus?.();
         if (hitScrollbar(x, y)) {
+          clearSelection();
           draggingBar.current = true;
-          pressed.current = null;
           scrollFromBarX(x);
           return;
         }
-        if (hitClose(x, y)) { onClose(); return; }
+        if (hitClose(x, y)) { clearSelection(); onClose(); return; }
         if (insideBox(toggleAllRef.current, x, y)) {
-          pressed.current = null;
+          clearSelection();
           setSection('files');
           onToggleAll(!allExpanded);
           return;
         }
         if (historyCollapsed && hitHistoryBox(x, y)) {
+          clearSelection();
           setHistoryOpen(true);
           return;
         }
         if (hitHistoryToggle(x, y)) {
+          clearSelection();
           setHistoryOpen(false);
           return;
         }
-        if (hitWorkingTreeRow(x, y)) {
-          setSelectedCommit(0);
+        const inHistoryList = !historyCollapsed && insideBox(historyListRef.current, x, y);
+        if (hitHistoryBox(x, y) && !inHistoryList) {
+          clearSelection();
           setSection('history');
-          onShowWorkingTree();
           return;
         }
-        const commitHash = hitHistoryRow(x, y);
-        if (commitHash && commits) {
-          const index = commits.findIndex(commit => commit.hash === commitHash);
-          if (index >= 0) setSelectedCommit(index + 1);
-          setSection('history');
-          onSelectCommit(commitHash);
+        const inBody = insideBox(bodyRef.current, x, y);
+        if (!inBody && !inHistoryList) {
+          clearSelection();
           return;
         }
-        if (hitHistoryBox(x, y)) { setSection('history'); return; }
-        const path = hitFile(x, y);
-        if (path && files) {
-          setSection('files');
-          const index = files.findIndex(file => file.path === path);
-          if (index >= 0) setSelected(index);
-          pressed.current = { path, x, y, moved: false };
+        selectionFrame.cancel(); stopEdgeScroll();
+        const nextSurface: 'body' | 'history' = inHistoryList ? 'history' : 'body';
+        const surfaceChanged = selectionSurface.current !== nextSurface;
+        selectionSurface.current = nextSurface;
+        let filePath: string | null = null;
+        let historyTarget: 'working' | string | null = null;
+        if (inHistoryList) {
+          setSection('history');
+          if (hitWorkingTreeRow(x, y)) {
+            historyTarget = 'working';
+            setSelectedCommit(0);
+          } else {
+            const commitHash = hitHistoryRow(x, y);
+            if (commitHash && commits) {
+              historyTarget = commitHash;
+              const index = commits.findIndex(commit => commit.hash === commitHash);
+              if (index >= 0) setSelectedCommit(index + 1);
+            }
+          }
         } else {
-          pressed.current = null;
+          filePath = hitFile(x, y);
+          if (filePath && files) {
+            setSection('files');
+            const index = files.findIndex(file => file.path === filePath);
+            if (index >= 0) setSelected(index);
+          }
         }
+        refreshSelectionLayout(nextSurface);
+        const clickPoint = { x, y };
+        const anchor = hitBodyAnchor(clickPoint, true, false);
+        const textHit = hitBodyAnchor(clickPoint, false, false);
+        const extending = Boolean(key.shift && !surfaceChanged && diffSelection.current && anchor);
+        if (!extending) {
+          const hadSelection = Boolean(diffSelection.current);
+          diffSelection.current = null;
+          if (hadSelection && ownsSelection()) selection?.setRange(undefined);
+          ownedSelectionRange.current = undefined;
+          ownedSelectionTextRanges.current = undefined;
+        }
+        copyGeneration.current++;
+        clipboardAbort.current?.abort();
+        copiedText.current = null;
+        copiedResult.current = null;
+        clearAfterCopy.current = false;
+        setCopyNotice(null);
+        const now = Date.now();
+        const previous = lastClick.current;
+        const count = textHit && !filePath && !historyTarget && !surfaceChanged && !key.shift && previous &&
+          now - previous.time < 400 && previous.point.x === clickPoint.x && previous.point.y === clickPoint.y
+          ? previous.count % 3 + 1 : 1;
+        lastClick.current = { point: clickPoint, time: now, count };
+        const unit: SelectionUnit = count === 3 ? 'line' : count === 2 ? 'word' : 'character';
+        if (anchor) {
+          diffSelection.current ??= new DiffTextSelection(
+            anchor,
+            unit,
+            nextSurface === 'history' ? getHistoryRowText : getRowText,
+          );
+          if (extending) diffSelection.current.extend(anchor);
+        }
+        drag.current = {
+          point: clickPoint, pointer: clickPoint, filePath, historyTarget,
+          moved: count > 1 || extending, movedVertically: false, unit,
+        };
+        paintSelection();
         return;
       }
       if (key.name === 'mouserelease') {
@@ -453,10 +856,26 @@ export function GitDiffView({ view, width, height, onClose, onToggleFile, onTogg
           draggingBar.current = false;
           return;
         }
-        const action = pressed.current;
-        pressed.current = null;
-        if (action && inside && !action.moved && hitFile(x, y) === action.path) {
-          onToggleFile(action.path);
+        const current = drag.current;
+        if (!current) return;
+        const releasePoint = inside ? { x, y } : (current.pointer ?? current.point);
+        if (releasePoint.x !== current.point.x || releasePoint.y !== current.point.y) current.moved = true;
+        if (current.moved && diffSelection.current) selectionFrame.queue(releasePoint);
+        selectionFrame.flush(); stopEdgeScroll();
+        drag.current = null;
+        if (diffSelection.current && !diffSelection.current.empty) {
+          copySelection(false);
+          return;
+        }
+        clearSelection();
+        if (!current.moved && inside) {
+          if (current.historyTarget === 'working' && hitWorkingTreeRow(x, y)) {
+            onShowWorkingTree();
+          } else if (current.historyTarget && hitHistoryRow(x, y) === current.historyTarget) {
+            onSelectCommit(current.historyTarget);
+          } else if (current.filePath && hitFile(x, y) === current.filePath) {
+            onToggleFile(current.filePath);
+          }
         }
         return;
       }
@@ -571,12 +990,23 @@ export function GitDiffView({ view, width, height, onClose, onToggleFile, onTogg
       ? `↑↓ select · Enter show · Tab files · ${historyToggleHint} · w working tree · q close${docked && !focused ? ' · click to focus' : ''}`
       : `↑↓ select · Enter expand${historyHint} · ←→ scroll · w working tree · a all · z collapse · q close${docked && !focused ? ' · click to focus' : ''}`;
 
-  const registerRow = (path: string) => (node: DOMElement | null) => {
-    if (node) rowRefs.current.set(path, node);
-    else rowRefs.current.delete(path);
+  const registerFileRow = (path: string, rowIndex: number) => (node: DOMElement | null) => {
+    if (node) {
+      rowRefs.current.set(path, node);
+      bodyRowRefs.current.set(String(rowIndex), node);
+    } else {
+      rowRefs.current.delete(path);
+      bodyRowRefs.current.delete(String(rowIndex));
+    }
   };
 
-  const renderFileRow = (row: Extract<DisplayRow, { kind: 'file' }>) => {
+  const registerBodyRow = (rowIndex: number) => (node: DOMElement | null) => {
+    const key = String(rowIndex);
+    if (node) bodyRowRefs.current.set(key, node);
+    else bodyRowRefs.current.delete(key);
+  };
+
+  const renderFileRow = (row: Extract<DisplayRow, { kind: 'file' }>, rowIndex: number) => {
     const { file, fileIndex } = row;
     const display = middleTruncate(file.path, pathBudget);
     const slash = display.lastIndexOf('/');
@@ -593,7 +1023,7 @@ export function GitDiffView({ view, width, height, onClose, onToggleFile, onTogg
       </>
     );
     const active = fileIndex === selected;
-    return <Box key={`file-${file.path}`} ref={registerRow(file.path)} height={1} flexShrink={0}
+    return <Box key={`file-${file.path}`} ref={registerFileRow(file.path, rowIndex)} height={1} flexShrink={0}
       paddingX={1} flexDirection="row"
       backgroundColor={active || hovered === file.path ? colors.content.surface : undefined}>
       <Box width={2}><Text bold color={STATUS_COLORS[file.status]}>{file.status}</Text></Box>
@@ -612,13 +1042,14 @@ export function GitDiffView({ view, width, height, onClose, onToggleFile, onTogg
   const renderBody = () => {
     if (legacy) {
       const tone = view.error ? colors.error : undefined;
-      return legacyRows.slice(legacyOffset, legacyOffset + pageHeight).map((row, index) => (
-        <Box key={`legacy-${index}`} height={1} flexShrink={0} paddingX={1}>
+      return legacyRows.slice(legacyOffset, legacyOffset + pageHeight).map((row, index) => {
+        const rowIndex = legacyOffset + index;
+        return <Box key={`legacy-${rowIndex}`} ref={registerBodyRow(rowIndex)} height={1} flexShrink={0} paddingX={1}>
           <Text color={tone ?? PATCH_COLORS[patchTone(row.kind)]} wrap="truncate-end">
             {sliceByWidth(row.text || ' ', horizontal, Math.max(1, width - 2))}
           </Text>
-        </Box>
-      ));
+        </Box>;
+      });
     }
     if (files === null) {
       const text = scopeLoading ? 'Loading commit…'
@@ -636,27 +1067,47 @@ export function GitDiffView({ view, width, height, onClose, onToggleFile, onTogg
       </Box>;
     }
     return rows.slice(offset, offset + pageHeight).map((row, index) => {
-      if (row.kind === 'file') return renderFileRow(row);
+      const rowIndex = offset + index;
+      if (row.kind === 'file') return renderFileRow(row, rowIndex);
       if (row.kind === 'note') {
-        return <Box key={`note-${row.file.path}-${offset + index}`} height={1} flexShrink={0}
+        return <Box key={`note-${row.file.path}-${rowIndex}`} ref={registerBodyRow(rowIndex)} height={1} flexShrink={0}
           paddingLeft={3}>
           <Text color={row.tone === 'error' ? colors.error : colors.content.tertiary}
             wrap="truncate-end">{row.text}</Text>
         </Box>;
       }
-      return <Box key={`patch-${row.file.path}-${offset + index}`} height={1} flexShrink={0}
+      const bg = row.tone === 'add' ? colors.diff.addedBg
+        : row.tone === 'remove' ? colors.diff.removedBg : undefined;
+      const indent = Math.max(0, 2 - horizontal);
+      const textWidth = Math.max(1, patchWidth - indent);
+      const visible = sliceByWidth(row.text, Math.max(0, horizontal - 2), textWidth);
+      return <Box key={`patch-${row.file.path}-${rowIndex}`} ref={registerBodyRow(rowIndex)} height={1} flexShrink={0}
         paddingLeft={3}>
+        {indent > 0 && <Box userSelect="none" flexShrink={0}>
+          <Text backgroundColor={bg}>{' '.repeat(indent)}</Text>
+        </Box>}
         <Text color={PATCH_COLORS[row.tone]}
-          backgroundColor={row.tone === 'add' ? colors.diff.addedBg
-            : row.tone === 'remove' ? colors.diff.removedBg : undefined}
-          wrap="truncate-end">{sliceByWidth(`  ${row.text}`, horizontal, patchWidth)}</Text>
+          backgroundColor={bg}
+          wrap="truncate-end">{visible}</Text>
       </Box>;
     });
   };
 
-  const registerHistoryRow = (hash: string) => (node: DOMElement | null) => {
-    if (node) historyRowRefs.current.set(hash, node);
-    else historyRowRefs.current.delete(hash);
+  const registerWorkingTreeRow = (node: DOMElement | null) => {
+    workingTreeRowRef.current = node;
+    if (node) historySelectionRowsRef.current.set('0', node);
+    else historySelectionRowsRef.current.delete('0');
+  };
+
+  const registerHistoryRow = (hash: string, rowIndex: number) => (node: DOMElement | null) => {
+    const key = String(rowIndex);
+    if (node) {
+      historyRowRefs.current.set(hash, node);
+      historySelectionRowsRef.current.set(key, node);
+    } else {
+      historyRowRefs.current.delete(hash);
+      historySelectionRowsRef.current.delete(key);
+    }
   };
 
   const renderHistory = () => {
@@ -711,10 +1162,11 @@ export function GitDiffView({ view, width, height, onClose, onToggleFile, onTogg
         </Box>
         <Box flexGrow={1} flexShrink={1} />
       </Box>
-      <Box ref={workingTreeRowRef} height={1} flexShrink={0} paddingX={1} flexDirection="row"
+      <Box ref={historyListRef} flexGrow={1} flexDirection="column" overflow="hidden">
+      <Box ref={registerWorkingTreeRow} height={1} flexShrink={0} paddingX={1} flexDirection="row"
         backgroundColor={section === 'history' && selectedCommit === 0
           ? colors.content.surface : undefined}>
-        <Box width={graphWidth} flexShrink={0} flexDirection="row">
+        <Box width={graphWidth} flexShrink={0} flexDirection="row" userSelect="none">
           <Text color={graphColor}>{workingArt.before}</Text>
           <Text color={scope === 'working' ? colors.info : graphColor}>
             {workingArt.marker}
@@ -748,10 +1200,10 @@ export function GitDiffView({ view, width, height, onClose, onToggleFile, onTogg
                 marker: '●',
                 after: ' '.repeat(Math.max(0, graph.laneCount * 2 - 2)),
               };
-          return <Box key={commit.hash} ref={registerHistoryRow(commit.hash)} height={1}
+          return <Box key={commit.hash} ref={registerHistoryRow(commit.hash, position + 1)} height={1}
             flexShrink={0} paddingX={1} flexDirection="row"
             backgroundColor={current ? colors.content.surface : undefined}>
-            <Box width={graphWidth} flexShrink={0} flexDirection="row">
+            <Box width={graphWidth} flexShrink={0} flexDirection="row" userSelect="none">
               <Text color={graphColor}>{art.before}</Text>
               <Text color={opened ? colors.info : graphColor}>{art.marker}</Text>
               <Text color={graphColor}>{art.after}</Text>
@@ -774,6 +1226,7 @@ export function GitDiffView({ view, width, height, onClose, onToggleFile, onTogg
             </Box>}
           </Box>;
         })}
+      </Box>
     </Box>;
   };
 
@@ -806,7 +1259,7 @@ export function GitDiffView({ view, width, height, onClose, onToggleFile, onTogg
         <Text color={colors.content.tertiary} wrap="truncate-end">{summaryStats}</Text>
       </Box>}
     </Box>
-    <Box height={pageHeight} flexShrink={0} flexDirection="column" overflow="hidden">
+    <Box ref={bodyRef} height={pageHeight} flexShrink={0} flexDirection="column" overflow="hidden">
       {renderBody()}
     </Box>
     {maxHorizontal > 0 && <Box ref={scrollbarRef} paddingX={1} height={1} flexShrink={0}
@@ -819,7 +1272,9 @@ export function GitDiffView({ view, width, height, onClose, onToggleFile, onTogg
     </Box>}
     {renderHistory()}
     <Box paddingX={1} height={1} flexShrink={0}>
-      <Text color={colors.content.tertiary} wrap="truncate-end">{footer}</Text>
+      <Text color={copyNotice ? colors.info : colors.content.tertiary} wrap="truncate-end">
+        {copyNotice ?? footer}
+      </Text>
     </Box>
   </Box>;
 }

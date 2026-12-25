@@ -27,3 +27,23 @@ import pytest
 def _no_remote_model_config(monkeypatch):
     """Stop the lazy remote model-config fetch from starting during tests."""
     monkeypatch.setenv("SIADA_REMOTE_MODEL_CONFIG", "0")
+
+
+@pytest.fixture(autouse=True)
+def _offline_application_production(request, monkeypatch):
+    """Existing proactive tests run real production services with only the model mocked."""
+    if "proactive" not in request.node.nodeid and "test_decision_model.py" not in request.node.nodeid:
+        return
+    if request.node.get_closest_marker("integration") or request.node.get_closest_marker("e2e"):
+        return
+    from siada.services.proactive import production
+    from siada.services.proactive import production_references
+
+    async def no_proposal(task, snapshot, read):
+        return {}
+    async def no_history(task, reference):
+        return "No relevant synthetic history."
+
+    monkeypatch.setattr(production, "run_production_agent", no_proposal)
+    monkeypatch.setattr(production, "run_production_memory_agent", no_history)
+    monkeypatch.setattr(production_references, "memory_references", lambda: {})

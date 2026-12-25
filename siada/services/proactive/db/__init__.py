@@ -1,0 +1,1 @@
+"""Journal database adapters and SQLite schema migrations."""

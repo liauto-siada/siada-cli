@@ -10,6 +10,7 @@ replacing the previous LiteLLM ``openai/responses/...`` bridge path.
 from __future__ import annotations
 
 import threading
+from collections.abc import Mapping
 from typing import Any, AsyncIterator, Dict
 
 from openai import AsyncOpenAI
@@ -19,7 +20,12 @@ from siada.foundation.logging import logger
 from siada.provider.responses.cache_diagnostics import install_http_diagnostics
 from siada.provider.responses.transport import ResponsesTransport
 from siada.provider.lifecycle import EventLoopOwnership
-from siada.provider.request_config import get_default_credentials, has_request_credentials
+from siada.provider.request_config import (
+    get_default_credentials,
+    has_request_credentials,
+    merge_default_openai_headers,
+    sdk_retries,
+)
 
 # LiteLLM bridge prefixes that must not be sent to a native Responses endpoint.
 _BRIDGE_PREFIXES = ("openai/responses/", "responses/")
@@ -111,31 +117,38 @@ class DefaultResponsesTransport(ResponsesTransport):
                 errors,
             )
 
-    def _prepare_params(self, caller: str, params: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str] | None]:
+    def _prepare_params(
+        self, caller: str, params: dict[str, Any], client: AsyncOpenAI
+    ) -> tuple[dict[str, Any], Mapping[str, Any] | None]:
         params.pop("max_tokens", None)
         params["model"] = self.convert_model_name(params.get("model", ""))
-        caller_extra_headers = params.pop("extra_headers", None)
+        headers = merge_default_openai_headers(client, params.pop("extra_headers", None))
         logger.info(f"DefaultResponsesTransport: {caller} called, model={params['model']}")
-        return params, caller_extra_headers
+        return params, headers
 
-    async def create(self, **params) -> tuple[Response, Dict[str, Any]]:
-        request_params, extra_headers = self._prepare_params("create", params)
+    def _request_client(self) -> AsyncOpenAI:
         client = self._get_client()
         install_http_diagnostics(client)
+        if (retries := sdk_retries()) is not None:
+            return client.with_options(max_retries=retries)
+        return client
+
+    async def create(self, **params) -> tuple[Response, Dict[str, Any]]:
+        request_client = self._request_client()
+        request_params, extra_headers = self._prepare_params("create", params, request_client)
         try:
-            response = await client.responses.create(**request_params, extra_headers=extra_headers)
+            response = await request_client.responses.create(**request_params, extra_headers=extra_headers)
             return response, request_params
         except Exception as e:
             logger.error(f"DefaultResponsesTransport error: {e}")
             raise
 
     async def create_stream(self, **params) -> tuple[AsyncIterator[Any], Dict[str, Any]]:
-        request_params, extra_headers = self._prepare_params("create_stream", params)
+        request_client = self._request_client()
+        request_params, extra_headers = self._prepare_params("create_stream", params, request_client)
         request_params["stream"] = True
-        client = self._get_client()
-        install_http_diagnostics(client)
         try:
-            stream = await client.responses.create(**request_params, extra_headers=extra_headers)
+            stream = await request_client.responses.create(**request_params, extra_headers=extra_headers)
             return stream, request_params
         except Exception as e:
             logger.error(f"DefaultResponsesTransport streaming error: {e}")

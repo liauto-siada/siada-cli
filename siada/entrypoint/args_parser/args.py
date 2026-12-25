@@ -198,21 +198,21 @@ def get_parser(default_config_files, git_root):
         type=lambda value: "dark" if value == "auto" else value,
         choices=["dark", "light"],
         default="dark",
-        help="Select color theme: dark or light (default: dark; legacy auto uses dark)",
+        help="Legacy compatibility option. Use /theme to change the UI theme.",
     )
 
     group.add_argument(
         "--pretty",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Enable/disable pretty, colorized output (default: True)",
+        help="Legacy compatibility option. Direct Python output uses plain text.",
     )
 
     group.add_argument(
         "--fancy-input",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Enable/disable fancy input (default: True)",
+        help="Enable/disable line editing for direct Python prompts (default: True)",
     )
 
     group.add_argument(
@@ -368,6 +368,20 @@ def get_parser(default_config_files, git_root):
         "--daemon-status",
         action="store_true",
         help="Show proactive daemon status",
+        default=False,
+    )
+
+    group.add_argument(
+        "--open-web",
+        action="store_true",
+        help="Open the configured local V3 Web page service without starting the terminal UI",
+        default=False,
+    )
+
+    group.add_argument(
+        "--web-url",
+        action="store_true",
+        help="Print the configured local journal URL without opening a browser",
         default=False,
     )
 
@@ -574,14 +588,6 @@ class SiadaArgs:
 
     # Output / display
     @property
-    def pretty(self) -> bool:
-        return self._get('pretty', True)
-
-    @pretty.setter
-    def pretty(self, value: bool) -> None:
-        self._ns.pretty = value
-
-    @property
     def theme(self) -> str:
         theme = self._get('theme', 'dark')
         return 'dark' if theme == 'auto' else theme
@@ -679,6 +685,10 @@ class SiadaArgs:
     @property
     def daemon_status(self) -> bool:
         return self._get('daemon_status', False)
+
+    @property
+    def open_web(self) -> bool:
+        return self._get('open_web', False)
 
     @property
     def task_list(self) -> bool:

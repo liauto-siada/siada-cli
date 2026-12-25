@@ -69,9 +69,9 @@ def _snapshot(context: CodeAgentContext) -> dict:
     return {"items": [asdict(item) for item in context.sub_agent_items]}
 
 
-def start_sub_agent(context: Optional[CodeAgentContext], instruction: str) -> SubAgentItem:
+def start_sub_agent(context: Optional[CodeAgentContext], instruction: str, *, agent_id: str | None = None) -> SubAgentItem:
     """Register a running sub-agent item and push the state snapshot."""
-    item = SubAgentItem(id=new_sub_agent_id(), title=make_title(instruction), status="running")
+    item = SubAgentItem(id=agent_id or new_sub_agent_id(), title=make_title(instruction), status="running")
     if context is not None:
         context.sub_agent_items.append(item)
         _send_notification("context/subAgentState", _snapshot(context))
@@ -102,12 +102,9 @@ def push_sub_agent_message(
             if kind == "thinking" and entry_id is not None:
                 # The current entry is cumulative; resending the entire transcript
                 # for every reasoning update amplifies output as history grows.
-                control.emit("context/agentEntry", {
-                    "agentId": sa_id, "sequence": session.sequence,
-                    "entry": dict(next(item for item in session.entries if item.get("id") == entry_id)),
-                })
+                control.publish_history_entry(sa_id, entry_id)
             else:
-                control.emit("context/agentSnapshot", control.view(sa_id))
+                control.emit("context/agentSnapshot", control.history_view(sa_id))
 
 
 def finish_sub_agent(

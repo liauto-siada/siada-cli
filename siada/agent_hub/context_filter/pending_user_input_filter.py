@@ -58,10 +58,13 @@ class PendingUserInputInjector:
             # ACP input belongs to this session, never to the TUI's global queue.
             return
         from siada.io.stdin_interrupt_monitor import (
-            drain_pending_injections, restore_pending_injections, _send_queue_notification,
+            drain_pending_injections,
+            restore_pending_injections,
+            unpack_pending_injection,
+            _send_queue_notification,
         )
 
-        pending = drain_pending_injections()  # list of (id, content, image_paths)
+        pending = drain_pending_injections()
         if not pending:
             return
 
@@ -79,8 +82,15 @@ class PendingUserInputInjector:
         # format (base64 data URL), avoiding any inconsistency.
         from siada.entrypoint.interaction.turn.conversation_turn import _build_multimodal_input
         from siada.services.memory.holographic.marker import wrap_user_input
+        from siada.services.session_reference import merge_session_references_into_input
 
-        for item_id, content, image_paths in pending:   # unpack 3-tuple
+        workspace = getattr(context, "root_dir", None)
+        if not workspace:
+            siada_config = getattr(getattr(context, "session", None), "siada_config", None)
+            workspace = getattr(siada_config, "workspace", None)
+
+        for entry in pending:
+            item_id, content, image_paths, session_refs = unpack_pending_injection(entry)
             identity = f"queued:{item_id or uuid.uuid4().hex}"
             # Defensive normalization: image_paths must be a list. A malformed
             # frontend payload could deliver a bare string (e.g. "a/b.png"),
@@ -135,8 +145,15 @@ class PendingUserInputInjector:
                             evidence = vision_bridge.build_evidence_text(transcriptions)
                             wrapped_content = wrap_user_input(content) if content else content
                             bridged = f"{wrapped_content}\n\n{evidence}" if wrapped_content else evidence
-                            new_items.append({"role": "user", "content": bridged})
-                            admission_ids.append(f"{identity}:0")
+                            bridged_items = merge_session_references_into_input(
+                                [{"role": "user", "content": bridged}],
+                                workspace=workspace,
+                                session_refs=session_refs,
+                            )
+                            new_items.extend(bridged_items)
+                            admission_ids.extend(
+                                f"{identity}:{index}" for index in range(len(bridged_items))
+                            )
                             if item_id:
                                 consumed_items.append((item_id, content))
                             continue
@@ -173,14 +190,18 @@ class PendingUserInputInjector:
             if not content and not image_paths:
                 continue
             if image_paths:
-                multimodal = _build_multimodal_input(
+                built_items = _build_multimodal_input(
                     wrap_user_input(content) if content else content, image_paths,
                 )
-                new_items.extend(multimodal)
-                admission_ids.extend(f"{identity}:{index}" for index in range(len(multimodal)))
             else:
-                new_items.append({"role": "user", "content": wrap_user_input(content)})
-                admission_ids.append(f"{identity}:0")
+                built_items = [{"role": "user", "content": wrap_user_input(content)}]
+            built_items = merge_session_references_into_input(
+                built_items,
+                workspace=workspace,
+                session_refs=session_refs,
+            )
+            new_items.extend(built_items)
+            admission_ids.extend(f"{identity}:{index}" for index in range(len(built_items)))
 
 
             if item_id:

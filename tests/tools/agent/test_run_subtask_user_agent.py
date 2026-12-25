@@ -5,7 +5,7 @@ Tests for the user-defined agent (`.agents/agents/*.md`) integration in
 Covers:
 1. Tool-level resolution: the ``agent`` parameter picks up a definition, an
    unknown name is reported back as text (with the names that do exist), and a
-   definition with ``background: true`` forces the background path.
+   both current and legacy definitions launch in the background.
 2. ``run_subtask_impl`` wiring: the definition's prompt / tools / skills / MCP
    servers reach ``SubTaskAgent``, and its ``effort`` reaches the RunConfig
    builder.
@@ -25,6 +25,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from agents import RunContextWrapper
+from tests.tools.agent.subtask_fakes import admit_subtask
 
 from siada.foundation.code_agent_context import CodeAgentContext
 from siada.services.agents import get_agent_definition
@@ -124,21 +125,21 @@ class TestRunSubtaskAgentParameter(unittest.IsolatedAsyncioTestCase):
     async def test_named_agent_is_passed_to_the_implementation(self):
         with patch(
             "siada.tools.agent.run_subtask.run_subtask_impl",
-            new=AsyncMock(return_value="ok"),
+            new=AsyncMock(side_effect=admit_subtask),
         ) as mock_impl:
             result = await run_subtask.on_invoke_tool(
                 _make_tool_context(self._run_ctx()),
                 json.dumps({"instruction": "do it", "agent": "reviewer"}),
             )
 
-        self.assertEqual(result, "ok")
+        self.assertEqual(set(json.loads(result)), {"agent_id", "task_id"})
         definition = mock_impl.await_args.kwargs["agent_definition"]
         self.assertEqual(definition.name, "reviewer")
 
     async def test_omitting_agent_keeps_the_generic_sub_agent(self):
         with patch(
             "siada.tools.agent.run_subtask.run_subtask_impl",
-            new=AsyncMock(return_value="ok"),
+            new=AsyncMock(side_effect=admit_subtask),
         ) as mock_impl:
             await run_subtask.on_invoke_tool(
                 _make_tool_context(self._run_ctx()),
@@ -151,7 +152,7 @@ class TestRunSubtaskAgentParameter(unittest.IsolatedAsyncioTestCase):
         for value in (None, ""):
             with self.subTest(agent=value), patch(
                 "siada.tools.agent.run_subtask.run_subtask_impl",
-                new=AsyncMock(return_value="ok"),
+                new=AsyncMock(side_effect=admit_subtask),
             ) as mock_impl:
                 result = await run_subtask.on_invoke_tool(
                     _make_tool_context(self._run_ctx()),
@@ -159,12 +160,11 @@ class TestRunSubtaskAgentParameter(unittest.IsolatedAsyncioTestCase):
                         "instruction": "do it",
                         "agent": value,
                         "fork": False,
-                        "async": False,
                         "display_name": "Review",
                     }),
                 )
 
-                self.assertEqual(result, "ok")
+                self.assertEqual(set(json.loads(result)), {"agent_id", "task_id"})
                 mock_impl.assert_awaited_once()
                 self.assertIsNone(mock_impl.await_args.kwargs["agent_definition"])
 
@@ -172,24 +172,20 @@ class TestRunSubtaskAgentParameter(unittest.IsolatedAsyncioTestCase):
         for value in ("null", '""', "''", "None", " NULL ", '"null"', "'None'"):
             with self.subTest(agent=value), patch(
                 "siada.tools.agent.run_subtask.run_subtask_impl",
-                new=AsyncMock(return_value="ok"),
-            ) as mock_impl, patch(
-                "siada.tools.agent.run_subtask.register_background_subtask"
-            ) as mock_register:
+                new=AsyncMock(side_effect=admit_subtask),
+            ) as mock_impl:
                 arguments = {
                     "instruction": "do it",
                     "agent": value,
                     "fork": False,
-                    "async": False,
                     "display_name": "Review",
                 }
                 result = await run_subtask.on_invoke_tool(
                     _make_tool_context(self._run_ctx()), json.dumps(arguments)
                 )
 
-                self.assertEqual(result, "ok")
+                self.assertEqual(set(json.loads(result)), {"agent_id", "task_id"})
                 mock_impl.assert_awaited_once()
-                mock_register.assert_not_called()
                 self.assertIsNone(mock_impl.await_args.kwargs["agent_definition"])
                 self.assertEqual(mock_impl.await_args.kwargs["instruction"], "do it")
                 self.assertEqual(mock_impl.await_args.kwargs["display_name"], "Review")
@@ -202,47 +198,43 @@ class TestRunSubtaskAgentParameter(unittest.IsolatedAsyncioTestCase):
         )
         with patch(
             "siada.tools.agent.run_subtask.run_subtask_impl",
-            new=AsyncMock(return_value="ok"),
+            new=AsyncMock(side_effect=admit_subtask),
         ) as mock_impl:
             result = await run_subtask.on_invoke_tool(
                 _make_tool_context(self._run_ctx()),
                 json.dumps({"instruction": "do it", "agent": "null"}),
             )
 
-        self.assertEqual(result, "ok")
+        self.assertEqual(set(json.loads(result)), {"agent_id", "task_id"})
         self.assertEqual(mock_impl.await_args.kwargs["agent_definition"].name, "null")
 
     async def test_placeholder_display_name_is_not_used_as_a_child_name(self):
         with patch(
             "siada.tools.agent.run_subtask.run_subtask_impl",
-            new=AsyncMock(return_value="ok"),
+            new=AsyncMock(side_effect=admit_subtask),
         ) as mock_impl:
             result = await run_subtask.on_invoke_tool(
                 _make_tool_context(self._run_ctx()),
                 json.dumps({"instruction": "do it", "agent": "null", "display_name": "null"}),
             )
-        self.assertEqual(result, "ok")
+        self.assertEqual(set(json.loads(result)), {"agent_id", "task_id"})
         self.assertIsNone(mock_impl.await_args.kwargs["display_name"])
 
     async def test_placeholder_agent_preserves_fork_and_background_mode(self):
         with patch(
-            "siada.tools.agent.run_subtask.register_background_subtask",
-            return_value="synthetic-task",
-        ) as register, patch(
             "siada.tools.agent.run_subtask.run_subtask_impl",
-            new=AsyncMock(return_value="ok"),
+            new=AsyncMock(side_effect=admit_subtask),
         ) as mock_impl:
             result = await run_subtask.on_invoke_tool(
                 _make_tool_context(self._run_ctx()),
-                json.dumps({"instruction": "do it", "agent": "null", "fork": True, "async": True}),
+                json.dumps({"instruction": "do it", "agent": "null", "fork": True}),
             )
-            self.assertIn("synthetic-task", result)
-            await register.call_args.args[1]()
+            self.assertEqual(set(json.loads(result)), {"agent_id", "task_id"})
         self.assertTrue(mock_impl.await_args.kwargs["fork"])
         self.assertIsNone(mock_impl.await_args.kwargs["agent_definition"])
 
     async def test_short_display_name_is_separate_from_task_and_agent_definition(self):
-        with patch("siada.tools.agent.run_subtask.run_subtask_impl", new=AsyncMock(return_value="ok")) as mock_impl:
+        with patch("siada.tools.agent.run_subtask.run_subtask_impl", new=AsyncMock(side_effect=admit_subtask)) as mock_impl:
             await run_subtask.on_invoke_tool(
                 _make_tool_context(self._run_ctx()),
                 json.dumps({"instruction": "Review the complete implementation", "agent": "reviewer",
@@ -251,7 +243,7 @@ class TestRunSubtaskAgentParameter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mock_impl.await_args.kwargs["display_name"], "API Review")
         self.assertEqual(mock_impl.await_args.kwargs["instruction"], "Review the complete implementation")
 
-    async def test_background_definition_forces_the_background_path(self):
+    async def test_legacy_background_definition_launches_normally(self):
         with patch(
             "siada.tools.agent.run_subtask.register_background_subtask",
             return_value="task-42",
@@ -264,25 +256,9 @@ class TestRunSubtaskAgentParameter(unittest.IsolatedAsyncioTestCase):
             )
 
         mock_register.assert_called_once()
-        self.assertIn("task-42", result)
-        self.assertIn("background", result)
-
-    async def test_definition_without_background_stays_synchronous(self):
-        with patch(
-            "siada.tools.agent.run_subtask.run_subtask_impl",
-            new=AsyncMock(return_value="sync summary"),
-        ) as mock_impl, patch(
-            "siada.tools.agent.run_subtask.register_background_subtask"
-        ) as mock_register:
-            result = await run_subtask.on_invoke_tool(
-                _make_tool_context(self._run_ctx()),
-                json.dumps({"instruction": "do it", "agent": "reviewer"}),
-            )
-
-        self.assertEqual(result, "sync summary")
-        mock_register.assert_not_called()
-        mock_impl.assert_awaited_once()
-
+        self.assertEqual(json.loads(result), {
+            "agent_id": mock_register.call_args.kwargs["launch"].agent_id, "task_id": "task-42",
+        })
 
 # ============================================================================
 # 2. run_subtask_impl wiring

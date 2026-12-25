@@ -1,7 +1,6 @@
 """Offline SDK integration: retained child history and public control tools."""
 
 import asyncio
-import ast
 import copy
 import json
 import threading
@@ -78,6 +77,16 @@ async def invoke(context, action, agent_id="", instruction="", timeout=0):
     )
 
 
+async def launch(context, instruction):
+    return await run_subtask.on_invoke_tool(
+        ToolContext.from_agent_context(
+            RunContextWrapper(context=context), f"spawn-{instruction}",
+            tool_name="run_subtask", tool_arguments="{}",
+        ),
+        json.dumps({"instruction": instruction, "display_name": "Review"}),
+    )
+
+
 @pytest.fixture
 def runtime(monkeypatch):
     model = HistoryModel()
@@ -138,6 +147,99 @@ async def test_interrupt_closes_actual_sdk_stream_and_send_resumes(runtime):
     assert (await invoke(context, "wait", agent_id, timeout=5))["result"] == "answer-2"
     await shutdown_session_background_subtasks(context.session_id or "unknown-session", 5)
     await close_agent_control("root")
+
+
+@pytest.mark.asyncio
+async def test_parallel_single_target_waits_have_independent_deadlines(runtime, monkeypatch):
+    model, context, config = runtime
+    model.block = True
+    monkeypatch.setattr("siada.tools.agent.run_subtask.build_sub_agent_run_config", lambda *a, **kw: config)
+    try:
+        async with asyncio.timeout(5):
+            receipts = [json.loads(value) for value in await asyncio.gather(launch(context, "A"), launch(context, "B"))]
+            first, second = [receipt["agent_id"] for receipt in receipts]
+            assert first != second
+            assert {item.title: item.id for item in context.sub_agent_items} == {"A": first, "B": second}
+            for label, receipt in zip(("A", "B"), receipts):
+                record = context.background_tasks[receipt["task_id"]]
+                assert (record["agent_id"], record["title"]) == (receipt["agent_id"], label)
+                status = await invoke(context, "wait", receipt["agent_id"], timeout=0)
+                assert (status["turn_id"], status["status"]) == (1, "running")
+            pending = asyncio.create_task(invoke(context, "wait", second, timeout=5))
+            try:
+                status = await invoke(context, "wait", first, timeout=0.01)
+                assert status["agent_id"] == first and status["status"] == "running"
+                assert not pending.done()
+                model.release.set()
+                status = await pending
+                assert status["agent_id"] == second and status["status"] == "completed"
+            finally:
+                model.release.set()
+                await pending
+    finally:
+        model.release.set()
+        await shutdown_session_background_subtasks("unknown-session", 5)
+        await close_agent_control("root")
+
+
+@pytest.mark.asyncio
+async def test_receipt_still_addresses_a_fast_completed_turn(runtime, monkeypatch):
+    _, context, config = runtime
+    monkeypatch.setattr("siada.tools.agent.run_subtask.build_sub_agent_run_config", lambda *a, **kw: config)
+
+    async def finish(*args, **kwargs):
+        return "already finished"
+
+    monkeypatch.setattr("siada.tools.agent.run_subtask._run_subtask_turn", finish)
+    receipt = json.loads(await launch(context, "quick task"))
+    await shutdown_session_background_subtasks("unknown-session", 5)
+    status = await invoke(context, "wait", receipt["agent_id"], timeout=0)
+    assert (status["turn_id"], status["status"], status["result"]) == (1, "completed", "already finished")
+    assert receipt["task_id"] in context.hook_pending_contexts[0]
+    await close_agent_control("root")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_failed_or_cancelled_registration_does_not_acknowledge_or_run(runtime, monkeypatch, cancel):
+    from siada.tools.agent.subagent_recursion import alive_count
+
+    model, context, _ = runtime
+    context.allow_recursive_subagents = True
+    control = get_agent_control("root")
+    entered, release = asyncio.Event(), asyncio.Event()
+    save = control.save
+
+    async def block_first_save(agent_id):
+        if not entered.is_set():
+            entered.set()
+            await release.wait()
+            raise OSError("synthetic registration failure")
+        await save(agent_id)
+
+    monkeypatch.setattr(control, "save", block_first_save)
+    task = asyncio.create_task(launch(context, "check"))
+    try:
+        async with asyncio.timeout(5):
+            await entered.wait()
+            assert not task.done()
+            if cancel:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                release.set()
+                assert "synthetic registration failure" in await task
+            await shutdown_session_background_subtasks("unknown-session", 5)
+            record, = context.background_tasks.values()
+            assert record["result_status"] == ("cancelled" if cancel else "failed")
+            status = await invoke(context, "wait", record["agent_id"])
+            assert (status["turn_id"], status["status"]) == (1, "closed")
+            assert not model.inputs
+            assert alive_count("root") == 0
+    finally:
+        release.set()
+        await close_agent_control("root")
 
 
 @pytest.mark.asyncio
@@ -213,22 +315,15 @@ async def test_root_conversation_turn_drives_actual_sdk_multi_agent_tools(runtim
             index = len(self.inputs)
             if index == 1:
                 name = "run_subtask"
-                arguments = dict(instruction="first task", agent=None, fork=False, **{"async": False})
-            elif index == 2:
-                name = "manage_agent"
-                arguments = dict(action="list", agent_id="", instruction="", timeout=0)
+                arguments = dict(instruction="first task", agent=None, fork=False)
             elif index <= 5:
-                # Resolve the identity from the tool receipt seen by the model.
                 receipt = next(
                     item["output"] for item in input
-                    if item.get("type") == "function_call_output" and item.get("call_id") == "root-call-2"
+                    if item.get("type") == "function_call_output" and item.get("call_id") == "root-call-1"
                 )
-                child_id = next(
-                    item["agent_id"] for item in ast.literal_eval(receipt)["agents"]
-                    if item["parent_id"] == "root"
-                )
+                child_id = json.loads(receipt)["agent_id"]
                 name = "manage_agent"
-                action = {3: "send", 4: "wait", 5: "close"}[index]
+                action = {2: "wait", 3: "send", 4: "wait", 5: "close"}[index]
                 arguments = dict(
                     action=action, agent_id=child_id,
                     instruction="followup task" if action == "send" else "", timeout=5,

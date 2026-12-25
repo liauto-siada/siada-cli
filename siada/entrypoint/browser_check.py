@@ -5,11 +5,15 @@ import json
 
 def browser_check() -> dict:
     import siada
-    from siada.config.conf_store import get_conf_section
+    from siada.config.conf_store import get_conf_section, resolve_llm_api_key
 
     try:
         config = get_conf_section("llm_config")
-        ready = bool(config.get("provider") == "default" and config.get("base_url") and config.get("api_key"))
+        ready = bool(
+            config.get("provider") == "default"
+            and config.get("base_url")
+            and resolve_llm_api_key(config.get("api_key"))
+        )
         if not ready:
             try:
                 from siada.internal.services.idaas.auth_store import (

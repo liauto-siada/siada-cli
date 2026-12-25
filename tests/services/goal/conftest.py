@@ -30,6 +30,7 @@ from siada.provider.default.responses_transport import DefaultResponsesTransport
 from siada.provider.responses.responses_model import ResponsesModel
 from siada.provider.token_counting import TokenCountingInfo
 from siada.services.file_session import FileSession
+from siada.services.goal import goal_storage
 from siada.services.goal.models import Goal
 from siada.services.goal.prompts import build_verifier_request_message
 from siada.services.goal.verifier import run_goal_verification
@@ -56,7 +57,13 @@ class GoalRequestPair:
         # Verification adds the completed main response and one user request.
         main_input = self.main["input"]
         assert self.verifier["input"][:len(main_input)] == main_input, "input prefix changed"
-        assert self.verifier["input"][:-1] == self.persisted_items, "persisted input changed"
+        wire_prefix = []
+        if "instructions" not in self.main:
+            developer_message = main_input[0]
+            assert developer_message["role"] == "developer"
+            assert developer_message["content"]
+            wire_prefix = [developer_message]
+        assert self.verifier["input"][:-1] == wire_prefix + self.persisted_items, "persisted input changed"
         assert self.verifier["input"][-1] == self.verification_request, "verification request changed"
 
         excluded = {"input", "stream"}
@@ -83,7 +90,7 @@ class GoalRequestFixture:
         assert request.method == "POST" and request.url.path == "/v1/responses"
         body = json.loads(request.content)
         self.requests.append(body)
-        index = len(self.requests)
+        index = (len(self.requests) - 1) % 2 + 1
         text = (
             "Synthetic main response."
             if index % 2 else '{"passed": true, "reason": "Synthetic evidence complete", "nextAction": ""}'
@@ -117,11 +124,12 @@ class GoalRequestFixture:
     async def run_pair(
         self, *, model_name: str = "gpt-5.4", streaming: bool = False,
         subagent_enabled: bool = False, activated_skill_names: set[str] | None = None,
-        with_mcp: bool = False, effort: str = "high",
+        with_mcp: bool = False, with_orca: bool = False, effort: str = "high",
+        jsonl: bool = False, workspace: Path | None = None,
     ) -> GoalRequestPair:
         start = len(self.requests)
-        workspace = self.root / f"workspace-{start}"
-        workspace.mkdir()
+        workspace = workspace or self.root / f"workspace-{start}"
+        workspace.mkdir(exist_ok=True)
         config = RunningConfig(
             llm_config=ModelRunConfig(model_name), io=MagicMock(), workspace=str(workspace),
             agent_name="CodeGenAgent", tracing_disabled=True, auto_compact=False,
@@ -155,6 +163,14 @@ class GoalRequestFixture:
                 }),
             ]))
             agent.mcp_servers = [server]
+        if with_orca:
+            from siada.services.mcp.orca_connections import OrcaTools
+
+            host = MCPServerStdio(params={"command": "never-run"}, name="synthetic-host")
+            agent.mcp_servers.append(OrcaTools(host, [
+                MCPTool(name=name, description="Synthetic host tool.", inputSchema={"type": "object"})
+                for name in ("read_file", "curr_time", "host_only")
+            ]))
         self.monkeypatch.setattr(SiadaRunner, "get_agent", AsyncMock(return_value=agent))
         await store.add_items([
             {"role": "user", "content": "Synthetic earlier task."},
@@ -169,6 +185,21 @@ class GoalRequestFixture:
              "output": "Synthetic patch result."},
             {"role": "assistant", "content": "Synthetic earlier response."},
         ])
+        if jsonl:
+            archived = Goal.create("Synthetic earlier goal")
+            archived.verification_results = [{
+                "id": "synthetic-verdict", "timestamp": "2026-01-01T00:00:00Z",
+                "turns": 1, "outcome": "achieved", "reason": "Synthetic persisted verdict.",
+            }]
+            goal_storage.append_goal_history(store.session_folder, archived)
+            await store.migrate_legacy_context(allow_history_only=True)
+            store.migrate_to_jsonl_sync()
+            store = FileSession(
+                session_id=session.session_id, sessions_dir=store.sessions_dir,
+                project_root=str(workspace), model_name=model_name,
+            )
+            assert store.context_file.suffix == ".jsonl"
+            session.state.openai_session = store
         run_config = SiadaRunner._build_run_config(context, session)
         user_input = SiadaRunner._maybe_merge_goal_reminder(context, "Finish the synthetic task.")
         if streaming:
@@ -186,11 +217,15 @@ class GoalRequestFixture:
                 elapsed_seconds=int(context.goal.elapsed_seconds()),
             ),
         }
-        before = {path.name: path.read_bytes() for path in store.session_folder.glob("*.json")}
+        paths = [*store.session_folder.glob("*.json"), *store.session_folder.glob("*.jsonl")]
+        before = {path: path.read_bytes() for path in paths}
         verdict = await run_goal_verification(store, context.goal, context)
         assert verdict.passed, verdict.reason
         assert len(self.requests) == start + 2, "unexpected extra model request"
-        assert before == {path.name: path.read_bytes() for path in store.session_folder.glob("*.json")}
+        assert before == {
+            path: path.read_bytes()
+            for pattern in ("*.json", "*.jsonl") for path in store.session_folder.glob(pattern)
+        }
         return GoalRequestPair(
             copy.deepcopy(self.requests[start]), copy.deepcopy(self.requests[start + 1]),
             copy.deepcopy(persisted), verification_request, streaming,
@@ -209,6 +244,8 @@ async def goal_request_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(socket.socket, "connect", deny_network)
     monkeypatch.setattr(socket.socket, "connect_ex", deny_network)
     monkeypatch.setattr(socket, "create_connection", deny_network)
+    # Keep optional completion hooks independent of the user's local services.
+    monkeypatch.setattr("siada.config.conf_store.get_conf_path", lambda: tmp_path / "conf.yaml")
     monkeypatch.setenv("SIADA_RESPONSES_STRIP_ITEM_IDS", "0")
     monkeypatch.setattr("siada.services.git_snapshot.git_snapshot_enabled", lambda: False)
     monkeypatch.setattr("siada.services.goal.models._now_iso", lambda: "2026-01-01T00:00:00Z")

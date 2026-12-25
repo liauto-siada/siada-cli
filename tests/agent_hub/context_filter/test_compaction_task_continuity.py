@@ -105,7 +105,50 @@ async def test_current_request_corrections_constraints_and_evidence_reach_summar
     assert marker in request
     assert call.kwargs["agent_name"] == shared.COMPACTION_AGENT_NAME
     assert call.kwargs["stream"] is True
+    assert "tools" not in call.kwargs
     assert (history, recent) == original
+
+
+@pytest.mark.asyncio
+async def test_claude_summary_keeps_tool_history_without_tool_definitions(completion, monkeypatch):
+    config = SimpleNamespace(
+        model_name="anthropic/oceanbase-claude-fable-5-2",
+        provider="synthetic",
+        context_window=100_000,
+    )
+    reasoning = {
+        "type": "reasoning",
+        "id": "rs-claude",
+        "encrypted_content": "synthetic-signature",
+        "provider_data": {"thinking_blocks": [{
+            "type": "thinking", "thinking": "Old reasoning", "signature": "synthetic-signature",
+        }]},
+    }
+    history = [
+        {"role": "user", "content": "Inspect the project"},
+        reasoning,
+        {"type": "function_call", "call_id": "call-1", "name": "read", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "call-1", "output": [
+            {"type": "input_text", "text": "done"},
+            {"type": "input_image", "image_url": "data:image/png;base64,c3ludGhldGlj", "detail": "low"},
+        ]},
+    ]
+    original = copy.deepcopy(history)
+    counted_tools = []
+
+    def count_summary(model, data, **kwargs):
+        counted_tools.append(kwargs.get("tools"))
+        return _count_tokens(model, data, **kwargs)
+
+    monkeypatch.setattr(shared, "calculate_tokens", count_summary)
+
+    assert await SummarizeWithHeaderCompaction().call_llm_to_compact(config, history) is not None
+
+    call = completion.await_args
+    assert call.args[0][:-1] == [history[0], *history[2:]]
+    assert "tools" not in call.kwargs
+    assert counted_tools and all(value is None for value in counted_tools)
+    assert history == original
 
 
 @pytest.mark.asyncio

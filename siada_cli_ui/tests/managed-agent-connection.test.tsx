@@ -3,7 +3,9 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { render, Text } from '@jrichman/ink';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { managedAgentMessages, useManagedAgents, type ManagedAgentView } from '../src/hooks/useManagedAgents.js';
+import {
+  managedAgentMessages, useManagedAgents, type ManagedAgentSummary, type ManagedAgentView,
+} from '../src/hooks/useManagedAgents.js';
 import type { AgentControlOptions, SiadaACPClient } from '../src/acp/client.js';
 
 vi.mock('../src/utils/logger.js', () => ({ logger: { warn: vi.fn() } }));
@@ -13,6 +15,15 @@ function view(id: string, sequence = 1): ManagedAgentView {
     agent_id: id, rootId: 'root', parentId: 'root', title: id, status: 'running',
     controlMode: 'parent', turn_id: 1, sequence,
     entries: [{ kind: 'message', text: `${id}:history:${sequence}` }],
+  };
+}
+
+function pageView(sequence: number, start: number, ...texts: string[]): ManagedAgentView {
+  return {
+    ...view('a', sequence), historyBefore: start || null,
+    entries: texts.map((text, offset) => ({
+      historyIndex: start + offset, id: `message-${start + offset}`, kind: 'message', text,
+    })),
   };
 }
 
@@ -30,7 +41,7 @@ function client() {
     adapter: new EventEmitter(),
     requests,
     controlAgent: vi.fn((params: Record<string, unknown>, options?: AgentControlOptions):
-      Promise<ManagedAgentView | { agents: ManagedAgentView[] }> => {
+      Promise<ManagedAgentView | { agents: ManagedAgentSummary[] }> => {
       if (params.action === 'list') return Promise.resolve({ agents: [] });
       if (params.action !== 'resume') return Promise.resolve(view(String(params.agentId)));
       const response = deferred();
@@ -97,6 +108,60 @@ describe('snapshot-first managed agent selection', () => {
     expect(messages[3].id).toBe('a:4');
     expect(messages[4].type).toBe('error');
     expect(snapshot.entries[3].text).toContain('RAW_TOOL_RESULT');
+  });
+
+  it('refreshes roster metadata without replacing history or covering live entries', async () => {
+    const source = client();
+    await mount(source);
+    await seed(source, 'a');
+    await managed.select('a');
+
+    const { entries: _entries, ...summary } = view('a', 5);
+    source.controlAgent.mockResolvedValueOnce({
+      agents: [{ ...summary, status: 'completed', pendingCount: 2 }],
+    });
+    await managed.refresh();
+    await vi.waitFor(() => expect(managed.current?.status).toBe('completed'));
+    expect(managed.current?.entries.map(entry => entry.text)).toEqual(['a:history:1']);
+
+    source.adapter.emit('context/agentEntry', {
+      rootId: 'root', agentId: 'a', sequence: 4,
+      entry: { id: 'live', kind: 'message', text: 'Live message' },
+    });
+    source.requests[0].response.resolve(view('a', 2));
+    await vi.waitFor(() => expect(managed.connection?.status).toBe('connected'));
+    expect(managed.current?.entries.map(entry => entry.text)).toEqual(['a:history:2', 'Live message']);
+    expect(managed.current?.status).toBe('completed');
+    expect(managed.current?.pendingCount).toBe(2);
+  });
+
+  it('prepends an older page once and keeps it when live snapshots advance the latest page', async () => {
+    const source = client();
+    await mount(source);
+    await managed.select('a');
+    source.requests[0].response.resolve(pageView(10, 2, 'Recent', 'Latest'));
+    await vi.waitFor(() => expect(managed.connection?.status).toBe('connected'));
+    const response = deferred();
+    source.controlAgent.mockImplementationOnce(() => response.promise);
+    const pending = managed.loadOlder();
+    const duplicate = managed.loadOlder();
+    expect(source.controlAgent.mock.calls.filter(([params]) => params.action === 'history')).toEqual([
+      [{ rootId: 'root', agentId: 'a', action: 'history', before: 2 }],
+    ]);
+    source.adapter.emit('context/agentSnapshot', pageView(11, 3, 'Latest', 'Live'));
+    response.resolve(pageView(10, 0, 'First', 'Earlier'));
+    await Promise.all([pending, duplicate]);
+    await vi.waitFor(() => expect(managed.current?.historyBefore).toBeNull());
+    source.adapter.emit('context/agentSnapshot', pageView(12, 1, 'Earlier', 'Recent', 'Latest', 'Live', 'New'));
+    await vi.waitFor(() => expect(managed.current?.sequence).toBe(12));
+    const history = managed.current!;
+    expect(managedAgentMessages(history).map(message => message.content)).toEqual([
+      'First', 'Earlier', 'Recent', 'Latest', 'Live', 'New',
+    ]);
+    expect(managedAgentMessages(history, false).map(message => message.content)).toEqual([
+      'Recent', 'Latest', 'Live', 'New',
+    ]);
+    expect(history.historyBefore).toBeNull();
   });
 
   it('opens received history before a backend reply and blocks controls until confirmed', async () => {

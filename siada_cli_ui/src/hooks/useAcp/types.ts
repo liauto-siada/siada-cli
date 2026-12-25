@@ -17,6 +17,7 @@ export interface BannerInfo {
   parallelToolCalls?: boolean;
   quotaUsage?: string | null;
   memoryEnabled?: boolean;
+  startupPending?: boolean;
 }
 
 export interface TokenUsage {
@@ -88,6 +89,9 @@ export interface TodoMessageRange {
 
 export interface GoalResult {
   id?: string;
+  sessionId?: string;
+  goalId?: string;
+  afterEventId?: string | null;
   timestamp?: string;
   outcome?: 'achieved' | 'not_achieved' | 'blocked' | 'system_error';
   continuing?: boolean;
@@ -102,6 +106,7 @@ export interface GoalResult {
 
 export interface GoalState {
   goal: {
+    id?: string;
     objective: string;
     status: 'active' | 'paused' | 'blocked' | 'complete';
     /** Goal creation time; also supports elapsed time from older backends. */
@@ -122,12 +127,12 @@ export interface GoalState {
     turns?: number;
   } | null;
   verifying: boolean;
+  verificationId?: string;
+  sessionId?: string;
   notice?: string;
 
 
-  /** One-shot payload on a verifier pass / non-blocked fail — see App.tsx's
-   * effect that turns this into a persistent collapsible "Goal achieved /
-   * not yet achieved" chat message. */
+  /** One-shot result of the current verification. */
   result?: GoalResult;
   /** Durable latest verdict, also included while a new check is running. */
   latestResult?: GoalResult;
@@ -209,7 +214,11 @@ export interface UseACPResult {
   toggleAllDiffFiles: (expand: boolean) => void;
   selectDiffCommit: (commit: string) => void;
   showWorkingTree: () => void;
-  sendMessage: (content: string, imagePaths?: string[], options?: { queueId?: string }) => Promise<void>;
+  sendMessage: (
+    content: string,
+    imagePaths?: string[],
+    options?: { queueId?: string; sessionRefs?: import('../../types/index.js').SessionRefHint[] },
+  ) => Promise<void>;
   sendInteractiveInput: (input: string) => Promise<void>;
   stopExecution: (showInterruptMessage?: boolean) => Promise<void>;
 

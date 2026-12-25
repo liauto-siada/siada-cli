@@ -141,8 +141,7 @@ def build_fast_run_config() -> RunConfig:
 
     # Build a ModelRunConfig for the fast model so ModelSettings
     # (parallel_tool_calls, max_tokens, …) comes from model_base_config.
-    mrc = ModelRunConfig(model_name)
-    mrc.provider = provider_name
+    mrc = ModelRunConfig.for_provider(model_name, provider_name)
     # Disable reasoning/thinking — we want this fast.
     mrc.thinking_tokens = None
     mrc.reasoning_effort = None

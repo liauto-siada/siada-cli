@@ -18,12 +18,18 @@ calling ``setup_mcp_config(running_config)``.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from siada.foundation.constants import SIADA_HOME
 from siada.foundation.logging import logger
 from siada.services.mcp.manager_service import _mcp_manager_service as mcp_service
 
 
-def setup_mcp_config(config) -> None:
+if TYPE_CHECKING:
+    from siada.services.mcp.orca import OrcaMCP
+
+
+def setup_mcp_config(config, *, orca: OrcaMCP | None = None) -> None:
     """Register the running config's MCP settings into the global MCP manager.
 
     Idempotent: safe to call multiple times in the same process — later
@@ -39,25 +45,26 @@ def setup_mcp_config(config) -> None:
                 Typically a ``RunningConfig`` instance.
     """
     mcp_config = getattr(config, "mcp_config", None)
-    if not mcp_config or not mcp_config.enabled:
+    if not mcp_config:
         return
-    if not mcp_config.servers:
+    if not (mcp_config.enabled and mcp_config.servers) and not (orca and mcp_config.allow_host_discovery):
         return
 
     try:
-        validate_mcp_config(mcp_config)
+        if mcp_config.servers:
+            validate_mcp_config(mcp_config)
 
         # Persist config in the global manager. Connections happen lazily
         # on the agent's event loop the first time an agent runs.
         io = getattr(config, "io", None)
         if io is not None:
             mcp_service.set_io(io)
-        mcp_service.set_mcp_config(mcp_config)
+        mcp_service.set_mcp_config(mcp_config, orca=orca)
         mcp_service.config_path = SIADA_HOME / "mcp_config.json"
 
         server_count = len(mcp_config.servers)
         logger.info(f"MCP: {server_count} servers configured (connections deferred)")
-        if io is not None:
+        if io is not None and server_count:
             try:
                 io.print_info(
                     f"MCP: Configuration validated with {server_count} servers"
@@ -83,6 +90,8 @@ def validate_mcp_config(mcp_config) -> None:
         raise ValueError("No MCP servers configured")
 
     for server_name, server_config in mcp_config.servers.items():
+        if not server_config.enabled:
+            continue
         try:
             transport_type = server_config.get_transport_type()
 

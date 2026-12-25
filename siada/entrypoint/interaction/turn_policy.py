@@ -21,8 +21,10 @@ Construction is light: no agent preloading, no real IO.
 
 import asyncio
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from siada.foundation.logging import logger as logging
+from siada.services.session_jsonl import history_turn
 from siada.session.session_models import RunningSession
 
 if TYPE_CHECKING:
@@ -38,8 +40,7 @@ class TurnPolicy:
     # Bounded so a persistently broken provider/model doesn't retry forever.
     _MAX_AUTO_RETRIES = 3
 
-    # Grace period given to still-running run_subtask(async=True) background
-    # sub-agent tasks when a conversation turn's model output looks final
+    # Grace period given to background sub-agent tasks when the model output looks final
     # (no more tool calls) -- see _maybe_await_background_subtask_summary.
     _BACKGROUND_SUBTASK_AWAIT_TIMEOUT = 30.0
 
@@ -156,10 +157,14 @@ class TurnPolicy:
                             if isinstance(content, str):
                                 first_user_message = content[:100]
                             elif isinstance(content, list):
+                                from siada.support.message_classifier import is_hidden_runtime_text
+
                                 for part in content:
-                                    if isinstance(part, dict) and part.get("type") == "text":
-                                        first_user_message = part.get("text", "")[:100]
-                                        break
+                                    if isinstance(part, dict) and part.get("type") in ("text", "input_text"):
+                                        part_text = part.get("text", "")
+                                        if isinstance(part_text, str) and part_text and not is_hidden_runtime_text(part_text):
+                                            first_user_message = part_text[:100]
+                                            break
                             break
                 metadata = getattr(session, "metadata", None) or {}
                 if isinstance(metadata, dict):
@@ -222,6 +227,7 @@ class TurnPolicy:
 
         from siada.session.ownership import SessionOwnershipManager, SessionOwner, OwnershipError
         from siada.entrypoint.interaction.turn import TurnInput  # lazy: agents SDK
+        from siada.entrypoint.interaction.turn.conversation_turn import ConversationTurn
         # Mark the agent turn as in-progress so the StdinInterruptMonitor diverts
         # any mid-turn user messages into the pending-injection deque. The
         # PendingUserInputInjector filter then drains that deque before the NEXT
@@ -237,6 +243,12 @@ class TurnPolicy:
                 register_acp_notify(self._send_acp_notification)
 
         session_dir = self._get_session_dir(session)
+        store = getattr(session, "openai_session", None)
+        turn_id = uuid4().hex
+        from siada.foundation.context import get_context_var
+        from siada.foundation.log_context import REQUEST_ID
+
+        request_id = get_context_var(REQUEST_ID) if user_initiated else None
 
         # Clear completed goals and reactivate blocked goals on user conversations.
         try:
@@ -255,7 +267,11 @@ class TurnPolicy:
                 workspace = getattr(getattr(session, "siada_config", None), "workspace", None)
                 hook_runner.set_workspace(workspace)
             _set_active_hook_runner(hook_runner)
-            with SessionOwnershipManager.owned_turn(session_dir, SessionOwner.CLI):
+            activity_dir = session_dir if user_initiated and isinstance(turn, ConversationTurn) else None
+            with (
+                SessionOwnershipManager.owned_turn(session_dir, SessionOwner.CLI),
+                SessionOwnershipManager.track_cli_turn(activity_dir, turn_id) as activity,
+            ):
                 if hook_runner is not None:
                     resps = await hook_runner.run_with_result("PreTurn")
                     if not await self._handle_hook_responses(resps, "PreTurn", session):
@@ -266,7 +282,10 @@ class TurnPolicy:
                         )
                         if not await self._handle_hook_responses(resps, "UserPromptSubmit", session):
                             return None
-                result = await turn.execute(TurnInput(use_input=user_input))
+                with history_turn(store, turn_id, request_id=request_id):
+                    result = await turn.execute(TurnInput(use_input=user_input))
+                if activity_dir is not None and turn.error is not None:
+                    activity["status"] = "failed"
             if hook_runner is not None:
                 stop_resps = await hook_runner.run_with_result(
                     "Stop", {"hook_event_name": "Stop", "tool_input": {"content": ""}}
@@ -284,7 +303,8 @@ class TurnPolicy:
                     await self._handle_hook_responses(resps, "PostTurn", session)
                 return result
 
-            result = await self._maybe_run_goal_verifier(turn, session, session_dir, result)
+            with history_turn(store, turn_id):
+                result = await self._maybe_run_goal_verifier(turn, session, session_dir, result)
             result = await self._maybe_await_background_subtask_summary(turn, session, result)
             if hook_runner is not None:
                 resps = await hook_runner.run_with_result("PostTurn")
@@ -405,8 +425,8 @@ class TurnPolicy:
 
     async def _maybe_await_background_subtask_summary(self, turn, session: RunningSession, result):
         """If this conversation turn just produced a plain-text ("I'm done")
-        completion while the session still has run_subtask(async=True)
-        background sub-agent task(s) outstanding, give them a bounded grace
+        completion while the session still has background sub-agent
+        tasks outstanding, give them a bounded grace
         period (_BACKGROUND_SUBTASK_AWAIT_TIMEOUT) to land their real result
         before handing control back to the user -- otherwise the model would
         wrongly conclude the overall task is finished while dispatched work
@@ -496,7 +516,7 @@ class TurnPolicy:
         return (
             "<system-reminder>\n"
             "One or more background sub-agent task(s) you dispatched via "
-            "run_subtask(async=True) have now finished. Review their "
+            "run_subtask have now finished. Review their "
             "results below before considering your overall work complete "
             "-- there may be follow-up actions needed based on what they "
             "found or produced. Make sure you NEVER mention this reminder "

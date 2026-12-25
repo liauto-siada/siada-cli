@@ -1,13 +1,54 @@
 import asyncio
+import re
 import socket
+from pathlib import Path
+
+import pytest
 
 from acp import RequestError
 from acp.agent.connection import AgentSideConnection
 from acp.client.connection import ClientSideConnection
 from acp.helpers import update_agent_message_text, update_agent_thought_text
-from acp.schema import TextContentBlock
+from acp.schema import BlobResourceContents, EmbeddedResourceContentBlock, ImageContentBlock, TextContentBlock, TextResourceContents
 
 from siada.acp_server.acp_agent import SiadaAcpAgent
+
+
+def test_session_operation_observations_follow_official_acp_requests(tmp_path):
+    from siada.services.file_session import FileSession
+
+    stores = {}
+
+    def create(session_id, _cwd, _mcp_servers):
+        store = FileSession(session_id, tmp_path)
+        store.migrate_to_jsonl_sync()
+        stores[session_id] = store
+
+    agent = SiadaAcpAgent(lambda *_: [], create, history_store=stores.get)
+    agent.on_connect(RecordingClient())
+
+    async def exercise():
+        session = await agent.new_session(cwd=str(tmp_path))
+        operation = {
+            **session.field_meta["historyOperationBinding"],
+            "requestId": "panel-request", "type": "ui.panel_toggled",
+            "timestamp": "2026-01-01T00:00:00.123Z",
+            "payload": {"panel": "diff", "open": True, "path": "omit me"},
+        }
+        await agent.ext_notification("ui/historyOperation", operation)
+        await agent.ext_notification("ui/historyOperation", operation)
+        await agent.prompt(session.session_id, [TextContentBlock(type="text", text="private prompt")])
+        return stores[session.session_id]
+
+    store = asyncio.run(exercise())
+    _, events = store.read_history_events()
+    assert [event["type"] for event in events] == [
+        "ui.session_requested", "ui.panel_toggled", "ui.prompt_submitted",
+    ]
+    assert events[0]["timestamp"] is None
+    assert events[1]["payload"] == {"panel": "diff", "open": True}
+    assert events[1]["timestamp"] == "2026-01-01T00:00:00.123Z"
+    assert events[2]["payload"] == {"input_kind": "text"}
 
 
 class RecordingClient:
@@ -18,7 +59,7 @@ class RecordingClient:
         self.updates.append((session_id, update))
 
 
-def _run_prompt_against_real_client(agent, *, request_id=None):
+def _run_prompt_against_real_client(agent, *, request_id=None, blocks=None):
     """Drive ``agent`` through a real SDK client connection over a socketpair.
 
     Both sides of the ACP connection are the SDK's own, so whatever this
@@ -42,7 +83,7 @@ def _run_prompt_against_real_client(agent, *, request_id=None):
             session = await client.new_session(cwd="/tmp", mcp_servers=[])
             return await client.prompt(
                 session_id=session.session_id,
-                prompt=[TextContentBlock(type="text", text="hi")],
+                prompt=blocks if blocks is not None else [TextContentBlock(type="text", text="hi")],
                 **({"_meta": {"siadaLog": {"requestId": request_id}}} if request_id else {}),
             )
         finally:
@@ -51,6 +92,49 @@ def _run_prompt_against_real_client(agent, *, request_id=None):
             await asyncio.wait_for(listener, timeout=5)
 
     return asyncio.run(run())
+
+
+def test_official_client_passes_images_text_and_documents_to_the_turn():
+    seen_paths = []
+
+    def run_turn(_session_id, message):
+        assert message.text == "review"
+        assert message.attachments[0] == {
+            "type": "input_image", "detail": "auto", "image_url": "data:image/png;base64,cG5n",
+        }
+        assert message.attachments[1]["text"] == 'Attached text file "notes.txt"\nhello'
+        match = re.search(r"available at (.+\.pdf)\.", message.attachments[2]["text"])
+        assert match
+        path = Path(match.group(1))
+        seen_paths.append(path)
+        assert path.name == "attachment-3.pdf"
+        assert path.read_bytes() == b"%PDF"
+        yield update_agent_message_text("done")
+
+    blocks = [
+        TextContentBlock(type="text", text="review"),
+        ImageContentBlock(type="image", mime_type="image/png", data="cG5n"),
+        EmbeddedResourceContentBlock(
+            type="resource", resource=TextResourceContents(uri="attachment:///notes.txt", text="hello"),
+        ),
+        EmbeddedResourceContentBlock(
+            type="resource",
+            resource=BlobResourceContents(uri="file:///../../report.pdf", mime_type="application/pdf", blob="JVBERg=="),
+        ),
+    ]
+    response = _run_prompt_against_real_client(SiadaAcpAgent(turn_runner=run_turn), blocks=blocks)
+    assert response.stop_reason == "end_turn"
+    assert len(seen_paths) == 1
+    assert not seen_paths[0].parent.exists()
+
+
+def test_invalid_attachment_is_rejected_before_model_execution():
+    def unexpected_turn(*_):
+        pytest.fail("Invalid attachment reached the model")
+
+    blocks = [ImageContentBlock(type="image", mime_type="image/png", data="!invalid!")]
+    with pytest.raises(RequestError, match="Invalid base64"):
+        _run_prompt_against_real_client(SiadaAcpAgent(turn_runner=unexpected_turn), blocks=blocks)
 
 
 def test_acp_agent_emits_sdk_session_update_and_ends_prompt():

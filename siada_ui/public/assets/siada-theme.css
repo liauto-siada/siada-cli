@@ -1,0 +1,39 @@
+:root {
+  color-scheme: light dark;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --brand: #00726d;
+  --brand-deep: #002d28;
+  --sand: #cea472;
+  --focus: light-dark(var(--brand), #77d6ca);
+  --accent: light-dark(var(--brand-deep), #afe6df);
+  --bg: light-dark(#fff, #111b19);
+  --card: light-dark(#fff, #192321);
+  --surface: light-dark(#f5f9f8, #20312e);
+  --sidebar: var(--surface);
+  --selected: light-dark(#e1f2ef, #244541);
+  --hover: color-mix(in srgb, var(--selected) 65%, var(--card));
+  --ink: light-dark(#333, #fff);
+  --secondary: light-dark(#455754, #dae6e4);
+  --muted: light-dark(#666, #ccc);
+  --line: light-dark(#dbe5e3, #394e4b);
+  --line-strong: color-mix(in srgb, var(--line) 80%, var(--focus));
+  --border: var(--line);
+  --purple: var(--brand);
+  --purple-dark: var(--brand-deep);
+  --purple-light: var(--selected);
+  --on-accent: #fff;
+  --link: var(--focus);
+  --danger: #bb3d2e;
+  --danger-soft: #fff3ee;
+  --attention: #8b5a1a;
+  --attention-soft: #f9edc8;
+  --complete: var(--focus);
+  accent-color: var(--brand);
+
+  @media (prefers-color-scheme: dark) {
+    --danger: #e37e67;
+    --danger-soft: oklab(27.9961% 0.0157565 0.0152043);
+    --attention: #e9d8a6;
+    --attention-soft: oklab(31.0335% -0.00447137 0.0175683);
+  }
+}

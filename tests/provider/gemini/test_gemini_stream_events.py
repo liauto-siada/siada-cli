@@ -1,4 +1,5 @@
 import json
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -7,7 +8,7 @@ from agents.exceptions import ModelBehaviorError
 
 from siada.provider.gemini import GeminiModel
 from siada.provider.gemini.replay import decode_replay
-from tests.entrypoint.interaction.test_conversation_turn_native_apply_patch import _FakeResult, _RecordingIO, _turn
+from tests.entrypoint.interaction.test_conversation_turn_native_apply_patch import _FakeResult, _turn
 
 from test_gemini_model import native_response, request_args, sse
 
@@ -75,25 +76,29 @@ async def test_complete_native_function_args_map_to_one_delta_and_done(endpoint,
 
 
 @pytest.mark.asyncio
-async def test_text_part_boundaries_initialize_and_finalize_pretty_terminal(endpoint, client):
+async def test_text_part_boundary_finalizes_the_acp_answer(endpoint, client, capsys):
     endpoint.responses = [(200, sse(native_response([{"text": "visible answer"}])))]
     events = [RawResponsesStreamEvent(data=event) async for event in GeminiModel("gemini-3.5-flash", client=client).stream_response(**request_args())]
-    io = _RecordingIO()
-    io.pretty = True
+    io = SimpleNamespace(acp_enabled=True, acp_adapter=Mock(), assistant_output=Mock())
     turn = _turn(io)
-    turn.mdstream = None
-    mdstream = Mock()
-    turn.get_response_mdstream = Mock(return_value=mdstream)
+    turn._send_lifecycle_event = Mock()
     turn._print_context_usage = Mock()
 
     await turn.output_stream_content(_FakeResult(events))
 
-    turn.get_response_mdstream.assert_called_once()
-    assert mdstream.update.call_count == 2
-    assert mdstream.update.call_args.args[1] is True
-    assert "visible answer" in mdstream.update.call_args.args[0]
-    assert turn.mdstream is None
+    start, delta, done, end = [call.args[0] for call in turn._send_lifecycle_event.call_args_list]
+    assert [event["type"] for event in (start, delta, done, end)] == [
+        "message_start", "content_delta", "content_delta", "message_end",
+    ]
+    assert "visible answer" in delta["delta"]
+    assert done["is_final"] is True and done["stream_end"] is True
+    assert delta["stream_start_id"] == done["stream_start_id"] == start["message_id"]
+    assert end["message_id"] == start["message_id"]
+    io.assistant_output.assert_called_once_with(
+        "visible answer", stream_end=True, stream_start_id=start["message_id"],
+    )
     assert turn._current_message_id is None
+    assert capsys.readouterr().out == ""
 
 
 @pytest.mark.asyncio

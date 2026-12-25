@@ -1,4 +1,4 @@
-import { useState, useRef } from 'react';
+import { useState, useRef, useCallback } from 'react';
 import { SiadaACPClient } from '../../../acp/client.js';
 import { Message, ConnectionStatus } from '../../../types/index.js';
 import { BannerInfo, TokenUsage, InteractiveInputRequest, LoginState, TodoItem, TodoMessageRange, CacheStatusData, GoalState, SubAgentItem, SubAgentMessageEntry } from '../types.js';
@@ -25,7 +25,12 @@ export function useACPState() {
   const [cacheUsageByAgent, setCacheUsageByAgent] = useState<Map<string, AgentCacheUsage>>(() => new Map());
   const [tokenSpeed, setTokenSpeed] = useState<TokenSpeed | null>(null);
   const [bannerInfo, setBannerInfo] = useState<BannerInfo | null>(null);
-  const [interactiveInput, setInteractiveInput] = useState<InteractiveInputRequest | null>(null);
+  const [interactiveInput, setInteractiveInputState] = useState<InteractiveInputRequest | null>(null);
+  const interactiveInputRef = useRef<InteractiveInputRequest | null>(null);
+  const setInteractiveInput = useCallback((input: InteractiveInputRequest | null) => {
+    interactiveInputRef.current = input;
+    setInteractiveInputState(input);
+  }, []);
   const [loginState, setLoginState] = useState<LoginState>(null);
   const [diffView, setDiffView] = useState<DiffViewState | null>(null);
   const [todoItems, setTodoItems] = useState<TodoItem[]>([]);
@@ -56,7 +61,7 @@ export function useACPState() {
     cacheUsageByAgent, setCacheUsageByAgent,
     tokenSpeed, setTokenSpeed,
     bannerInfo, setBannerInfo,
-    interactiveInput, setInteractiveInput,
+    interactiveInput, interactiveInputRef, setInteractiveInput,
     loginState, setLoginState,
     diffView, setDiffView,
     todoItems, setTodoItems,

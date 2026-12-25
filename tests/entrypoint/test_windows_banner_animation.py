@@ -11,7 +11,7 @@ import unittest
 from ctypes import wintypes
 from pathlib import Path
 
-from test_windows_console_input import load_helper
+from .test_windows_console_input import load_helper
 
 FIXTURE = Path(__file__).resolve().parents[2] / "siada_cli_ui/tests/fixtures/windows-banner-animation.tsx"
 

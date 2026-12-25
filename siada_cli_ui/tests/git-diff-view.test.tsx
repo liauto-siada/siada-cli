@@ -7,6 +7,11 @@ import type { Key } from '../src/hooks/useKeypress.js';
 import type { DiffCommit, DiffViewState } from '../src/hooks/useAcp/types.js';
 
 const handlers = new Set<(key: Key) => void>();
+const clipboard = vi.hoisted(() => ({ copy: vi.fn().mockResolvedValue('native') }));
+vi.mock('../src/utils/clipboard.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/utils/clipboard.js')>(),
+  copySelectionToClipboard: clipboard.copy,
+}));
 vi.mock('../src/hooks/useKeypress.js', async () => {
   const React = await import('react');
   return { useKeypress: (handler: (key: Key) => void) => {
@@ -27,9 +32,19 @@ afterEach(() => {
   app?.cleanup();
   app = undefined;
   handlers.clear();
+  clipboard.copy.mockReset().mockResolvedValue('native');
 });
 
 function key(name: string, extra: Partial<Key> = {}) {
+  const isCollapsed = app ? app.getSelection().isCollapsed : true;
+  if (!isCollapsed) {
+    const rightCopy = name === 'mouseright' && !extra.ctrl && !extra.cmd && !extra.alt && !extra.shift;
+    if ((((extra.ctrl || extra.cmd) && name === 'c') || rightCopy)) {
+      name = 'selectioncopy';
+    } else if (name === 'escape') {
+      name = 'selectionclear';
+    }
+  }
   const event = { name, ctrl: false, cmd: false, alt: false, shift: false,
     sequence: '', insertable: false, ...extra };
   [...handlers].forEach(handler => handler(event));
@@ -103,13 +118,15 @@ async function mount(view: DiffViewState, options: {
   const width = options.width ?? 64;
   const height = options.height ?? 9;
   let frame = '';
-  const component = (next: DiffViewState = view) =>
-    <GitDiffView view={next} width={width} height={height} onClose={onClose}
+  const stdout = Object.assign(new PassThrough(), { columns: width, rows: height + 3 });
+  const component = (next: DiffViewState = view, override: { docked?: boolean; focused?: boolean; width?: number } = {}) =>
+    <GitDiffView view={next} width={override.width ?? width} height={height} onClose={onClose}
       onToggleFile={onToggleFile} onToggleAll={onToggleAll}
       onSelectCommit={onSelectCommit} onShowWorkingTree={onShowWorkingTree}
-      docked={options.docked} focused={options.focused} onFocus={onFocus} onBlur={onBlur} />;
+      docked={override.docked ?? options.docked} focused={override.focused ?? options.focused}
+      onFocus={onFocus} onBlur={onBlur} />;
   app = render(component(), {
-    stdout: Object.assign(new PassThrough(), { columns: width, rows: height + 3 }),
+    stdout,
     stdin: new PassThrough(), patchConsole: false, exitOnCtrlC: false, maxFps: 0,
     onRender: ({ output }) => { frame = stripVTControlCharacters(output); },
   });
@@ -117,7 +134,10 @@ async function mount(view: DiffViewState, options: {
   return {
     onClose, onFocus, onBlur, onToggleFile, onToggleAll, onSelectCommit, onShowWorkingTree,
     component,
-    rerender: (next: DiffViewState) => app!.rerender(component(next)),
+    rerender: (next: DiffViewState, override?: { docked?: boolean; focused?: boolean; width?: number }) => {
+      if (override?.width !== undefined) stdout.columns = override.width;
+      app!.rerender(component(next, override));
+    },
     get frame() { return frame; },
   };
 }
@@ -414,21 +434,26 @@ describe('Git history list', () => {
     expect(test.frame).not.toContain('No changes detected.');
   });
 
-  it('renders commits below the file list and selects with the keyboard', async () => {
+  it('collapses history by default and expands commits below the file list for keyboard selection', async () => {
     const test = await mount(makeView({ commits }));
-    expect(test.frame).toContain('History');
+    expect(test.frame).toContain('▸ History');
     expect(test.frame).toContain('2 commits');
+    expect(test.frame).toContain('h show');
+    expect(test.frame).not.toContain('aaa1111');
+    expect(test.frame).not.toContain('Initial import');
+
+    key('tab');
+    await vi.waitFor(() => expect(test.frame).toContain('▾ History'));
     expect(test.frame).toContain('aaa1111');
     expect(test.frame).toContain('Add parser');
     expect(test.frame).toContain('Initial import');
     expect(test.frame).toContain('main');
+    expect(test.frame).toContain('Enter show');
 
     const historyLine = test.frame.split('\n').findIndex(row => row.includes('▾ History'));
     expect(historyLine).toBeGreaterThan(0);
     expect(test.frame.split('\n')[historyLine - 1]).toContain('─');
 
-    key('tab');
-    await vi.waitFor(() => expect(test.frame).toContain('Enter show'));
     key('return');
     expect(test.onShowWorkingTree).toHaveBeenCalledOnce();
     key('down');
@@ -473,16 +498,19 @@ describe('Git history list', () => {
     await vi.waitFor(() => expect(test.frame).toContain('Enter show'));
     key('escape');
     expect(test.onBlur).not.toHaveBeenCalled();
-    await tick();
+    await vi.waitFor(() => expect(test.frame).toContain('Enter expand'));
     key('escape');
     expect(test.onBlur).toHaveBeenCalledOnce();
   });
 
   it('opens a commit with a mouse click on its history row', async () => {
     const test = await mount(makeView({ commits }));
+    key('h');
+    await vi.waitFor(() => expect(test.frame).toContain('Initial import'));
     const line = test.frame.split('\n').findIndex(row => row.includes('Initial import'));
     expect(line).toBeGreaterThanOrEqual(0);
     key('mouseclick', { sequence: `\x1b[<0;4;${line + 1}M` });
+    key('mouserelease', { sequence: `\x1b[<0;4;${line + 1}m` });
     expect(test.onSelectCommit).toHaveBeenCalledWith('bbb2222');
   });
 
@@ -492,42 +520,45 @@ describe('Git history list', () => {
       scope: commits[0].hash,
       commitFiles: { [commits[0].hash]: [files[0]] },
     }));
+    key('h');
+    await vi.waitFor(() => expect(test.frame).toContain('▾ History'));
     const lines = test.frame.split('\n');
     const line = lines.findIndex(row => row.includes('Working tree'));
     expect(line).toBeGreaterThanOrEqual(0);
     const x = lines[line].indexOf('Working tree') + 2;
     key('mouseclick', { sequence: `\x1b[<0;${x};${line + 1}M` });
+    key('mouserelease', { sequence: `\x1b[<0;${x};${line + 1}m` });
     expect(test.onShowWorkingTree).toHaveBeenCalledOnce();
   });
 
   it('draws merge lanes and closes them at the common ancestor', async () => {
     const test = await mount(makeView({ commits: mergeCommits }), { width: 64, height: 20 });
+    key('h');
+    await vi.waitFor(() => expect(test.frame).toContain('Merge branch'));
     expect(test.frame).toContain('⧲─╮');
     expect(test.frame).toContain('│ ⧳');
     expect(test.frame).toContain('⧳─╯');
-    expect(test.frame).toContain('Merge branch');
     expect(test.frame).toContain('Base');
   });
 
-  it('collapses the history to a bottom bar and restores it with h', async () => {
+  it('expands the collapsed history and collapses it back with h', async () => {
     const test = await mount(makeView({ commits }), { width: 64, height: 20 });
-    expect(test.frame).toContain('▾ History');
-    expect(test.frame).toContain('Initial import');
-
-    key('h');
-    await vi.waitFor(() => expect(test.frame).toContain('▸ History'));
+    expect(test.frame).toContain('▸ History');
     expect(test.frame).not.toContain('Initial import');
     expect(test.frame).toContain('Working tree');
 
     key('h');
     await vi.waitFor(() => expect(test.frame).toContain('▾ History'));
     expect(test.frame).toContain('Initial import');
+
+    key('h');
+    await vi.waitFor(() => expect(test.frame).toContain('▸ History'));
+    expect(test.frame).not.toContain('Initial import');
   });
 
   it('expands a collapsed history from its bottom bar or with Tab', async () => {
     const test = await mount(makeView({ commits }), { width: 64, height: 20 });
-    key('h');
-    await vi.waitFor(() => expect(test.frame).toContain('▸ History'));
+    expect(test.frame).toContain('▸ History');
 
     const line = test.frame.split('\n').findIndex(row => row.includes('▸ History'));
     expect(line).toBeGreaterThanOrEqual(0);
@@ -549,6 +580,11 @@ describe('Git history list', () => {
     const test = await mount(makeView({ commits, files: manyFiles }), {
       width: 64, height: 12,
     });
+    expect(test.frame).toContain('▸ History');
+    expect(test.frame).toContain('f6.ts');
+
+    key('h');
+    await vi.waitFor(() => expect(test.frame).toContain('▾ History'));
     expect(test.frame).not.toContain('f6.ts');
 
     key('h');
@@ -558,6 +594,8 @@ describe('Git history list', () => {
 
   it('collapses the history by clicking its title row', async () => {
     const test = await mount(makeView({ commits }), { width: 64, height: 20 });
+    key('h');
+    await vi.waitFor(() => expect(test.frame).toContain('▾ History'));
     const line = test.frame.split('\n').findIndex(row => row.includes('▾ History'));
     expect(line).toBeGreaterThanOrEqual(0);
     key('mouseclick', { sequence: `\x1b[<0;6;${line + 1}M` });
@@ -576,10 +614,511 @@ describe('Git history list', () => {
       refs: index === 0 ? 'HEAD -> main' : '',
     }));
     const test = await mount(makeView({ commits: many }), { width: 140, height: 43 });
+    key('h');
+    await vi.waitFor(() => expect(test.frame).toContain('Commit 0'));
     const lines = test.frame.split('\n');
-    const history = lines.findIndex(line => line.includes('History · 100 commits'));
+    const history = lines.findIndex(line => line.includes('▾ History · 100 commits'));
     expect(history).toBeGreaterThanOrEqual(0);
     expect(lines[history + 1]).toContain('Working tree');
     expect(lines[history + 2]).toContain('Commit 0');
+  });
+});
+
+describe('Git diff mouse selection and copy', () => {
+  const locate = (frame: string, needle: string) => {
+    const lines = frame.split('\n');
+    const row = lines.findIndex(line => line.includes(needle));
+    expect(row, frame).toBeGreaterThanOrEqual(0);
+    const col = stringWidth(lines[row].slice(0, lines[row].indexOf(needle)));
+    return { x: col + 1, y: row + 1 };
+  };
+
+  const waitSelection = () => new Promise(resolve => setTimeout(resolve, 40));
+
+  it('selects and copies patch lines by dragging without toggling files', async () => {
+    const test = await mount(makeView({
+      files: [files[0]],
+      expanded: ['working:src/a.ts'],
+      patches: {
+        'working:src/a.ts': {
+          loading: false,
+          error: false,
+          content: '@@ -1,2 +1,2 @@\n-const alpha = 1;\n+const beta = 2;',
+        },
+      },
+    }), { docked: true, focused: true, width: 64, height: 12 });
+
+    const start = locate(test.frame, 'alpha');
+    key('mouseclick', { sequence: `\x1b[<0;${start.x};${start.y}M` });
+    key('mousemove', { sequence: `\x1b[<32;${start.x + 5};${start.y}M` });
+    await waitSelection();
+    expect(app!.getSelection().isCollapsed).toBe(false);
+    expect(app!.getSelection().textRanges?.size).toBe(1);
+    key('mouserelease', { sequence: `\x1b[<0;${start.x + 5};${start.y}m` });
+    await waitSelection();
+
+    expect(clipboard.copy).toHaveBeenCalledTimes(1);
+    expect(clipboard.copy.mock.calls[0][0]).toBe('alpha');
+    expect(test.onToggleFile).not.toHaveBeenCalled();
+
+    // Multi-line drag copies across lines without the 2-space visual indent.
+    clipboard.copy.mockClear();
+    const line1 = locate(test.frame, '-const alpha = 1;');
+    const line2 = locate(test.frame, '+const beta = 2;');
+    key('mouseclick', { sequence: `\x1b[<0;${line1.x + 1};${line1.y}M` });
+    key('mousemove', { sequence: `\x1b[<32;${line2.x + 11};${line2.y}M` });
+    await waitSelection();
+    key('mouserelease', { sequence: `\x1b[<0;${line2.x + 11};${line2.y}m` });
+    await waitSelection();
+
+    expect(clipboard.copy).toHaveBeenCalledTimes(1);
+    expect(clipboard.copy.mock.calls[0][0]).toBe('const alpha = 1;\n+const beta');
+  });
+
+  it('supports backward drag, double-click word, and triple-click full line copy (including truncated tail)', async () => {
+    const longLine = `+const prefixValue = "middle_${'x'.repeat(80)}_TAIL_END";`;
+    const test = await mount(makeView({
+      files: [files[0]],
+      expanded: ['working:src/a.ts'],
+      patches: {
+        'working:src/a.ts': {
+          loading: false,
+          error: false,
+          content: `@@ -1 +1 @@\n${longLine}`,
+        },
+      },
+    }), { docked: true, focused: true, width: 48, height: 10 });
+
+    // Backward drag on "prefixValue"
+    const word = locate(test.frame, 'prefixValue');
+    key('mouseclick', { sequence: `\x1b[<0;${word.x + 6};${word.y}M` });
+    key('mousemove', { sequence: `\x1b[<32;${word.x};${word.y}M` });
+    await waitSelection();
+    key('mouserelease', { sequence: `\x1b[<0;${word.x};${word.y}m` });
+    await waitSelection();
+    expect(clipboard.copy.mock.calls.at(-1)?.[0]).toBe('prefix');
+
+    // Double-click word, then triple-click full logical line (including off-screen tail)
+    clipboard.copy.mockClear();
+    key('mouseclick', { sequence: `\x1b[<0;${word.x + 2};${word.y}M` });
+    key('mouserelease', { sequence: `\x1b[<0;${word.x + 2};${word.y}m` });
+    await tick();
+    key('mouseclick', { sequence: `\x1b[<0;${word.x + 2};${word.y}M` });
+    key('mouserelease', { sequence: `\x1b[<0;${word.x + 2};${word.y}m` });
+    await waitSelection();
+    expect(clipboard.copy.mock.calls.at(-1)?.[0]).toBe('prefixValue');
+
+    key('mouseclick', { sequence: `\x1b[<0;${word.x + 2};${word.y}M` });
+    key('mouserelease', { sequence: `\x1b[<0;${word.x + 2};${word.y}m` });
+    await waitSelection();
+    expect(clipboard.copy.mock.calls.at(-1)?.[0]).toBe(longLine);
+  });
+
+  it('copies the right slice after scrolling horizontally', async () => {
+    const longLine = `+HEAD_PART_${'a'.repeat(40)}_SCROLL_TARGET_END`;
+    const test = await mount(makeView({
+      files: [files[0]],
+      expanded: ['working:src/a.ts'],
+      patches: {
+        'working:src/a.ts': {
+          loading: false,
+          error: false,
+          content: `@@ -1 +1 @@\n${longLine}`,
+        },
+      },
+    }), { docked: true, focused: true, width: 48, height: 10 });
+
+    for (let i = 0; i < 4; i++) key('right', { shift: true });
+    await vi.waitFor(() => expect(test.frame).toContain('SCROLL_TARGET'));
+
+    const target = locate(test.frame, 'SCROLL_TARGET');
+    key('mouseclick', { sequence: `\x1b[<0;${target.x};${target.y}M` });
+    key('mousemove', { sequence: `\x1b[<32;${target.x + 13};${target.y}M` });
+    await waitSelection();
+    key('mouserelease', { sequence: `\x1b[<0;${target.x + 13};${target.y}m` });
+    await waitSelection();
+
+    expect(clipboard.copy.mock.calls.at(-1)?.[0]).toBe('SCROLL_TARGET');
+  });
+
+  it('clears selection on Esc and copies/clears on Ctrl+C or right-click without closing the pane', async () => {
+    const test = await mount(makeView({
+      files: [files[0]],
+      expanded: ['working:src/a.ts'],
+      patches: {
+        'working:src/a.ts': {
+          loading: false,
+          error: false,
+          content: '@@ -1 +1 @@\n+copyableToken',
+        },
+      },
+    }), { docked: true, focused: true, width: 64, height: 10 });
+
+    const tok = locate(test.frame, 'copyableToken');
+    key('mouseclick', { sequence: `\x1b[<0;${tok.x};${tok.y}M` });
+    key('mousemove', { sequence: `\x1b[<32;${tok.x + 13};${tok.y}M` });
+    await waitSelection();
+    key('mouserelease', { sequence: `\x1b[<0;${tok.x + 13};${tok.y}m` });
+    await waitSelection();
+    expect(app!.getSelection().isCollapsed).toBe(false);
+
+    // Esc clears selection without blurring or closing
+    key('escape');
+    await tick();
+    expect(app!.getSelection().isCollapsed).toBe(true);
+    expect(test.onBlur).not.toHaveBeenCalled();
+    expect(test.onClose).not.toHaveBeenCalled();
+
+    // Select again and press Ctrl+C -> keeps clipboard content and clears selection without blurring
+    clipboard.copy.mockClear();
+    key('mouseclick', { sequence: `\x1b[<0;${tok.x + 1};${tok.y}M` });
+    key('mousemove', { sequence: `\x1b[<32;${tok.x + 9};${tok.y}M` });
+    await waitSelection();
+    key('mouserelease', { sequence: `\x1b[<0;${tok.x + 9};${tok.y}m` });
+    await waitSelection();
+    expect(clipboard.copy.mock.calls.at(-1)?.[0]).toBe('opyableT');
+    key('c', { ctrl: true });
+    await waitSelection();
+    expect(app!.getSelection().isCollapsed).toBe(true);
+    expect(test.onBlur).not.toHaveBeenCalled();
+
+    // Retry via Ctrl+C when initial native copy on release failed
+    clipboard.copy.mockClear();
+    clipboard.copy.mockResolvedValueOnce('failed');
+    key('mouseclick', { sequence: `\x1b[<0;${tok.x};${tok.y}M` });
+    key('mousemove', { sequence: `\x1b[<32;${tok.x + 8};${tok.y}M` });
+    await waitSelection();
+    key('mouserelease', { sequence: `\x1b[<0;${tok.x + 8};${tok.y}m` });
+    await waitSelection();
+    expect(app!.getSelection().isCollapsed).toBe(false);
+    key('c', { ctrl: true });
+    await waitSelection();
+    expect(clipboard.copy).toHaveBeenCalledTimes(2);
+    expect(app!.getSelection().isCollapsed).toBe(true);
+
+    // Right-click copies/clears selection when inside pane
+    clipboard.copy.mockClear();
+    clipboard.copy.mockResolvedValueOnce('failed');
+    key('mouseclick', { sequence: `\x1b[<0;${tok.x + 2};${tok.y}M` });
+    key('mousemove', { sequence: `\x1b[<32;${tok.x + 8};${tok.y}M` });
+    await waitSelection();
+    key('mouserelease', { sequence: `\x1b[<0;${tok.x + 8};${tok.y}m` });
+    await waitSelection();
+    key('mouseright', { sequence: `\x1b[<2;${tok.x + 2};${tok.y}M` });
+    await waitSelection();
+    expect(clipboard.copy).toHaveBeenCalledTimes(2);
+    expect(app!.getSelection().isCollapsed).toBe(true);
+  });
+
+  it('focuses an unfocused docked pane and starts selection in one drag', async () => {
+    const test = await mount(makeView({
+      files: [files[0]],
+      expanded: ['working:src/a.ts'],
+      patches: {
+        'working:src/a.ts': {
+          loading: false,
+          error: false,
+          content: '@@ -1 +1 @@\n+focusDragText',
+        },
+      },
+    }), { docked: true, focused: false, width: 64, height: 10 });
+
+    const tok = locate(test.frame, 'focusDragText');
+    key('mouseclick', { sequence: `\x1b[<0;${tok.x};${tok.y}M` });
+    expect(test.onFocus).toHaveBeenCalledOnce();
+    key('mousemove', { sequence: `\x1b[<32;${tok.x + 9};${tok.y}M` });
+    await waitSelection();
+    key('mouserelease', { sequence: `\x1b[<0;${tok.x + 9};${tok.y}m` });
+    await waitSelection();
+    expect(clipboard.copy).toHaveBeenCalledWith('focusDrag', expect.anything(), expect.anything());
+  });
+
+  it('does not toggle a file row when dragging across it, and still toggles on plain click', async () => {
+    const test = await mount(makeView(), { docked: true, focused: true, width: 64, height: 10 });
+    const filePos = locate(test.frame, 'src/a.ts');
+    key('mouseclick', { sequence: `\x1b[<0;${filePos.x};${filePos.y}M` });
+    key('mousemove', { sequence: `\x1b[<32;${filePos.x + 5};${filePos.y}M` });
+    await waitSelection();
+    key('mouserelease', { sequence: `\x1b[<0;${filePos.x + 5};${filePos.y}m` });
+    await waitSelection();
+    expect(test.onToggleFile).not.toHaveBeenCalled();
+    expect(clipboard.copy.mock.calls.at(-1)?.[0]).toBe('src/a');
+
+    // Plain click without movement still toggles
+    key('mouseclick', { sequence: `\x1b[<0;${filePos.x};${filePos.y}M` });
+    key('mouserelease', { sequence: `\x1b[<0;${filePos.x};${filePos.y}m` });
+    expect(test.onToggleFile).toHaveBeenCalledWith('src/a.ts');
+  });
+
+  it('supports drag selection and copy in legacy raw diff mode', async () => {
+    const test = await mount(makeView({
+      files: null,
+      content: 'diff --git a/a.txt b/a.txt\n@@ -1 +1 @@\n-legacyOld\n+legacyNew',
+    }), { docked: false, width: 64, height: 10 });
+
+    const tok = locate(test.frame, 'legacyNew');
+    key('mouseclick', { sequence: `\x1b[<0;${tok.x};${tok.y}M` });
+    key('mousemove', { sequence: `\x1b[<32;${tok.x + 9};${tok.y}M` });
+    await waitSelection();
+    key('mouserelease', { sequence: `\x1b[<0;${tok.x + 9};${tok.y}m` });
+    await waitSelection();
+    expect(clipboard.copy.mock.calls.at(-1)?.[0]).toBe('legacyNew');
+  });
+
+  it('clears an active selection when a docked pane loses focus without an outside click', async () => {
+    const view = makeView({
+      files: [files[0]],
+      expanded: ['working:src/a.ts'],
+      patches: {
+        'working:src/a.ts': {
+          loading: false,
+          error: false,
+          content: '@@ -1 +1 @@\n+blurClearText',
+        },
+      },
+    });
+    const test = await mount(view, { docked: true, focused: true, width: 64, height: 10 });
+
+    const tok = locate(test.frame, 'blurClearText');
+    key('mouseclick', { sequence: `\x1b[<0;${tok.x};${tok.y}M` });
+    key('mousemove', { sequence: `\x1b[<32;${tok.x + 9};${tok.y}M` });
+    await waitSelection();
+    key('mouserelease', { sequence: `\x1b[<0;${tok.x + 9};${tok.y}m` });
+    await waitSelection();
+    expect(app!.getSelection().isCollapsed).toBe(false);
+
+    test.rerender(view, { docked: true, focused: false });
+    await vi.waitFor(() => expect(app!.getSelection().isCollapsed).toBe(true));
+  });
+
+  it('clears cached file row texts when patches load above a file row', async () => {
+    const test = await mount(makeView({
+      files: [files[0], files[1]],
+      expanded: ['working:src/a.ts'],
+      patches: {
+        'working:src/a.ts': { loading: true, error: false, content: '' },
+      },
+    }), { docked: true, focused: true, width: 64, height: 12 });
+
+    const fileB = locate(test.frame, 'src/new.ts');
+    key('mouseclick', { sequence: `\x1b[<0;${fileB.x};${fileB.y}M` });
+    key('mousemove', { sequence: `\x1b[<32;${fileB.x + 5};${fileB.y}M` });
+    await waitSelection();
+    key('mouserelease', { sequence: `\x1b[<0;${fileB.x + 5};${fileB.y}m` });
+    await waitSelection();
+    expect(app!.getSelection().isCollapsed).toBe(false);
+
+    // Loading a multi-line patch for src/a.ts shifts src/b.ts downward, invalidating the old row selection.
+    test.rerender(makeView({
+      files: [files[0], files[1]],
+      expanded: ['working:src/a.ts'],
+      patches: {
+        'working:src/a.ts': { loading: false, error: false, content: '@@ -1 +1 @@\n-old\n+new' },
+      },
+    }));
+    await vi.waitFor(() => expect(app!.getSelection().isCollapsed).toBe(true));
+  });
+
+  it('only right-click copies when the pointer is inside the diff body', async () => {
+    const test = await mount(makeView({
+      files: [files[0]],
+      expanded: ['working:src/a.ts'],
+      patches: {
+        'working:src/a.ts': {
+          loading: false,
+          error: false,
+          content: '@@ -1 +1 @@\n+rightClickBody',
+        },
+      },
+    }), { docked: true, focused: true, width: 64, height: 10 });
+
+    const tok = locate(test.frame, 'rightClickBody');
+    clipboard.copy.mockResolvedValueOnce('failed');
+    key('mouseclick', { sequence: `\x1b[<0;${tok.x};${tok.y}M` });
+    key('mousemove', { sequence: `\x1b[<32;${tok.x + 10};${tok.y}M` });
+    await waitSelection();
+    key('mouserelease', { sequence: `\x1b[<0;${tok.x + 10};${tok.y}m` });
+    await waitSelection();
+    expect(clipboard.copy).toHaveBeenCalledTimes(1);
+
+    // Right-click on the title bar (row 1) should not trigger copy/clear.
+    key('mouseright', { sequence: '\x1b[<2;4;1M' });
+    await waitSelection();
+    expect(clipboard.copy).toHaveBeenCalledTimes(1);
+    expect(app!.getSelection().isCollapsed).toBe(false);
+  });
+
+  it('supports drag selection and copy in expanded git history without switching commits, while plain clicks still switch', async () => {
+    const view = makeView({ commits });
+    const test = await mount(view, {
+      docked: true, focused: true, width: 72, height: 14,
+      onSelectCommit: commit => {
+        test.rerender({ ...view, scope: commit });
+      },
+    });
+    key('h');
+    await vi.waitFor(() => expect(test.frame).toContain('Initial import'));
+
+    // Drag across a commit subject without triggering onSelectCommit
+    const parser = locate(test.frame, 'Add parser');
+    key('mouseclick', { sequence: `\x1b[<0;${parser.x};${parser.y}M` });
+    key('mousemove', { sequence: `\x1b[<32;${parser.x + 10};${parser.y}M` });
+    await waitSelection();
+    expect(app!.getSelection().isCollapsed).toBe(false);
+    expect(app!.getSelection().textRanges?.size).toBe(1);
+    key('mouserelease', { sequence: `\x1b[<0;${parser.x + 10};${parser.y}m` });
+    await waitSelection();
+    expect(clipboard.copy.mock.calls.at(-1)?.[0]).toBe('Add parser');
+
+    // Multi-row drag from Working tree to the second commit omits graph glyphs and alignment padding
+    clipboard.copy.mockClear();
+    const working = locate(test.frame, 'Working tree');
+    const second = locate(test.frame, 'Initial import');
+    key('mouseclick', { sequence: `\x1b[<0;${working.x};${working.y}M` });
+    key('mousemove', { sequence: `\x1b[<32;${second.x + 7};${second.y}M` });
+    await waitSelection();
+    key('mouserelease', { sequence: `\x1b[<0;${second.x + 7};${second.y}m` });
+    await waitSelection();
+    const multiCopied = clipboard.copy.mock.calls.at(-1)?.[0] ?? '';
+    expect(multiCopied).toContain('Working tree 4 files');
+    expect(multiCopied).toContain('aaa1111 Add parser main');
+    expect(multiCopied).toContain('Initial');
+    expect(multiCopied).not.toMatch(/[●○│⧲⧳]/);
+    expect(multiCopied).not.toMatch(/ {2,}/);
+    expect(test.onShowWorkingTree).not.toHaveBeenCalled();
+
+    // Right-click inside history list copies; right-click in body or title bar does not; Esc clears selection without leaving history
+    clipboard.copy.mockClear();
+    clipboard.copy.mockResolvedValueOnce('failed');
+    key('mouseclick', { sequence: `\x1b[<0;${parser.x};${parser.y}M` });
+    key('mousemove', { sequence: `\x1b[<32;${parser.x + 6};${parser.y}M` });
+    await waitSelection();
+    key('mouserelease', { sequence: `\x1b[<0;${parser.x + 6};${parser.y}m` });
+    await waitSelection();
+    expect(app!.getSelection().isCollapsed).toBe(false);
+    key('mouseright', { sequence: '\x1b[<2;4;1M' });
+    await waitSelection();
+    expect(clipboard.copy).toHaveBeenCalledTimes(1);
+    const bodyRow = locate(test.frame, 'src/a.ts');
+    key('mouseright', { sequence: `\x1b[<2;${bodyRow.x};${bodyRow.y}M` });
+    await waitSelection();
+    expect(clipboard.copy).toHaveBeenCalledTimes(1);
+    key('mouseright', { sequence: `\x1b[<2;${parser.x + 2};${parser.y}M` });
+    await waitSelection();
+    expect(clipboard.copy).toHaveBeenCalledTimes(2);
+    expect(app!.getSelection().isCollapsed).toBe(true);
+
+    key('mouseclick', { sequence: `\x1b[<0;${parser.x};${parser.y}M` });
+    key('mousemove', { sequence: `\x1b[<32;${parser.x + 6};${parser.y}M` });
+    await waitSelection();
+    key('mouserelease', { sequence: `\x1b[<0;${parser.x + 6};${parser.y}m` });
+    await waitSelection();
+    expect(app!.getSelection().isCollapsed).toBe(false);
+    key('escape');
+    await vi.waitFor(() => expect(app!.getSelection().isCollapsed).toBe(true));
+    expect(test.frame).toContain('▾ History');
+    expect(test.onBlur).not.toHaveBeenCalled();
+
+    // Plain click without movement (even repeated quickly) switches commit cleanly
+    const hash = locate(test.frame, 'bbb2222');
+    key('mouseclick', { sequence: `\x1b[<0;${hash.x + 2};${hash.y}M` });
+    key('mouserelease', { sequence: `\x1b[<0;${hash.x + 2};${hash.y}m` });
+    await vi.waitFor(() => expect(test.frame).toContain('Loading commit…'));
+  });
+
+  it('updates cached history row texts when pane width crosses the author column threshold', async () => {
+    const view = makeView({ commits });
+    const test = await mount(view, { docked: true, focused: true, width: 72, height: 14 });
+    key('h');
+    await vi.waitFor(() => expect(test.frame).toContain('Initial import'));
+
+    const working = locate(test.frame, 'Working tree');
+    const second = locate(test.frame, 'Initial import');
+    key('mouseclick', { sequence: `\x1b[<0;${working.x};${working.y}M` });
+    key('mousemove', { sequence: `\x1b[<32;${second.x + 14};${second.y}M` });
+    await waitSelection();
+    key('mouserelease', { sequence: `\x1b[<0;${second.x + 14};${second.y}m` });
+    await waitSelection();
+    expect(clipboard.copy.mock.calls.at(-1)?.[0]).not.toContain('Lin');
+
+    // Resize wider (>= 84): author column appears and cached texts must clear so new selection reflects it
+    test.rerender(view, { width: 96 });
+    await vi.waitFor(() => expect(test.frame).toContain('Lin ·'));
+    clipboard.copy.mockClear();
+    const row2 = locate(test.frame, 'Initial import');
+    const author = locate(test.frame, 'Lin ·');
+    key('mouseclick', { sequence: `\x1b[<0;${row2.x};${row2.y}M` });
+    key('mousemove', { sequence: `\x1b[<32;${author.x + 3};${author.y}M` });
+    await waitSelection();
+    key('mouserelease', { sequence: `\x1b[<0;${author.x + 3};${author.y}m` });
+    await waitSelection();
+    expect(clipboard.copy.mock.calls.at(-1)?.[0]).toBe('Initial import Lin');
+  });
+
+  it('keeps upward history edge drag off sticky Working tree while scrolled and preserves Shift+Click across scroll', async () => {
+    const manyCommits = Array.from({ length: 12 }, (_, index) => ({
+      hash: `c${String(index).padStart(6, '0')}`,
+      shortHash: `c${String(index).padStart(6, '0')}`,
+      parents: index < 11 ? [`c${String(index + 1).padStart(6, '0')}`] : [],
+      author: 'Ada',
+      authorTime: 1_700_000_000,
+      subject: `Commit item ${index}`,
+      refs: '',
+    }));
+    const test = await mount(makeView({ commits: manyCommits }), { docked: true, focused: true, width: 96, height: 18 });
+    key('h');
+    await vi.waitFor(() => expect(test.frame).toContain('Commit item 0'));
+
+    // Scroll history down so Commit item 0..2 are above the visible window
+    const item0 = locate(test.frame, 'Commit item 0');
+    key('wheeldown', { sequence: `\x1b[<65;${item0.x};${item0.y}M` });
+    await vi.waitFor(() => expect(test.frame).toContain('Commit item 6'));
+
+    // Drag on a visible commit at the bottom, scroll up so it leaves the viewport, Shift+Click an upper commit, then scroll back
+    const visibleBottom = locate(test.frame, 'Commit item 6');
+    key('mouseclick', { sequence: `\x1b[<0;${visibleBottom.x};${visibleBottom.y}M` });
+    key('mousemove', { sequence: `\x1b[<32;${visibleBottom.x + 6};${visibleBottom.y}M` });
+    await waitSelection();
+    key('mouserelease', { sequence: `\x1b[<0;${visibleBottom.x + 6};${visibleBottom.y}m` });
+    await waitSelection();
+    expect(app!.getSelection().isCollapsed).toBe(false);
+
+    key('wheelup', { sequence: `\x1b[<64;${visibleBottom.x};${visibleBottom.y}M` });
+    await vi.waitFor(() => expect(test.frame).toContain('Commit item 0'));
+    const topCommit = locate(test.frame, 'Commit item 0');
+    clipboard.copy.mockClear();
+    key('mouseclick', { shift: true, sequence: `\x1b[<0;${topCommit.x};${topCommit.y}M` });
+    key('mouserelease', { shift: true, sequence: `\x1b[<0;${topCommit.x};${topCommit.y}m` });
+    await waitSelection();
+    const copiedAcrossScroll = clipboard.copy.mock.calls.at(-1)?.[0] ?? '';
+    expect(copiedAcrossScroll).toContain('Commit item 0 Ada ·');
+    expect(copiedAcrossScroll).toContain('Commit item 5 Ada ·');
+    expect(copiedAcrossScroll).toContain('Commit');
+    expect(copiedAcrossScroll).not.toMatch(/ {2,}/);
+
+    // Scroll back down so Commit item 6 remounts: matchesSource must keep the selection valid
+    key('wheeldown', { sequence: `\x1b[<65;${topCommit.x};${topCommit.y}M` });
+    await vi.waitFor(() => expect(test.frame).toContain('Commit item 6'));
+    expect(app!.getSelection().isCollapsed).toBe(false);
+
+    // Drag from a scrolled commit up onto the sticky Working tree row: while historyOffset > 0, selection must not jump to Working tree
+    key('escape');
+    await vi.waitFor(() => expect(app!.getSelection().isCollapsed).toBe(true));
+    key('wheeldown', { sequence: `\x1b[<65;${topCommit.x};${topCommit.y}M` });
+    await vi.waitFor(() => expect(test.frame).toContain('Commit item 9'));
+
+    const startCommit = locate(test.frame, 'Commit item 8');
+    const stickyWorking = locate(test.frame, 'Working tree');
+    clipboard.copy.mockClear();
+    key('mouseclick', { sequence: `\x1b[<0;${startCommit.x};${startCommit.y}M` });
+    key('mousemove', { sequence: `\x1b[<32;${stickyWorking.x};${stickyWorking.y}M` });
+    await waitSelection();
+    key('mouserelease', { sequence: `\x1b[<0;${stickyWorking.x};${stickyWorking.y}m` });
+    await waitSelection();
+    const copiedUpward = clipboard.copy.mock.calls.at(-1)?.[0] ?? '';
+    expect(copiedUpward).toContain('c000008');
+    expect(copiedUpward).toContain('Commit item 6');
+    expect(copiedUpward).not.toContain('Working tree');
+    expect(copiedUpward).not.toContain('Commit item 0');
   });
 });

@@ -11,6 +11,7 @@ from agents import Agent, RunContextWrapper
 from siada.agent_hub.hooks.siada_basic_agent_hooks import SiadaBasicAgentHooks
 from siada.foundation.code_agent_context import CodeAgentContext
 from siada.tools.ast.ast_tool import list_code_definition_names
+from siada.tools.coder.clock import curr_time
 from siada.tools.coder.native_file_tools import create_native_apply_patch_tool, read_file
 from siada.tools.coder.file_operator import edit
 from siada.tools.coder.file_search import regex_search_files
@@ -19,6 +20,7 @@ from siada.tools.coder.run_powershell import get_run_powershell_tool_if_availabl
 from siada.tools.web import web_search, web_fetch
 from siada.agent_hub.coder.prompt.selection.profiles import PromptFamily, resolve_prompt_profile
 from siada.agent_hub.coder.prompt.selection.model_features import (
+    is_gpt63_or_newer_model,
     uses_native_patch_file_tools,
 )
 
@@ -217,6 +219,8 @@ def _build_default_tools(
         else [edit]
     )
     tools = [*file_tools, regex_search_files, run_cmd, list_code_definition_names]
+    if is_gpt63_or_newer_model(model_name):
+        tools.append(curr_time)
     if web_tools_enabled:
         if web_search is not None:
             tools.append(web_search)

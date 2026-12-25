@@ -9,7 +9,7 @@
 <meta name="description" content="Siada 使用手册：安装、命令、模型配置、会话与记忆、Skills、浏览器协作、定时任务、飞书与 ACP 接入。">
 <link rel="stylesheet" href="../landing.css?v=15">
 <link rel="stylesheet" href="docs.css?v=3">
-<script src="i18n-start.js?v=3" defer></script>
+<script src="i18n-start.js?v=5" defer></script>
 <script src="i18n-daily.js?v=1" defer></script>
 <script src="i18n-workflows.js?v=3" defer></script>
 <script src="i18n-integrations.js?v=1" defer></script>
@@ -69,6 +69,19 @@
           <a class="docs-shortcut" href="configuration.html#conf-yaml"><code>API Key</code><span>配置自己的模型服务</span></a>
           <a class="docs-shortcut" href="browser.html#setup"><code>Chrome</code><span>浏览器安装与连接</span></a>
         </div>
+      </section>
+      <section id="desktop">
+        <h2>使用 Siada 桌面客户端</h2>
+        <p>在 Mac 上，可以用一条命令安装 CLI 并启动桌面客户端。查看 <a href="quickstart.html#source-install">从源码安装并启动</a>。</p>
+        <h3>在「对话」里处理项目</h3>
+        <p>点击输入框上方的文件夹按钮选择项目。切换工作区会打开新会话。要继续之前的工作，可以在侧栏按标题或路径搜索会话，也可以按来源筛选 CLI 会话。</p>
+        <h3>把随手记变成待办</h3>
+        <p>把文字、链接或图片放进「随手记」，点击「保存」。整理后，到「笔记本」查看主题笔记，在「回顾」里查看日报。</p>
+        <p>打开「目标」，在未完成的待办上点击「实现」。Siada 会把标题和描述发到新对话中，你可以在那里跟进执行进度。</p>
+        <p>在支持并已启用云端记事本的版本中，点击自己创建的待办旁的「发送」，选择协作者并确认。当前开源版没有这个入口。</p>
+        <h3>在 Mac 上使用 Computer Use</h3>
+        <p>在「系统设置」的「隐私与安全性」中，允许 Siada 使用「辅助功能」，然后重新打开客户端。在对话中说出应用名称和操作，例如“打开备忘录，新建一条名为发布清单的笔记”。</p>
+        <p>支持工具调用的 DeepSeek 模型可以通过辅助功能读取和操作控件。要让 Siada 查看截图，还需授予「屏幕与系统音频录制」权限，重新打开客户端，并使用能接收工具返回图片的模型。</p>
       </section>
       <section id="first-task">
         <h2>从一段对话开始</h2>

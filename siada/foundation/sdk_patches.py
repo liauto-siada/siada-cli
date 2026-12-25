@@ -37,7 +37,6 @@ def configure_sdk_run_config(run_config=None):
 
 
 _PATCHED = False
-_LITELLM_PATCHED = False
 
 # Serializes the agents-SDK import/patch gate; see ensure_agents_imported().
 _AGENTS_IMPORT_LOCK = threading.Lock()
@@ -155,13 +154,7 @@ _install_agents_import_gate()
 def apply_sdk_patches() -> None:
     """Keep the legacy startup entry point as an idempotent SDK import gate.
 
-    NOTE: this runs inside the agents warmup background thread, which may race
-    with the main thread's ``import litellm``. Do NOT import litellm submodules
-    here — that can trigger a "partially initialized module 'litellm'" circular
-    import. litellm-side patches live in ``apply_litellm_patches`` and must be
-    applied only once litellm is fully loaded (see ``apply_litellm_patches``).
-
-    The same race applies to the agents SDK itself, so startup waits for the
+    Startup waits for the
     package import (``ensure_agents_imported``) and serializes on
     ``_PATCH_LOCK``. Failures keep ``_PATCHED`` false so the next caller (e.g.
     the ``siada_runner`` safety net) can retry.
@@ -179,78 +172,3 @@ def apply_sdk_patches() -> None:
             logger.warning(
                 "Failed to initialize agents SDK: %s", exc, exc_info=True
             )
-
-
-def apply_litellm_patches() -> None:
-    """Apply litellm-side monkey-patches. Idempotent.
-
-    Must be called only *after* litellm has been fully imported — e.g. right
-    before ``litellm.acompletion`` in the request path — to avoid a partial
-    import race with the concurrent agents warmup thread.
-    """
-    global _LITELLM_PATCHED
-    if _LITELLM_PATCHED:
-        return
-    try:
-        _patch_disable_gemini_function_call_id_forwarding()
-        _LITELLM_PATCHED = True
-    except Exception as exc:  # pragma: no cover - defensive
-        logger.warning("Failed to apply litellm patches: %s", exc, exc_info=True)
-
-
-
-def _patch_disable_gemini_function_call_id_forwarding() -> None:
-    """Stop litellm from adding an ``id`` field to Gemini function call parts.
-
-    litellm >= 1.91 forwards the OpenAI tool-call ``id`` onto the Gemini
-    ``function_call`` / ``function_response`` parts for "gemini-3+" models when
-    ``custom_llm_provider == "gemini"`` (Google AI Studio semantics). Note that
-    ``gemini-3.5-flash`` is classified as gemini-3+ because litellm only checks
-    for the substring ``"gemini-3"``.
-
-    Our li-mate gateway sets ``custom_llm_provider == "gemini"`` but actually
-    serves Gemini traffic through Vertex AI, which rejects the extra ``id`` field
-    with an HTTP 400::
-
-        Unknown name "id" at 'contents[..].parts[0].function_call': Cannot find field.
-
-    Since siada never talks to Google AI Studio directly, force the forwarding
-    off so the ``id`` is never emitted, regardless of model / provider.
-
-    Why patch instead of alternatives:
-    - Changing ``custom_llm_provider`` to ``vertex_ai`` would also disable the
-      forwarding, but it switches litellm's whole request pipeline (URL path
-      ``/publishers/google/models/...`` + GCP OAuth auth) away from the AI Studio
-      ``/v1beta`` + API-key protocol expected by Gemini-compatible gateways, so it
-      is a cross-service change, not a drop-in fix.
-    - litellm exposes no public flag for this behavior (only this private
-      static method), so a monkey-patch is the least-invasive client-side fix.
-
-    Long-term / cleaner fix: have the li-mate gateway strip the ``id`` from
-    ``function_call`` / ``function_response`` parts before forwarding to Vertex.
-    That removes the client-side dependency on a litellm private method entirely,
-    at which point this patch can be dropped.
-
-    NOTE: this depends on litellm's private ``_forward_gemini_function_call_id``;
-    re-check it when bumping litellm. The caller in ``apply_litellm_patches`` wraps
-    this in try/except, so a rename would only make the bug resurface, never crash.
-    """
-
-    try:
-        from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
-            VertexGeminiConfig,
-        )
-    except Exception as exc:  # pragma: no cover - defensive
-        logger.debug(
-            "Skip gemini function_call id patch; litellm import failed: %s", exc
-        )
-        return
-
-    # ``_forward_gemini_function_call_id`` is a @staticmethod on the config class;
-    # keep it a staticmethod so existing call sites keep working unchanged.
-    VertexGeminiConfig._forward_gemini_function_call_id = staticmethod(
-        lambda model, custom_llm_provider=None: False
-    )
-    logger.debug(
-        "Patched litellm VertexGeminiConfig._forward_gemini_function_call_id -> False"
-    )

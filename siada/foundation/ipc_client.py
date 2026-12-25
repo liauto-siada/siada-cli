@@ -214,6 +214,16 @@ class DaemonIPCClient:
             logger.debug("headroom_status failed: %s", e)
             return None
 
+    def proactive_web_status(self) -> Optional[dict]:
+        """Query the daemon's local V3 page listener."""
+        try:
+            response = self.call("proactive_web.status")
+            if "error" not in response and isinstance(response.get("result"), dict):
+                return response["result"]
+        except ConnectionError:
+            logger.debug("V3 page status query lost its IPC connection")
+        return None
+
     def send_lark_notification(
         self,
         content: str,

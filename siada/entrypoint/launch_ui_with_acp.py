@@ -143,9 +143,6 @@ class UILauncher:
         if hasattr(config_args, "provider") and config_args.provider:
             args.extend(["--provider", config_args.provider])
 
-        if hasattr(config_args, "pretty") and config_args.pretty is not None:
-            args.append("--pretty" if config_args.pretty else "--no-pretty")
-
         if hasattr(config_args, "fancy_input") and config_args.fancy_input is not None:
             args.append("--fancy-input" if config_args.fancy_input else "--no-fancy-input")
 
@@ -473,6 +470,8 @@ _BACKEND_ONLY_ARGS = {
     "--stop-daemon",
     "--restart-daemon",
     "--daemon-status",
+    "--open-web",
+    "--web-url",
     "--resume-list",
     "--user-id",
     "--access-token",
@@ -683,6 +682,12 @@ def main():
         print(f"siada-cli {__version__}")
         return 0
 
+    if option_args == ["--voice-provider-bridge"]:
+        remove_console_handler()
+        from siada.entrypoint.voice_provider_bridge import main as voice_bridge_main
+
+        return voice_bridge_main()
+
     # Browser protocol subprocesses must not start the terminal UI or setup.
     if "--browser-login" in option_args:
         remove_console_handler()
@@ -695,22 +700,41 @@ def main():
 
         return browser_check_main()
 
+    if "--desktop-account" in option_args:
+        remove_console_handler()
+        from siada.entrypoint.desktop_account import main as desktop_account_main
+
+        return desktop_account_main(option_args)
+
     if "--acp" in option_args:
+        remove_console_handler()
         from siada.acp_server.main import main as acp_server_main
         acp_server_main()
         return 0
     if "--help" in option_args or "-h" in option_args:
         _parse_args(None)
 
+    # Local service commands must also work on machines without Node. Avoid
+    # first-time terminal UI installation and heavyweight agent initialization.
+    from siada.entrypoint.helpers import daemon_commands
+    for option, handler in (
+        ("--stop-daemon", daemon_commands.handle_stop_daemon),
+        ("--restart-daemon", daemon_commands.handle_restart_daemon),
+        ("--daemon-status", daemon_commands.handle_daemon_status),
+        ("--open-web", daemon_commands.handle_open_web),
+        ("--web-url", daemon_commands.handle_web_url),
+    ):
+        if option in option_args:
+            remove_console_handler()
+            return handler()
+
     backend_only = _BACKEND_ONLY_ARGS.intersection(
         arg.partition("=")[0] for arg in option_args
     )
 
-    # Fail fast when the launch directory has been deleted: every later
-    # workspace lookup (git root detection, session storage) would raise
-    # FileNotFoundError. Backend-only commands guard themselves after their
-    # pre-init handlers, and an existing absolute --workspace keeps the UI
-    # launch usable without the launch directory.
+    # Backend-only commands guard themselves after their pre-init handlers.
+    # An existing absolute --workspace keeps the UI launch usable without
+    # the launch directory.
     if not backend_only and (error := missing_launch_directory_error(workspace_argument())):
         print(error, file=sys.stderr)
         return 1

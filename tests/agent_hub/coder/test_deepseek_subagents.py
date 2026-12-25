@@ -15,6 +15,7 @@ from siada.foundation.code_agent_context import CodeAgentContext
 from siada.provider.retry import MissingFinalResponseError
 from siada.services.agents import AgentScope, UserAgentDefinition
 from siada.tools.agent import run_subtask as subtask
+from tests.tools.agent.subtask_fakes import admit_subtask
 
 
 EXTRA_PROACTIVE_GUIDANCE = (
@@ -122,13 +123,13 @@ async def test_recursive_children_keep_shared_instructions_and_only_remove_deeps
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("enabled, is_subagent, expected", [
-    (True, False, "Child result."), (False, False, "disabled by configuration"),
+    (True, False, '"agent_id"'), (False, False, "disabled by configuration"),
     (True, True, "not available to you"),
 ])
 async def test_deepseek_adapted_tool_keeps_execution_and_runtime_guards(
     tmp_path, monkeypatch, enabled, is_subagent, expected,
 ):
-    implementation = AsyncMock(return_value="Child result.")
+    implementation = AsyncMock(side_effect=admit_subtask)
     monkeypatch.setattr(subtask, "run_subtask_impl", implementation)
     context = RunContextWrapper(context=CodeAgentContext(
         root_dir=str(tmp_path), subagent_enabled=enabled, is_subagent=is_subagent,
@@ -231,30 +232,21 @@ async def test_fork_input_tools_and_prompt_remain_unchanged_for_all_models(
         assert child.definition_prompt == "Review code carefully."
 
 
-@pytest.mark.parametrize("background, async_mode", [(False, False), (False, True), (True, False)])
+@pytest.mark.parametrize("background", [False, True])
 @pytest.mark.asyncio
-async def test_deepseek_named_agent_background_setting_overrides_async_argument(
-    tmp_path, monkeypatch, background, async_mode,
+async def test_deepseek_named_agent_always_runs_in_background(
+    tmp_path, monkeypatch, background,
 ):
     definition = UserAgentDefinition(
         name="reviewer", description="Reviews code.", prompt="Review code carefully.",
         path=tmp_path / "reviewer.md", scope=AgentScope.REPO, background=background,
     )
     monkeypatch.setattr(subtask, "resolve_user_agent_definition", lambda *_arguments: definition)
-    implementation = AsyncMock(return_value="Child result.")
-    registration = MagicMock(return_value="synthetic-task")
+    implementation = AsyncMock(side_effect=admit_subtask)
     monkeypatch.setattr(subtask, "run_subtask_impl", implementation)
-    monkeypatch.setattr(subtask, "register_background_subtask", registration)
-    monkeypatch.setattr(subtask, "wait_for_background_launch", AsyncMock())
     result = await subtask.run_subtask.__wrapped__(
         RunContextWrapper(context=CodeAgentContext(root_dir=str(tmp_path))),
-        instruction="Review this module.", agent="reviewer", async_mode=async_mode,
+        instruction="Review this module.", agent="reviewer",
     )
-    if background or async_mode:
-        assert "task_id=synthetic-task" in result
-        registration.assert_called_once()
-        implementation.assert_not_awaited()
-    else:
-        assert result == "Child result."
-        implementation.assert_awaited_once()
-        registration.assert_not_called()
+    assert '"agent_id"' in result
+    implementation.assert_awaited_once()

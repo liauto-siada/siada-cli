@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from enum import Enum
 
+
 class ObservationType(str, Enum):
     READ = 'read'
     """The content of a file
@@ -56,7 +57,9 @@ class ObservationType(str, Enum):
 
 class FileEditSource(str, Enum):
     LLM_BASED_EDIT = 'llm_based_edit'
-    OH_ACI = 'oh_aci'  # openhands-aci
+    # Keep the historical wire value and enum name for existing observations.
+    OH_ACI = 'oh_aci'
+    EDITOR = OH_ACI
 
 
 @dataclass

@@ -203,6 +203,29 @@ class TestLoader:
             assert skill.description == "A test skill for unit testing purposes"
             assert skill.short_description == "Test skill"
             assert skill.scope == SkillScope.REPO
+
+    @pytest.mark.parametrize("length", [1068, 2048])
+    def test_parse_skill_file_preserves_long_description(self, tmp_path: Path, length: int):
+        description = "描" * length
+        (tmp_path / SKILL_FILENAME).write_text(
+            f"---\nname: test-skill\ndescription: {description}\n---\n",
+            encoding="utf-8",
+        )
+
+        skill = parse_skill_file(tmp_path, SkillScope.REPO)
+
+        assert skill.description == description
+        assert f"- test-skill: {description} (file:" in render_skills_section([skill])
+
+    def test_parse_skill_file_rejects_description_over_limit(self, tmp_path: Path):
+        description = "x" * 2049
+        (tmp_path / SKILL_FILENAME).write_text(
+            f"---\nname: test-skill\ndescription: {description}\n---\n",
+            encoding="utf-8",
+        )
+
+        with pytest.raises(SkillParseError, match=r"Field 'description' exceeds max length \(2049 > 2048\)"):
+            parse_skill_file(tmp_path, SkillScope.REPO)
     
     def test_parse_skill_file_missing_name(self):
         """Test parsing SKILL.md without name"""
@@ -688,15 +711,14 @@ class TestRendererDescriptionBudget:
             for i in range(count)
         ]
 
-    def test_single_description_display_cap_1024(self):
-        """One description is clipped at 1024 chars (aligned with parse limit)"""
+    def test_single_description_display_cap(self):
         skills = [
-            SkillMetadata("s", "a" * 1500, Path("/p/SKILL.md"), SkillScope.REPO)
+            SkillMetadata("s", "a" * 2500, Path("/p/SKILL.md"), SkillScope.REPO)
         ]
         result = render_skills_section(skills)
         line = next(l for l in result.splitlines() if l.startswith("- s:"))
         shown = line[len("- s: "):line.index(" (file:")]
-        assert len(shown) == 1024
+        assert len(shown) == 2048
         assert shown.endswith("...")
 
     def test_budget_fits_full_descriptions(self):
@@ -746,8 +768,7 @@ class TestRendererDescriptionBudget:
         assert "more skills)" in result
 
     def test_large_context_window_raises_budget(self):
-        """1M window -> 20k tokens -> 80k chars: everything fits unclipped
-        (descriptions kept under the 1024 single-entry display cap)"""
+        """A 1M-token window provides an 80k-character budget, so all entries fit."""
         skills = self._make_skills(10, 1000)
         result = render_skills_section(skills, context_window=1_000_000)
         assert "..." not in result

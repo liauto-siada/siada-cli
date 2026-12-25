@@ -8,7 +8,10 @@ and transparent to the agents framework.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import partial
 from time import perf_counter
 from typing import Awaitable, Callable
@@ -25,7 +28,60 @@ from siada.provider.retry import retry_model_call, retry_model_stream
 from siada.provider.token_counting import TokenCountingInfo, provider_token_counting_info, with_input_processor
 from siada.support.chat_compat_items import to_chat_compatible_items
 from siada.foundation import eval_observer
-from siada.services.response_timing import StreamResponseTiming
+from siada.services.response_timing import ResponseTimingCallback, StreamResponseTiming
+
+
+@dataclass
+class _TimingHandoff:
+    """One stream may claim the callback; its first iteration takes ownership."""
+
+    target: ModelWrapper
+    callback: ResponseTimingCallback
+    claimed: bool = False
+    started: bool = False
+
+
+@dataclass
+class _TimingBinding:
+    handoff: _TimingHandoff | None
+
+
+_TIMING_OVERRIDE: ContextVar[_TimingBinding | None] = ContextVar(
+    "siada_response_timing_override", default=None,
+)
+
+
+@contextmanager
+def _bind_timing(handoff: _TimingHandoff | None) -> Iterator[None]:
+    """Bind timing for one delegated call, never across a yield to the caller."""
+    if handoff is None or handoff.claimed:
+        yield
+        return
+    binding = _TimingBinding(handoff)
+    token = _TIMING_OVERRIDE.set(binding)
+    try:
+        yield
+    finally:
+        # Tasks started within the call may have copied this binding.
+        binding.handoff = None
+        _TIMING_OVERRIDE.reset(token)
+
+
+def _combine_timing_callbacks(
+    inner: ResponseTimingCallback | None,
+    outer: ResponseTimingCallback | None,
+) -> ResponseTimingCallback | None:
+    """Notify every configured observer while creating one timing instance."""
+    if inner is None:
+        return outer
+    if outer is None:
+        return inner
+
+    def combined(*args: object) -> None:
+        inner(*args)
+        outer(*args)
+
+    return combined
 
 
 class ModelWrapper(Model):
@@ -54,7 +110,8 @@ class ModelWrapper(Model):
         *,
         before_request: Callable[[list[TResponseInputItem]], Awaitable[None]] | None = None,
         verify_model: Callable[[Model], None] | None = None,
-        response_timing: Callable[[str | None, int | None, float | None, float | None], None] | None = None,
+        response_timing: ResponseTimingCallback | None = None,
+        request_scope: Callable[[], AbstractContextManager[None]] = nullcontext,
     ):
         """
         Initialize the context trimming model wrapper.
@@ -67,13 +124,15 @@ class ModelWrapper(Model):
             before_request: Optional async admission boundary before provider normalization.
                             Unlike input_processor, its failures abort the request.
             verify_model: Verify actual counting semantics before admission and normalization.
-            response_timing: Observe completed output counts, request duration and time to first output.
+            response_timing: Observe output counts, total request duration, visible-output
+                             latency and the generation/decode origin.
         """
         self.wrapped_model = wrapped_model
         self.input_processor = input_processor
         self.before_request = before_request
         self.verify_model = verify_model
         self.response_timing = response_timing
+        self.request_scope = request_scope
         self.supports_native_responses_items = getattr(wrapped_model, "supports_native_responses_items", False)
         self.request_protocol = getattr(wrapped_model, "request_protocol", None)
         
@@ -101,8 +160,7 @@ class ModelWrapper(Model):
         filtered: list[TResponseInputItem] = []
         for item in items:
             if isinstance(item, dict) and item.get("type") == "reasoning":
-                if "encrypted_content" not in item or not item["encrypted_content"]:
-                    # Skip reasoning items missing encrypted_content
+                if not item.get("encrypted_content"):
                     continue
             filtered.append(item)
         return filtered
@@ -130,10 +188,11 @@ class ModelWrapper(Model):
         if not isinstance(input, list):
             return input
 
-        # Filter out malformed reasoning items for Claude models only
+        # The native adapter validates the original thinking blocks itself.
+        # Legacy Chat adapters require a separate encrypted_content carrier.
         sanitized = input
         model_name = getattr(self.wrapped_model, "model", None)
-        if model_name and is_claude_model(model_name):
+        if self.request_protocol != "anthropic" and model_name and is_claude_model(model_name):
             sanitized = self._filter_malformed_reasoning_items(input)
 
         # Native Responses apply_patch items cannot cross a ChatCompletions
@@ -199,7 +258,11 @@ class ModelWrapper(Model):
             )
         
         # Call the wrapped model with processed input
-        call = self.wrapped_model.get_response
+        async def call_model(**kwargs):
+            with self.request_scope():
+                return await self.wrapped_model.get_response(**kwargs)
+
+        call = call_model
         # Admission can wrap an already filtered model. Only the innermost
         # wrapper owns transport retries, keeping hooks and the budget single.
         if not isinstance(self.wrapped_model, ModelWrapper):
@@ -268,7 +331,16 @@ class ModelWrapper(Model):
         This method processes the input using the configured input_processor
         before passing it to the underlying model.
         """
+        binding = _TIMING_OVERRIDE.get()
+        parent_timing = binding.handoff if binding is not None else None
+        if parent_timing is not None and parent_timing.target is self and not parent_timing.claimed:
+            parent_timing.claimed = True
+        else:
+            parent_timing = None
+
         async def admitted_stream():
+            if parent_timing is not None:
+                parent_timing.started = True
             if self.verify_model is not None:
                 self.verify_model(self.wrapped_model)
             if self.before_request is not None:
@@ -281,43 +353,73 @@ class ModelWrapper(Model):
                     tools=tools, model=self.wrapped_model,
                 )
 
+            stream_response = self.wrapped_model.stream_response
+
             def create_stream(instructions=system_instructions):
-                return self.wrapped_model.stream_response(
-                    system_instructions=instructions,
-                    input=processed_input,
-                    model_settings=model_settings,
-                    tools=tools,
-                    output_schema=output_schema,
-                    handoffs=handoffs,
-                    tracing=tracing,
-                    previous_response_id=previous_response_id,
-                    conversation_id=conversation_id,
-                    prompt=prompt,
-                )
+                with self.request_scope():
+                    stream = stream_response(
+                        system_instructions=instructions,
+                        input=processed_input,
+                        model_settings=model_settings,
+                        tools=tools,
+                        output_schema=output_schema,
+                        handoffs=handoffs,
+                        tracing=tracing,
+                        previous_response_id=previous_response_id,
+                        conversation_id=conversation_id,
+                        prompt=prompt,
+                    )
+                return stream if self.request_scope is nullcontext else self._scoped_stream(stream)
 
-            def transport_stream(instructions=system_instructions):
-                return retry_model_stream(
-                    lambda: create_stream(instructions),
-                    model_name=getattr(self.wrapped_model, "raw_model_name", None)
-                    or getattr(self.wrapped_model, "model", None),
-                )
-
-            from siada.services.garbled_output import checked_stream, needs_garbled_output_check
-            # Exclude admission, compaction and input processing from model latency.
-            # The observer belongs to this request, not the reusable model wrapper.
-            timing = (
-                StreamResponseTiming(self.response_timing, clock=perf_counter)
-                if self.response_timing is not None else None
+            effective_timing = _combine_timing_callbacks(
+                self.response_timing, parent_timing.callback if parent_timing is not None else None,
             )
+            timing = None
+            handoff = None
             if isinstance(self.wrapped_model, ModelWrapper):
-                stream = create_stream()
-            elif needs_garbled_output_check(self.wrapped_model):
-                stream = checked_stream(transport_stream, system_instructions)
+                if effective_timing is not None:
+                    handoff = _TimingHandoff(self.wrapped_model, effective_timing)
+                    # A public override may produce events without the base
+                    # stream ever taking ownership of timing.
+                    if getattr(stream_response, "__func__", None) is not ModelWrapper.stream_response:
+                        timing = StreamResponseTiming(effective_timing, clock=perf_counter)
+                with _bind_timing(handoff):
+                    stream = create_stream()
             else:
-                stream = transport_stream()
+                # Exclude admission, compaction and input processing from model latency.
+                # The observer belongs to this request, not the reusable model wrapper.
+                timing = (
+                    StreamResponseTiming(effective_timing, clock=perf_counter)
+                    if effective_timing is not None else None
+                )
+
+                def transport_stream(instructions=system_instructions):
+                    return retry_model_stream(
+                        lambda: create_stream(instructions),
+                        model_name=getattr(self.wrapped_model, "raw_model_name", None)
+                        or getattr(self.wrapped_model, "model", None),
+                        on_attempt_start=timing.start_attempt if timing is not None else None,
+                        on_buffered_event=timing.observe_generation if timing is not None else None,
+                    )
+
+                from siada.services.garbled_output import checked_stream, needs_garbled_output_check
+                if needs_garbled_output_check(self.wrapped_model):
+                    stream = checked_stream(transport_stream, system_instructions)
+                else:
+                    stream = transport_stream()
             try:
-                async for event in stream:
-                    if timing is not None:
+                with _bind_timing(handoff):
+                    iterator = aiter(stream)
+                while True:
+                    try:
+                        if handoff is None or handoff.claimed:
+                            event = await anext(iterator)
+                        else:
+                            with _bind_timing(handoff):
+                                event = await anext(iterator)
+                    except StopAsyncIteration:
+                        break
+                    if timing is not None and (handoff is None or not handoff.started):
                         timing.observe(event)
                     yield event
             except BaseException as error:
@@ -325,9 +427,24 @@ class ModelWrapper(Model):
                     eval_observer.notify("model_error", error=error)
                 raise
             finally:
-                await stream.aclose()
+                with _bind_timing(handoff):
+                    await stream.aclose()
 
         return admitted_stream()
+
+    async def _scoped_stream(self, stream: AsyncIterator[TResponseStreamEvent]) -> AsyncIterator[TResponseStreamEvent]:
+        try:
+            while True:
+                with self.request_scope():
+                    event = await anext(stream)
+                yield event
+        except StopAsyncIteration:
+            return
+        finally:
+            close = getattr(stream, "aclose", None)
+            if close is not None:
+                with self.request_scope():
+                    await close()
     
     def __str__(self) -> str:
         """String representation for debugging."""
@@ -365,7 +482,8 @@ class ModelProviderWrapper(ModelProvider):
             before_request: Callable[[list[TResponseInputItem]], Awaitable[None]] | None = None,
             on_model_resolved: Callable[[Model], None] | None = None,
             verify_model: Callable[[Model], None] | None = None,
-            response_timing: Callable[[str | None, int | None, float | None, float | None], None] | None = None,
+            response_timing: ResponseTimingCallback | None = None,
+            request_scope: Callable[[], AbstractContextManager[None]] = nullcontext,
     ):
         """
         Initialize the context trimming model provider.
@@ -386,10 +504,13 @@ class ModelProviderWrapper(ModelProvider):
         self.on_model_resolved = on_model_resolved
         self.verify_model = verify_model
         self.response_timing = response_timing
+        self.request_scope = request_scope
 
     def get_token_counting_info(self, model_name: str | None) -> TokenCountingInfo:
         """Forward counting metadata without resolving or caching a model."""
-        return with_input_processor(provider_token_counting_info(self.base_provider, model_name), self.input_processor)
+        with self.request_scope():
+            info = provider_token_counting_info(self.base_provider, model_name)
+        return with_input_processor(info, self.input_processor)
 
     def get_model(self, model_name: str | None) -> Model:
         """
@@ -403,17 +524,23 @@ class ModelProviderWrapper(ModelProvider):
         """
         # Get the base model
         # Provider-owned HTTP clients may be reused; model instances are not cached.
-        base_model = self.base_provider.get_model(model_name)
+        with self.request_scope():
+            base_model = self.base_provider.get_model(model_name)
         if self.on_model_resolved is not None:
             self.on_model_resolved(base_model)
         # If no processor is configured, return the base model unchanged
-        if self.input_processor is None and self.before_request is None and self.verify_model is None and self.response_timing is None:
+        if (
+            self.input_processor is None and self.before_request is None
+            and self.verify_model is None and self.response_timing is None
+            and self.request_scope is nullcontext
+        ):
             return base_model
 
         # Wrap with context trimming
         return ModelWrapper(
             base_model, self.input_processor, before_request=self.before_request, verify_model=self.verify_model,
             response_timing=self.response_timing,
+            request_scope=self.request_scope,
         )
 
     def __str__(self) -> str:

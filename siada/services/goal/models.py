@@ -12,6 +12,7 @@ verifier is prompted to reply with a plain JSON object, which
 """
 from datetime import datetime, timezone
 from typing import Literal, Optional
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -59,6 +60,7 @@ GOAL_MAX_CONSECUTIVE_SYSTEM_ERRORS = 2
 
 class Goal(BaseModel):
     objective: str
+    id: str = Field(default_factory=lambda: uuid4().hex)
     status: GoalStatus = "active"
     consecutive_failures: int = 0
     # Consecutive verifier rounds that ended in a SYSTEM error (see
@@ -98,6 +100,14 @@ class Goal(BaseModel):
     # persisted history, so re-merging it would only duplicate the block.
     reminder_injected: bool = False
 
+    @model_validator(mode="before")
+    @classmethod
+    def initialize_legacy_id(cls, data):
+        if isinstance(data, dict) and "id" not in data and "created_at" in data:
+            identity = f"siada:goal:{data['created_at']}:{data.get('objective', '')}"
+            return {**data, "id": uuid5(NAMESPACE_URL, identity).hex}
+        return data
+
     @model_validator(mode="after")
     def initialize_legacy_timing(self) -> "Goal":
         """Seed old goals from their only available lifecycle timestamps."""
@@ -114,6 +124,7 @@ class Goal(BaseModel):
         timestamp = _now_iso()
         return cls(
             objective=objective,
+            id=uuid4().hex,
             status="active",
             consecutive_failures=0,
             consecutive_system_errors=0,

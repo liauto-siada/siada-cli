@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from typing import Any, Optional
 from rlcompleter import Completer
 
-from siada.io.color_settings import RunningConfigColorSettings
 from siada.io.io import InputOutput
 from siada.models.model_run_config import ModelRunConfig
 from siada.config.mcp_config import MCPConfig
@@ -25,7 +24,6 @@ class RunningConfig:
     
     # Optional fields (with default values)
     completer: Optional[Completer] = None
-    running_color_settings: Optional[RunningConfigColorSettings] = None
     max_turns: int = 10
     tracing_disabled: bool = False
     console_output: bool = False

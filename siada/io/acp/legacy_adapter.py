@@ -1,17 +1,15 @@
 """
 Legacy ACP Adapter
 
-Provides a compatibility layer between the existing Rich Console-based IO system
-and the new ACP message system. Allows seamless switching between traditional
-and ACP modes.
+Adapts the terminal IO interface to ACP session updates.
 
 Usage:
-    # Traditional mode (default)
-    io = InputOutput(pretty=True)
+    # Plain text mode (default)
+    io = InputOutput()
     io.assistant_output("Hello")
     
     # ACP mode
-    io = InputOutput(pretty=True, acp_mode=True)
+    io = InputOutput(acp_enabled=True)
     io.assistant_output("Hello")  # Sends ACP messages
 """
 
@@ -31,7 +29,7 @@ class LegacyACPAdapter:
     Adapter that wraps the existing IO system to support ACP messages
     
     This adapter provides two modes:
-    1. **Traditional Mode**: Uses Rich Console (default)
+    1. **Traditional Mode**: Uses plain text (default)
     2. **ACP Mode**: Sends ACP messages via transport
     
     Key features:

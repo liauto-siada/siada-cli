@@ -184,6 +184,30 @@ def test_stalled_pipe_shutdown_is_bounded_and_releases_writer():
 
 
 @pytest.mark.asyncio
+async def test_waiting_for_capacity_can_be_cancelled_or_timed_out():
+    output = GatedOutput()
+    writer = OrderedWriter(output, max_frames=2)
+    writer.submit(b"first\n")
+    try:
+        assert await asyncio.to_thread(output.entered.wait, 1)
+        waiting = asyncio.create_task(writer.submit_wait(b"cancelled\n"))
+        await asyncio.sleep(0)
+        assert not waiting.done()
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        with pytest.raises(SendError, match="stalled"):
+            await writer.submit_wait(b"timed out\n", timeout=0.01)
+        assert writer.submit(b"control reply\n", priority=True)
+        output.release.set()
+        await asyncio.to_thread(writer.close)
+        assert output.getvalue() == b"first\ncontrol reply\n"
+    finally:
+        output.release.set()
+        await asyncio.to_thread(writer.close)
+
+
+@pytest.mark.asyncio
 async def test_cancelling_send_does_not_cancel_admitted_frame():
     output = GatedOutput()
     transport = StdioTransport(stdout=SimpleNamespace(buffer=output))

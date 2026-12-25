@@ -9,20 +9,27 @@ import asyncio
 import atexit
 import hashlib
 import re
+import threading
 from typing import Optional, Dict, Any, List, TYPE_CHECKING
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 # agents.mcp types are lazy-imported inside the functions that use them
 # (MCPServerFactory.create_server and MCPManagerService.initialize) to avoid
 # pulling in the agents SDK (~500ms) at module load / startup time.
 if TYPE_CHECKING:
+    from siada.services.mcp.orca import OrcaMCP
+    from siada.services.mcp.orca_connections import OrcaConnections
     from agents.mcp import MCPServerManager, MCPServer
     from agents.mcp import MCPServerStdio, MCPServerStreamableHttp, MCPServerSse
 
 from siada.config.mcp_config import MCPConfig, MCPServerConfig, MCPTransportType
 from siada.config.mcp_config_loader import MCPConfigLoader
 from siada.foundation.logging import logger
+
+# A slow optional host can join later snapshots without consuming the runner's
+# eight-second budget for local servers.
+ORCA_STARTUP_BUDGET = 1.0
 
 
 @dataclass
@@ -166,11 +173,32 @@ class MCPServerFactory:
             return None
 
 
+@dataclass(eq=False)
+class _ConnectionUsers:
+    """A generation's users and the resources awaiting their last release."""
+
+    loop: asyncio.AbstractEventLoop
+    owners: set[asyncio.Future] = field(default_factory=set)
+    manager: MCPServerManager | None = None
+    orca: OrcaConnections | None = None
+
+
 class MCPManagerService:
     """MCP service using MCPServerManager"""
     
     def __init__(self, config_path: Optional[Path] = None):
         self.config: Optional[MCPConfig] = None
+        self.orca: OrcaMCP | None = None
+        self._initialize_lock = asyncio.Lock()
+        # reload_config can run on a different thread. Never hold this lock across I/O.
+        self._state_lock = threading.Lock()
+        self._initializing: asyncio.Task[list[MCPServer]] | None = None
+        self._generation = 0
+        self._users: _ConnectionUsers | None = None
+        self._retired: set[_ConnectionUsers] = set()
+        self._closing: set[asyncio.Task] = set()
+        self._failed_catalogs: set[str] = set()
+        self._orca_connections: OrcaConnections | None = None
         self.config_path = config_path
         self.manager: Optional[MCPServerManager] = None
         self._initialized = False
@@ -184,13 +212,16 @@ class MCPManagerService:
         """Set the IO object"""
         self.io = io
     
-    def set_mcp_config(self, mcp_config: MCPConfig):
+    def set_mcp_config(self, mcp_config: MCPConfig, *, orca: OrcaMCP | None = None) -> None:
         """Set the MCP configuration"""
         self.config = mcp_config
+        self.orca = orca
     
     def has_config(self) -> bool:
         """Check if configuration exists"""
-        return self.config is not None and self.config.enabled
+        return self.config is not None and (
+            self.config.enabled or (self.config.allow_host_discovery and self.orca is not None)
+        )
     
     def get_mcp_config(self) -> Optional[MCPConfig]:
         """Get the MCP configuration"""
@@ -200,63 +231,136 @@ class MCPManagerService:
     def is_initialized(self) -> bool:
         """Check if the service is initialized"""
         return self._initialized
+
+    @property
+    def generation(self) -> int:
+        """Cached agents can borrow connections only within this generation."""
+        return self._generation
+
+    def retain_connections(self, generation: int, owner: asyncio.Future) -> bool:
+        """Pin the current connections until the borrowing run or task finishes."""
+        with self._state_lock:
+            if generation != self._generation:
+                return False
+            users = self._users
+            if users is None or owner in users.owners:
+                return True
+            users.owners.add(owner)
+        owner.add_done_callback(lambda done: self._release_connections(users, done))
+        return True
+
+    def _release_connections(self, users: _ConnectionUsers, owner: asyncio.Future) -> None:
+        with self._state_lock:
+            users.owners.discard(owner)
+            ready = not users.owners and users in self._retired
+        if ready:
+            self._schedule_cleanup(users)
+
+    def _schedule_cleanup(self, users: _ConnectionUsers) -> None:
+        if users.loop.is_running():
+            users.loop.call_soon_threadsafe(self._start_cleanup, users)
+
+    def _start_cleanup(self, users: _ConnectionUsers) -> None:
+        with self._state_lock:
+            if users not in self._retired:
+                return
+            self._retired.remove(users)
+        task = users.loop.create_task(self._cleanup_connections(users.manager, users.orca))
+        self._closing.add(task)
+        task.add_done_callback(self._closing.discard)
     
     async def initialize(self) -> List[MCPServer]:
-        """Initialize the MCP service"""
-        if not self.has_config():
-            logger.info("MCP service is disabled or has no configuration")
-            return []
-        
-        if self._initialized:
-            logger.debug("MCP service already initialized")
-            return self.manager.active_servers if self.manager else []
-        
+        """Agent control and the first prompt can request the same connections concurrently."""
+        generation = self._generation
+        async with self._initialize_lock:
+            if generation != self._generation:
+                return []
+            if not self.has_config():
+                logger.info("MCP service is disabled or has no configuration")
+                return []
+            if self._initialized:
+                return self.get_mcp_servers_for_agent()
+            # Shutdown can cancel connection work without cancelling the caller's turn.
+            self._initializing = asyncio.create_task(self._initialize_once(generation))
+            try:
+                servers = await self._initializing
+                return servers if generation == self._generation else []
+            except asyncio.CancelledError:
+                if generation != self._generation and not asyncio.current_task().cancelling():
+                    return []
+                raise
+            finally:
+                self._initializing = None
+
+    async def _initialize_once(self, generation: int) -> List[MCPServer]:
+        with self._state_lock:
+            if generation != self._generation or self.config is None:
+                return []
+            config, orca = self.config, self.orca
+
+        manager = connections = None
+        resolver = MCPToolNameResolver()
+        failed_catalogs: set[str] = set()
+        published = False
         try:
             logger.info("Initializing MCP service...")
             
-            # Create server list
-            servers = self._create_servers_from_config()
-            if not servers:
-                logger.warning("No valid MCP servers found")
-                self._initialized = True
+            deadline = asyncio.get_running_loop().time() + ORCA_STARTUP_BUDGET
+            reserved = set(MCPToolNameResolver.SIADA_NATIVE_TOOLS)
+            servers = self._create_servers_from_config(config)
+            if servers:
+                from agents.mcp import MCPServerManager
+                manager = MCPServerManager(
+                    servers=servers, connect_timeout_seconds=10.0, cleanup_timeout_seconds=10.0,
+                    drop_failed_servers=True, strict=False, connect_in_parallel=True,
+                )
+                await manager.connect_all()
+                if generation != self._generation:
+                    return []
+                if manager.active_servers:
+                    local_names = await self._resolve_tool_conflicts(manager, resolver, failed_catalogs)
+                    if local_names is None:
+                        reserved = None
+                    else:
+                        reserved.update(local_names)
+
+            if generation != self._generation:
                 return []
-            
-            # Use MCPServerManager
-            from agents.mcp import MCPServerManager  # lazy: agents SDK
-            self.manager = MCPServerManager(
-                servers=servers,
-                connect_timeout_seconds=10.0,
-                cleanup_timeout_seconds=10.0,
-                drop_failed_servers=True,
-                strict=False,
-                connect_in_parallel=True
-            )
-            
-            # Connect all servers
-            await self.manager.connect_all()
-            
-            # Resolve tool name conflicts
-            if self.manager.active_servers:
-                await self._resolve_tool_conflicts()
-            
-            self._initialized = True
-            logger.info(f"MCP service initialization complete: {len(self.manager.active_servers)} active server(s)")
-            
-            return self.manager.active_servers
+            if orca and config.allow_host_discovery and reserved is not None:
+                from siada.services.mcp.orca_connections import OrcaConnections
+                connections = OrcaConnections(orca, config, reserved)
+                remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+                await asyncio.wait({connections.task}, timeout=remaining)
+                if not connections.task.done():
+                    logger.info("Orca MCP is still connecting; proceeding with local tools")
+
+            with self._state_lock:
+                if generation != self._generation:
+                    return []
+                self.manager = manager
+                self._orca_connections = connections
+                if manager is not None or connections is not None:
+                    self._users = _ConnectionUsers(asyncio.get_running_loop(), manager=manager, orca=connections)
+                self.tool_name_resolver = resolver
+                self._failed_catalogs = failed_catalogs
+                self._initialized = True
+                published = True
+            active = self.get_mcp_servers_for_agent()
+            logger.info(f"MCP service initialization complete: {len(active)} active server(s)")
+            return active
         
         except Exception as e:
             logger.error(f"MCP service initialization failed: {e}")
-            self._initialized = False
             raise
-    
-    def _create_servers_from_config(self) -> List[MCPServer]:
+        finally:
+            if not published:
+                await self._cleanup_connections(manager, connections)
+
+    def _create_servers_from_config(self, config: MCPConfig) -> List[MCPServer]:
         """Create server list from configuration"""
         servers = []
         
-        if not self.config:
-            return servers
-        
-        for server_name, server_config in self.config.servers.items():
+        for server_name, server_config in config.servers.items():
             try:
                 server = MCPServerFactory.create_server(server_name, server_config)
                 if server:
@@ -267,25 +371,29 @@ class MCPManagerService:
         
         return servers
     
-    async def _resolve_tool_conflicts(self):
+    async def _resolve_tool_conflicts(
+        self, manager: MCPServerManager, resolver: MCPToolNameResolver, failed_catalogs: set[str],
+    ) -> set[str] | None:
         """Resolve tool name conflicts"""
         try:
             # Preload tool lists
-            await self._preload_tools_cache()
-            
-            conflicts = self.tool_name_resolver.resolve_tool_conflicts(
-                self.manager.active_servers
+            tools = await self._preload_tools_cache(manager, failed_catalogs)
+            conflicts = resolver.resolve_tool_conflicts(
+                [server for server in manager.active_servers if server.name not in failed_catalogs]
             )
             
             if conflicts:
                 logger.info(f"Resolved {len(conflicts)} tool name conflict(s):")
                 for conflict in conflicts:
                     logger.info(f"  • {conflict.original_name} → {conflict.new_name}")
+            # SDK list_tools returns copies taken before local conflict resolution.
+            return {tool.name for tool in tools} | {conflict.new_name for conflict in conflicts}
         
         except Exception as e:
             logger.error(f"Tool conflict resolution failed: {e}")
+            return None
     
-    async def _preload_tools_cache(self):
+    async def _preload_tools_cache(self, manager: MCPServerManager, failed_catalogs: set[str]):
         """Preload tool lists for all active servers.
         
         Servers that fail list_tools (e.g. returning invalid response format)
@@ -293,38 +401,28 @@ class MCPManagerService:
         """
         logger.debug("Preloading MCP tool lists...")
         
-        failed_servers: list[tuple[MCPServer, Exception]] = []
+        preloaded = []
         _LIST_TOOLS_TIMEOUT = 20.0
 
-        for server in list(self.manager.active_servers):
+        for server in list(manager.active_servers):
             try:
-                await asyncio.wait_for(server.list_tools(None, None), timeout=_LIST_TOOLS_TIMEOUT)
+                tools = await asyncio.wait_for(server.list_tools(None, None), timeout=_LIST_TOOLS_TIMEOUT)
+                preloaded.extend(tools)
                 logger.debug(f"Server {server.name} tool list loaded successfully")
-            except asyncio.TimeoutError as e:
+            except asyncio.TimeoutError:
                 logger.warning(
                     f"MCP server '{server.name}' list_tools timed out after {_LIST_TOOLS_TIMEOUT}s, "
                     f"removing from active servers"
                 )
-                failed_servers.append((server, e))
+                failed_catalogs.add(server.name)
             except Exception as e:
                 logger.warning(
                     f"MCP server '{server.name}' list_tools failed, "
                     f"removing from active servers: {e}"
                 )
-                failed_servers.append((server, e))
-        
-        # Remove servers whose list_tools returned invalid data,
-        # preventing them from crashing the agent run later.
-        if failed_servers:
-            for server, exc in failed_servers:
-                self.manager._record_failure(server, exc, phase="list_tools")
-            self.manager._refresh_active_servers()
-            logger.warning(
-                f"Removed {len(failed_servers)} server(s) that failed list_tools: "
-                f"{', '.join(s.name for s, _ in failed_servers)}"
-            )
-        
+                failed_catalogs.add(server.name)
         logger.debug("Tool list preloading complete")
+        return preloaded
     
     async def check_and_refresh_lark_token(self) -> None:
         """
@@ -377,20 +475,27 @@ class MCPManagerService:
             # Log error but do not interrupt the agent configuration process
             logger.warning(f"Failed to check/refresh lark-mcp token: {e}")
     
-    def get_mcp_servers_for_agent(self) -> List[MCPServer]:
+    def get_mcp_servers_for_agent(self, *, include_orca: bool = True) -> List[MCPServer]:
         """Get the list of available MCP servers"""
-        if not self._initialized or not self.manager:
-            return []
-        return self.manager.active_servers
+        with self._state_lock:
+            if not self._initialized:
+                return []
+            manager, connections, failed = self.manager, self._orca_connections, self._failed_catalogs
+        servers = [s for s in manager.active_servers if s.name not in failed] if manager else []
+        if include_orca and connections:
+            servers.extend(connections.servers)
+        return servers
     
     async def get_real_server_status(self) -> Dict[str, str]:
         """Get real-time server status"""
-        if not self._initialized or not self.manager:
-            return {}
-        
+        with self._state_lock:
+            if not self._initialized:
+                return {}
+            manager, connections, failed = self.manager, self._orca_connections, self._failed_catalogs
+
         status = {}
-        for server in self.manager.all_servers:
-            if server in self.manager.failed_servers:
+        for server in manager.all_servers if manager else []:
+            if server in manager.failed_servers or server.name in failed:
                 status[server.name] = "failed"
             else:
                 try:
@@ -401,15 +506,18 @@ class MCPManagerService:
                 except Exception:
                     status[server.name] = "failed"
         
+        if connections:
+            for server in connections.servers:
+                status[server.name] = "connected"
         return status
     
     async def list_tools_async(self) -> Dict[str, List[str]]:
         """List all tools"""
-        if not self._initialized or not self.manager:
+        if not self._initialized:
             return {}
         
         tools_by_server = {}
-        for server in self.manager.active_servers:
+        for server in self.get_mcp_servers_for_agent():
             try:
                 tools = await server.list_tools(None, None)
                 tool_names = [tool.name for tool in tools]
@@ -442,31 +550,69 @@ class MCPManagerService:
         try:
             logger.info("Invalidating MCP state and reloading config...")
             
-            # Mark as uninitialized so lazy init triggers on next agent run
-            self._initialized = False
-            # Drop reference to old manager (old connections will be GC'd)
-            self.manager = None
-            
-            # Reload configuration from file
-            if self.config_path:
-                logger.info(f"Reloading configuration from: {self.config_path}")
-                from siada.config.mcp_config_loader import MCPConfigLoader
-                new_config = MCPConfigLoader.load_config(str(self.config_path))
-                self.config = new_config
-                logger.info("MCP config reloaded. New connections will be established on next use.")
-                return True
-            else:
+            if not self.config_path:
                 logger.warning("Configuration file path not set, cannot reload")
                 return False
+
+            logger.info(f"Reloading configuration from: {self.config_path}")
+            new_config = MCPConfigLoader.load_config(None if self.orca else str(self.config_path))
+            # Publish the new configuration before retiring cached connections.
+            with self._state_lock:
+                self.config = new_config
+                self._initialized = False
+                users, self._users = self._users, None
+                self.manager = None
+                self._orca_connections = None
+                self._generation += 1
+                if users is not None:
+                    self._retired.add(users)
+                ready = users is not None and not users.owners
+            if ready:
+                self._schedule_cleanup(users)
+            logger.info("MCP config reloaded. New connections will be established on next use.")
+            return True
         
         except Exception as e:
             logger.error(f"Failed to reload config: {e}")
             return False
     
+    @staticmethod
+    async def _cleanup_connections(
+        manager: MCPServerManager | None, connections: OrcaConnections | None,
+    ) -> None:
+        try:
+            if connections is not None:
+                await connections.close()
+        finally:
+            if manager is not None:
+                try:
+                    await manager.cleanup_all()
+                except Exception:
+                    logger.exception("Failed to close local MCP connections")
+
     async def shutdown(self) -> None:
-        """Shutdown MCP service"""
-        if not self._initialized:
-            return
+        """Invalidate queued initializers and wait for partial connections to be released."""
+        with self._state_lock:
+            self._generation += 1
+        if self._initializing is not None and not self._initializing.cancelling():
+            self._initializing.cancel()
+        async with self._initialize_lock:
+            await self._shutdown_initialized()
+            with self._state_lock:
+                retired = list(self._retired)
+            for users in retired:
+                self._start_cleanup(users)
+            if self._closing:
+                await asyncio.gather(*self._closing)
+
+    async def _shutdown_initialized(self) -> None:
+        with self._state_lock:
+            if not self._initialized:
+                return
+            self._initialized = False
+            self._users = None
+            manager, self.manager = self.manager, None
+            connections, self._orca_connections = self._orca_connections, None
         
         if self.io:
             self.io.print_info("Shutting down MCP service...")
@@ -474,19 +620,12 @@ class MCPManagerService:
             logger.info("Shutting down MCP service...")
         
         try:
-            # Clean up all servers
-            if self.manager:
-                await self.manager.cleanup_all()
-            
+            await self._cleanup_connections(manager, connections)
             logger.info("MCP service shutdown completed")
         
         except Exception as e:
             logger.error(f"MCP service shutdown failed: {e}")
         
-        finally:
-            self._initialized = False
-            self.manager = None
-    
     def _cleanup_on_exit(self) -> None:
         """Cleanup callback on program exit (atexit hook)"""
         if not self._initialized:

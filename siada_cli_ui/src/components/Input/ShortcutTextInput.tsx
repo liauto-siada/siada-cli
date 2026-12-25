@@ -73,7 +73,9 @@ export const ShortcutTextInput: React.FC<ShortcutTextInputProps> = ({
         clipboard.paste(false);
         return;
       }
-      applyShortcutKey(key, buffer, {
+      const lines = buffer.getSnapshot().lines;
+      const input = lines === buffer.lines ? buffer : { ...buffer, text: lines.join('\n') };
+      applyShortcutKey(key, input, {
         onSubmit,
         onCancel,
         copyText: clipboard.copy,

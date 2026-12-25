@@ -21,7 +21,7 @@ import asyncio
 import sys
 from contextlib import contextmanager
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -262,7 +262,6 @@ def _fake_turn_factory_module():
 
 def _fake_siadahub_module():
     mod = ModuleType("siada.entrypoint.siadahub")
-    mod._ensure_litellm_ready = Mock()
     mod._ensure_agents_ready = Mock()
     return mod
 
@@ -488,15 +487,19 @@ class TestSwitchEvent:
         old_session = _make_session("sess-old")
         new_session = _make_session("sess-new")
         config, io = _make_config()
+        old_session.siada_config = config
         ctrl, ui, _, _ = _make_controller(
             config, SimpleNamespace(), session=old_session
         )
 
         registered, unregistered = [], []
         fake_sm = ModuleType("siada.session.session_manager")
-        fake_sm.RunningSessionManager = SimpleNamespace(
-            create_session=Mock(return_value=new_session)
-        )
+        def create_session(*, siada_config, persist_model_settings):
+            assert persist_model_settings is True
+            new_session.siada_config = siada_config
+            return new_session
+
+        fake_sm.RunningSessionManager = SimpleNamespace(create_session=create_session)
         with patch.dict(sys.modules, {"siada.session.session_manager": fake_sm}), patch(
             "siada.tools.agent.subagent_async.register_session_wakeup",
             side_effect=lambda session_id, callback: registered.append(session_id),
@@ -509,6 +512,9 @@ class TestSwitchEvent:
 
         assert result is None
         assert ctrl.session is new_session
+        assert ctrl.config is new_session.siada_config
+        assert ctrl.config is not old_session.siada_config
+        assert ctrl.config.llm_config is not old_session.siada_config.llm_config
         assert unregistered == ["sess-old"]
         assert registered == ["sess-old", "sess-new"]
         assert ctrl._bg_wakeup_registered_ids == {"sess-new"}
@@ -525,8 +531,8 @@ class TestInterruptAndBtw:
         self, capsys
     ):
         """Two Ctrl+C in a row take the force-exit path: no ANSI/raw text on
-        stdout, SessionEnd fires exactly once (once-only guard), and the MCP
-        shutdown is skipped when the service is not initialized."""
+        stdout, SessionEnd fires exactly once, and MCP shutdown runs even
+        when initialization has not finished."""
         config, io = _make_config()
         session = _make_session("sess-interrupt")
         ctrl, ui, policy, _ = _make_controller(
@@ -541,7 +547,7 @@ class TestInterruptAndBtw:
 
         fake_mcp = ModuleType("siada.services.mcp.manager_service")
         fake_mcp._mcp_manager_service = SimpleNamespace(
-            is_initialized=False, shutdown=Mock()
+            is_initialized=False, shutdown=AsyncMock()
         )
 
         with patch.dict(
@@ -556,7 +562,7 @@ class TestInterruptAndBtw:
         )
         ui.close.assert_called()
         assert set_sigint.call_count >= 2
-        fake_mcp._mcp_manager_service.shutdown.assert_not_called()
+        fake_mcp._mcp_manager_service.shutdown.assert_awaited_once_with()
 
         out = capsys.readouterr().out
         assert "\x1b" not in out  # no ANSI escape sequences
@@ -589,6 +595,32 @@ class TestInterruptAndBtw:
         assert policy.started_sessions == []
         assert policy.executed == []
         assert io.get_input_calls == []
+
+@pytest.mark.parametrize("explicit_model", ["selected-model", "retired-model"])
+def test_api_key_login_resolves_an_explicit_model(monkeypatch, explicit_model):
+    from siada.entrypoint import siadahub
+    from siada.models import model_base_config
+    from siada.models.model_run_config import ModelRunConfig
+
+    selected = model_base_config.ModelBaseConfig(model_name="selected-model", context_window=128_000)
+    configured = model_base_config.ModelBaseConfig(model_name="stored-default", context_window=128_000)
+    monkeypatch.setattr(model_base_config, "_user_model_settings", [selected])
+    monkeypatch.setattr("siada.config.model_config.load_user_model_config", lambda: None)
+    model = ModelRunConfig(selected.model_name)
+    model.set_reasoning_effort("high")
+    with patch("siada.entrypoint.login.login_prompt.ensure_logged_in", return_value="api-key-test"), patch(
+        "siada.entrypoint.login.login_prompt.get_applied_api_key_config",
+        return_value={"model": configured.model_name},
+    ), patch.object(siadahub, "get_api_key_provider_models", return_value=[configured, selected]) as provider_models:
+        assert siadahub._apply_login(Mock(), SimpleNamespace(acp=True, model=explicit_model), model, None) is None
+
+    provider_models.assert_called_once_with("", explicit_model, "")
+    if explicit_model == selected.model_name:
+        assert (model.model_name, model.reasoning_effort) == (selected.model_name, "high")
+    else:
+        assert model.model_name == configured.model_name
+    assert model.provider == "default"
+
 
 def test_interactive_entrypoint_rejects_legacy_ui_before_constructing_controller():
     from siada.entrypoint import siadahub
@@ -627,7 +659,31 @@ def test_interactive_entrypoint_cleans_failed_login_and_preserves_exit_code(
         controller.run.assert_not_called()
     else:
         controller.run.assert_called_once()
-        controller.ui.send_notification.assert_called_once_with("ui/startupComplete", {})
+        controller.ui.publish_history_binding.assert_called_once()
+
+
+def test_interactive_new_session_announces_before_sdk_ready_and_binds_before_run():
+    from siada.entrypoint import siadahub
+
+    controller = Mock()
+    controller.run.return_value = 0
+    session = SimpleNamespace(state=SimpleNamespace(openai_session_if_loaded=None))
+    calls = Mock()
+    calls.attach_mock(controller.show_announcements, "banner")
+    calls.attach_mock(controller.ui.publish_history_binding, "binding")
+    calls.attach_mock(controller.run, "run")
+    with patch.object(siadahub, "Controller", return_value=controller), patch.object(
+        siadahub, "_has_stored_credentials", return_value=True,
+    ), patch.object(siadahub, "_start_login_init_async"), patch.object(
+        siadahub, "_ensure_login_ready", return_value=None,
+    ), patch.object(siadahub, "_ensure_agents_ready", calls.sdk_ready):
+        assert siadahub._run_interactive(
+            SimpleNamespace(acp=True, resume=None),
+            session, SimpleNamespace(acp_mode=True), Mock(), Mock(), None,
+        ) == 0
+    assert [entry[0] for entry in calls.mock_calls] == ["banner", "sdk_ready", "binding", "run"]
+    controller.show_announcements.assert_called_once_with(startup_pending=True)
+    controller.ui.publish_history_binding.assert_called_once_with(session)
 
 
 def test_interactive_cold_resume_announces_only_the_restored_session():
@@ -639,15 +695,12 @@ def test_interactive_cold_resume_announces_only_the_restored_session():
     history = SimpleNamespace(items=["saved-message"])
     controller = Mock()
     controller.run.return_value = 0
-    controller.show_announcements.side_effect = lambda: events.append(
+    controller.show_announcements.side_effect = lambda **_: events.append(
         ("banner", session.session_id)
     )
-    controller.ui.send_notification.side_effect = lambda method, params: events.append(
-        ("startup_complete", session.session_id, method)
-    )
     commands = Mock()
-    commands._send_history_to_ui.side_effect = lambda items: events.append(
-        ("history", session.session_id, items)
+    commands._send_session_history_to_ui.side_effect = lambda current, items: events.append(
+        ("history", current.session_id, items)
     )
     commands._push_resumed_context_usage_to_ui.side_effect = lambda current, data: events.append(
         ("usage", current.session_id)
@@ -665,7 +718,7 @@ def test_interactive_cold_resume_announces_only_the_restored_session():
     ), patch.object(siadahub, "_apply_login", return_value=None), patch.object(
         siadahub, "_try_restore_session", side_effect=restore,
     ), patch.object(siadahub, "_ensure_login_ready", return_value=None), patch.object(
-        siadahub, "_ensure_agents_ready",
+        siadahub, "_ensure_agents_ready", side_effect=lambda: events.append(("sdk_ready", session.session_id)),
     ):
         result = siadahub._run_interactive(
             SimpleNamespace(acp=True, resume="saved-session"),
@@ -674,13 +727,13 @@ def test_interactive_cold_resume_announces_only_the_restored_session():
 
     assert result == 0
     assert events == [
+        ("sdk_ready", "startup-session"),
         ("restore", "startup-session"),
         ("banner", "saved-session"),
         ("history", "saved-session", history.items),
         ("usage", "saved-session"),
-        ("startup_complete", "saved-session", "ui/startupComplete"),
     ]
-    controller.show_announcements.assert_called_once_with()
+    controller.show_announcements.assert_called_once_with(startup_pending=False)
     commands._push_resumed_goal_state_to_ui.assert_called_once_with(session)
     commands._push_resumed_todo_state_to_ui.assert_called_once_with(session)
     commands._push_resumed_context_usage_to_ui.assert_called_once_with(session, history)
@@ -703,11 +756,10 @@ def test_sdk_initialization_precedes_preload_and_title_generation():
     order = Mock()
     with _run_loop_patches():
         hub = sys.modules["siada.entrypoint.siadahub"]
-        order.attach_mock(hub._ensure_litellm_ready, "litellm")
         order.attach_mock(hub._ensure_agents_ready, "agents")
         order.attach_mock(ui.send_session_title_async, "title")
         with patch.object(ctrl, "wait_for_preload") as preload:
             order.attach_mock(preload, "preload")
             ctrl.run()
-    assert [entry[0] for entry in order.mock_calls] == ["litellm", "agents", "preload", "title"]
+    assert [entry[0] for entry in order.mock_calls] == ["agents", "preload", "title"]
 

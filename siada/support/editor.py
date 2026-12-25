@@ -11,28 +11,13 @@ This module provides functionality to:
 import os
 import platform
 import subprocess
+import sys
 import tempfile
 
 
 DEFAULT_EDITOR_NIX = "vi"
 DEFAULT_EDITOR_OS_X = "vim"
 DEFAULT_EDITOR_WINDOWS = "notepad"
-
-
-def print_status_message(success, message, style=None):
-    """
-    Print a status message with appropriate styling.
-
-    :param success: Whether the operation was successful
-    :param message: The message to display
-    :param style: Optional style override. If None, uses green for success and red for failure
-    """
-    from rich.console import Console
-
-    if style is None:
-        style = "bold green" if success else "bold red"
-    Console().print(message, style=style)
-    print("")
 
 
 def write_temp_file(
@@ -134,11 +119,9 @@ def pipe_editor(input_data="", suffix=None, editor=None):
     try:
         os.remove(filepath)
     except PermissionError:
-        print_status_message(
-            False,
-            (
-                f"WARNING: Unable to delete temporary file {filepath!r}. You may need to delete it"
-                " manually."
-            ),
+        print(
+            f"WARNING: Unable to delete temporary file {filepath!r}. You may need to delete it"
+            " manually.",
+            file=sys.stderr,
         )
     return output_data

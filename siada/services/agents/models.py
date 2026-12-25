@@ -47,7 +47,7 @@ class UserAgentDefinition:
     skills: list[str] = field(default_factory=list)
     # MCP servers (by name or inline definition) attached to the sub-agent run.
     mcp_servers: list[McpServerSpec] = field(default_factory=list)
-    # When True the agent always runs as a background task when spawned.
+    # Accepted in existing definitions and persisted sessions. All launches run in the background.
     background: bool = False
     # Reasoning effort level override for the agent's runs.
     effort: str | None = None

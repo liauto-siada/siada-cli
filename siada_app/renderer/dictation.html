@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Siada · 实时语音转录</title>
+  <link rel="stylesheet" href="./assets/siada-theme.css">
+  <link rel="stylesheet" href="./dictation.css">
+  <link rel="stylesheet" href="./assets/scrollbars.css">
+  <script src="./dictation.js" type="module"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <span class="brand">Siada</span>
+      <span id="backend"></span>
+    </header>
+    <h1>实时语音转录</h1>
+    <div id="overlay-stage" class="overlay-stage">
+      <div id="dock-stack" class="dock-stack" role="group" aria-label="语音停靠栏">
+        <div class="dock-reflection" aria-hidden="true"></div>
+        <div class="dock-surface" aria-hidden="true">
+          <div class="dock-rim"></div>
+        </div>
+        <button id="dock-trigger" class="dock-trigger" type="button" aria-label="开始录音" title="开始录音">
+          <span id="dock-handle" class="dock-handle" aria-hidden="true"></span>
+          <span class="dock-face" aria-hidden="true">
+            <svg class="dock-mic-icon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="9" y="2" width="6" height="12" rx="3"></rect>
+              <path d="M5 10a7 7 0 0 0 14 0"></path>
+              <line x1="12" y1="17" x2="12" y2="21"></line>
+              <line x1="8" y1="21" x2="16" y2="21"></line>
+            </svg>
+          </span>
+        </button>
+
+        <button id="dock-note-trigger" class="dock-note-trigger" type="button" aria-label="打开悬浮便签" title="打开悬浮便签（⌘S）" inert>
+          <span class="dock-face" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="6" y="3" width="14" height="18" rx="2"></rect>
+              <path d="M4 7h4M4 12h4M4 17h4M11 8h5M11 12h5"></path>
+            </svg>
+          </span>
+        </button>
+
+        <button id="skydive-trigger" class="skydive-trigger" type="button" aria-label="Siada 语音助手" title="点击开始或暂停监听，右键配置模型与 API Key" aria-pressed="false" inert>
+          <span class="dock-face" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round">
+              <path class="voice-wave" d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4"></path>
+              <path class="voice-pause" d="M9 5v14M15 5v14"></path>
+            </svg>
+          </span>
+        </button>
+      </div>
+
+      <section class="controls" aria-label="录音">
+        <span class="dictation-spinner" aria-hidden="true"></span>
+        <span class="dictation-meter" aria-hidden="true" hidden>
+          <i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i>
+        </span>
+        <button id="record" class="primary" disabled>开始录音</button>
+        <button id="cancel" aria-label="取消录音" hidden><span>取消录音</span></button>
+        <span id="status" role="status">正在连接…</span>
+      </section>
+
+      <div id="live-caption" class="live-caption" aria-live="polite" hidden></div>
+    </div>
+
+    <div id="drag-overlay" class="drag-overlay" hidden>
+      <div class="drop-zone drop-zone-left" data-edge="left"></div>
+      <div class="drop-zone drop-zone-bottom" data-edge="bottom"></div>
+      <div class="drop-zone drop-zone-right" data-edge="right"></div>
+      <div id="drag-ghost" class="drag-ghost" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+          <line x1="6" y1="10" x2="6" y2="14"></line>
+          <line x1="10" y1="6" x2="10" y2="18"></line>
+          <line x1="14" y1="8" x2="14" y2="16"></line>
+          <line x1="18" y1="10" x2="18" y2="14"></line>
+        </svg>
+      </div>
+    </div>
+    <div class="editor">
+      <section>
+        <label for="transcript">转录文本</label>
+        <textarea id="transcript" placeholder="说话时实时转录内容会显示在这里。" maxlength="10000"></textarea>
+        <div class="actions">
+          <button id="copy" disabled>复制结果</button>
+          <button id="save-note" disabled>存为随手记</button>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

@@ -1,4 +1,4 @@
-"""GPT-6.2 selection and supported Codex instructions at the Siada boundary."""
+"""Versioned GPT-6 selection and supported Codex instructions at the Siada boundary."""
 
 from pathlib import Path
 
@@ -20,23 +20,35 @@ from siada.services.skills import SkillMetadata, SkillScope, render_skills_secti
     ("GPT_6_2_SOL", "gpt-6.2-sol"),
     ("gpt-6.2/sol", "gpt-6.2-sol"),
     ("gpt-6.2-astra-2026-11-17", "gpt-6.2-astra"),
-    ("gpt-6.20-astra", "gpt-6-astra"),
-    ("gpt-6.12-sol", "gpt-6-astra"),
+    ("gpt-6.20-astra", "gpt-6.3-astra"),
+    ("gpt-6.12-sol", "gpt-6.3-astra"),
     ("gpt-6.2-astra2", "gpt-6-astra"),
     ("gpt-6.2-solar", "gpt-6-astra"),
     ("gpt-6.2-terra", "gpt-6-astra"),
-    ("gpt-6.3-astra", "gpt-6-astra"),
+    ("gpt-6.3-astra", "gpt-6.3-astra"),
+    ("vendor/gpt-6.3-astra-preview", "gpt-6.3-astra"),
+    ("openai/responses/gpt-6.3-astra-2026-12-11", "gpt-6.3-astra"),
+    ("AZURE-GPT_6_3_ASTRA", "gpt-6.3-astra"),
+    ("vendor/gpt-6.30-astra", "gpt-6.3-astra"),
+    ("gpt-6.3-astra2", "gpt-6.3-astra"),
+    ("gpt-6.3", "gpt-6.3-astra"),
+    ("gpt-6.4", "gpt-6.3-astra"),
+    ("AZURE/GPT_6_10_LUNA", "gpt-6.3-astra"),
+    ("gpt-7", "gpt-6.3-astra"),
+    ("vendor/gpt-10.1-nova", "gpt-6.3-astra"),
+    ("vendor/xgpt-6.3-astra", "gpt-6-astra"),
+    ("gpt-6.3-sol", "gpt-6.3-astra"),
+    ("gpt-6.3x", "gpt-6-astra"),
     ("astra", "gpt-6-astra"),
     ("vendor/gpt-6.1-sol", "gpt-6.1-sol"),
 ])
-def test_gpt62_exact_revision_and_model_tokens(model_name, expected):
+def test_exact_revision_and_model_tokens(model_name, expected):
     assert templates.resolve_gpt6_template_name(model_name) == expected
 
 
-@pytest.mark.parametrize("model_name", ["gpt-7-astra", "vendor/gpt-7.2-sol", "xgpt-6.2-sol"])
-def test_other_generations_and_embedded_names_do_not_select_gpt62(model_name):
-    assert resolve_prompt_profile(model_name).family is PromptFamily.DEFAULT
-    assert templates.resolve_gpt6_template_name(model_name) != "gpt-6.2-sol"
+@pytest.mark.parametrize("model_name", ["xgpt-6.2-sol", "xgpt-7-nova", "glm-6.1", "claude-sonnet-7"])
+def test_non_gpt_names_do_not_select_gpt_templates(model_name):
+    assert resolve_prompt_profile(model_name).family is not PromptFamily.GPT6
 
 
 def test_gpt62_models_share_new_instructions_without_changing_older_profiles():
@@ -61,10 +73,28 @@ def test_gpt62_models_share_new_instructions_without_changing_older_profiles():
     assert [lines.index(heading) for heading in headings] == sorted(lines.index(heading) for heading in headings)
 
 
-@pytest.mark.parametrize("model_name", ["gpt-6.2-astra", "gpt-6.2-sol"])
+def test_gpt63_selects_upstream_task_and_judgment_rules_in_order():
+    prompt = templates.get_gpt6_template("gpt-6.3-astra")
+    assert [line for line in prompt.splitlines() if line.startswith("#")] == [
+        "# Personality", "## Writing style", "## Intermediate progress updates", "## Final answer",
+        "## Writing for others", "# Rules for getting work done", "# Completing the user's task",
+        "# Autonomy and persistence", "# When to ask for permission", "# Working with the user",
+        "### Visualizations", "# Using skills", "## When to use a skill", "## How to use skills",
+    ]
+    for rule in (
+        "Do not infer dissatisfaction or propose changes simply because the user asked a question.",
+        "If you were wrong, acknowledge the specific mistake and correct it.",
+        "what they need from you now", "if the user simply replied “keep going.”",
+        "If an attempt fails, diagnose the failure, try a permitted recovery, and finish independent work.",
+        "unless explicit authorization is already provided",
+    ):
+        assert rule in prompt
+
+
+@pytest.mark.parametrize("model_name", ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra", "gpt-7"])
 @pytest.mark.parametrize("interactive_mode", [True, False])
 @pytest.mark.parametrize("subagent_enabled", [True, False])
-def test_gpt62_normal_entrypoint_preserves_runtime_and_catalog_contracts(
+def test_normal_entrypoint_preserves_runtime_and_catalog_contracts(
     monkeypatch, tmp_path, model_name, interactive_mode, subagent_enabled,
 ):
     skill = SkillMetadata("sample", "Synthetic skill", Path("/synthetic/skills/sample/SKILL.md"), SkillScope.REPO)
@@ -96,9 +126,13 @@ def test_gpt62_normal_entrypoint_preserves_runtime_and_catalog_contracts(
     assert ("This session is non-interactive" in prompt) is not interactive_mode
     if not interactive_mode:
         assert "do not infer approval from elapsed time" in prompt
+    if model_name in ("gpt-6.3-astra", "gpt-7"):
+        assert "# Completing the user's task" in prompt
+    else:
+        assert "ImageGen" not in prompt
     for unavailable in (
         "Codex", "`commentary`", "`final`", "functions.exec", "Promise.allSettled",
-        "request_user_input_async", "send_message_to_user_async", "ImageGen", "auto-review",
+        "request_user_input_async", "send_message_to_user_async", "auto-review",
         "$CODEX_HOME", "skills.list", "skills.read", "skill://", "# Plugins and Apps", "codex_apps",
     ):
         assert unavailable not in prompt

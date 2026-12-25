@@ -21,6 +21,7 @@ def goal_state_payload(goal: "Goal") -> dict:
 
     timestamp = _now_iso()
     return {
+        "id": goal.id,
         "objective": goal.objective,
         "status": goal.status,
         "createdAt": goal.created_at,
@@ -37,6 +38,9 @@ def push_goal_state_via_acp(
     verifying: bool = False,
     notice: Optional[str] = None,
     result: Optional[dict] = None,
+    *,
+    verification_id: str | None = None,
+    session_id: str | None = None,
 ) -> None:
     """Push current goal state to the frontend via ACP custom notification.
 
@@ -59,6 +63,8 @@ def push_goal_state_via_acp(
         params["notice"] = notice
     if result:
         params["result"] = result
+    if verification_id is not None:
+        params.update(verificationId=verification_id, sessionId=session_id)
     records = getattr(goal, "verification_results", None)
     if records:
         params["latestResult"] = records[-1]
@@ -67,21 +73,23 @@ def push_goal_state_via_acp(
 
 def _record_goal_result(
     session_dir: "Path", goal: "Goal", payload: dict, *,
-    outcome: str, continuing: bool = False,
+    outcome: str, continuing: bool = False, event_id: str | None = None,
 ) -> None:
     """Persist a display verdict with an identity stable across UI reconnects."""
     from siada.services.goal import goal_storage
     from siada.services.goal.models import _now_iso
+    from siada.services.session_jsonl import timestamp
 
     payload.update({
-        "id": uuid.uuid4().hex,
-        "timestamp": _now_iso(),
+        "id": event_id or uuid.uuid4().hex,
+        "timestamp": timestamp() if event_id is not None else _now_iso(),
         "outcome": outcome,
         "continuing": continuing,
     })
     goal.verification_results.append(dict(payload))
     goal.touch()
-    goal_storage.save_goal(session_dir, goal)
+    if event_id is None:
+        goal_storage.save_goal(session_dir, goal)
 
 
 def pause_goal_on_interrupt(
@@ -322,16 +330,60 @@ async def maybe_run_goal_verifier(
         GoalVerdict,
     )
     from siada.services.goal.prompts import build_goal_reminder_text
+    from siada.services.file_session import FileSession
+    from siada.services import session_jsonl
+    from siada.services.session_storage import SessionStorageError
     from siada.support.slash_commands import SwitchEvent
 
+    original_goal = goal
+    boundary = None
+    if isinstance(file_session, FileSession) and file_session.history_file.name == session_jsonl.HISTORY_JSONL:
+        if file_session.session_folder != session_dir:
+            return result
+        turn_id = session_jsonl.current_turn_id(file_session) or uuid.uuid4().hex
+        boundary = file_session.capture_goal_verification(goal, turn_id)
+        if boundary is None:
+            return result
+        goal = goal.model_copy(deep=True)
+
+    def commit_result(payload: dict, *, outcome: str, continuing: bool = False) -> bool:
+        if boundary is not None:
+            payload.update(
+                sessionId=boundary.session_id, goalId=goal.id, afterEventId=boundary.after_event_id,
+            )
+        _record_goal_result(
+            session_dir, goal, payload, outcome=outcome, continuing=continuing,
+            event_id=boundary.event_id if boundary else None,
+        )
+        if boundary is None:
+            return True
+        # Reuse the already determined verdict and ID if the write needs retrying.
+        try:
+            try:
+                event = file_session.commit_goal_verification(boundary, goal, payload)
+            except (OSError, SessionStorageError):
+                event = file_session.commit_goal_verification(boundary, goal, payload)
+        except (OSError, SessionStorageError):
+            push_goal_state_via_acp(send_acp_notification, original_goal, verifying=False)
+            raise
+        if event is None:
+            logging.info("[goal_turn_hooks] Discarded stale verification %s", boundary.event_id)
+            return False
+        context.goal = goal
+        return True
 
     # Every verifier round counts as one "turn" toward this goal,
     # regardless of the outcome — surfaced to the frontend as "N turns"
     # in the Goal achieved/not-yet-achieved summary line.
     goal.turns += 1
     goal.touch()
-    goal_storage.save_goal(session_dir, goal)
-    push_goal_state_via_acp(send_acp_notification, goal, verifying=True)
+    if boundary is None:
+        goal_storage.save_goal(session_dir, goal)
+    push_goal_state_via_acp(
+        send_acp_notification, goal, verifying=True,
+        verification_id=boundary.event_id if boundary else None,
+        session_id=boundary.session_id if boundary else None,
+    )
     try:
         max_turns = max(1, int(getattr(context, "goal_max_turns", GOAL_MAX_TURNS)))
     except (TypeError, ValueError):
@@ -358,7 +410,6 @@ async def maybe_run_goal_verifier(
 
     def block_goal(notice: str, verdict=None, next_action: str = ""):
         goal.set_status("blocked")
-        goal_storage.save_goal(session_dir, goal)
         result_payload = {
             "achieved": False,
             "elapsedSeconds": int(goal.elapsed_seconds()),
@@ -371,7 +422,8 @@ async def maybe_run_goal_verifier(
                 "reason": verdict.reason,
                 "nextAction": next_action,
             })
-        _record_goal_result(session_dir, goal, result_payload, outcome="blocked")
+        if not commit_result(result_payload, outcome="blocked"):
+            return result
         push_goal_state_via_acp(
             send_acp_notification,
             goal,
@@ -397,11 +449,19 @@ async def maybe_run_goal_verifier(
             systemError=True,
         )
 
+    if boundary is not None and (
+        session.openai_session is not file_session
+        or SiadaRunner.find_session_context(session) is not context
+        or context.goal is not original_goal
+        or getattr(getattr(session, "state", None), "pending_goal_loaded", False)
+    ):
+        logging.info("[goal_turn_hooks] Discarded stale verification %s", boundary.event_id)
+        return result
+
     if verdict.passed:
         goal.set_status("complete")
         goal.consecutive_system_errors = 0
         goal.touch()
-        goal_storage.save_goal(session_dir, goal)
         achieved_result = {
             "achieved": True,
             "elapsedSeconds": int(goal.elapsed_seconds()),
@@ -410,7 +470,8 @@ async def maybe_run_goal_verifier(
             "objective": goal.objective,
             "reason": verdict.reason,
         }
-        _record_goal_result(session_dir, goal, achieved_result, outcome="achieved")
+        if not commit_result(achieved_result, outcome="achieved"):
+            return result
         push_goal_state_via_acp(
             send_acp_notification,
             goal,
@@ -434,7 +495,6 @@ async def maybe_run_goal_verifier(
         goal.consecutive_system_errors += 1
         if goal.consecutive_system_errors >= GOAL_MAX_CONSECUTIVE_SYSTEM_ERRORS:
             goal.set_status("blocked")
-            goal_storage.save_goal(session_dir, goal)
             error_result = {
                 "achieved": False,
                 "elapsedSeconds": int(goal.elapsed_seconds()),
@@ -444,7 +504,8 @@ async def maybe_run_goal_verifier(
                 "reason": verdict.reason,
                 "nextAction": "Send a new message to retry, or use /goal clear to remove the goal.",
             }
-            _record_goal_result(session_dir, goal, error_result, outcome="system_error")
+            if not commit_result(error_result, outcome="system_error"):
+                return result
             push_goal_state_via_acp(
                 send_acp_notification,
                 goal,
@@ -459,7 +520,6 @@ async def maybe_run_goal_verifier(
             return record_blocked_goal(system_error_notice, verdict)
 
         goal.touch()
-        goal_storage.save_goal(session_dir, goal)
 
         next_action = getattr(verdict, "nextAction", "") or ""
         feedback = build_goal_reminder_text(
@@ -477,7 +537,8 @@ async def maybe_run_goal_verifier(
             "reason": verdict.reason,
             "nextAction": next_action,
         }
-        _record_goal_result(session_dir, goal, not_yet_result, outcome="system_error", continuing=True)
+        if not commit_result(not_yet_result, outcome="system_error", continuing=True):
+            return result
         push_goal_state_via_acp(
             send_acp_notification,
             goal,
@@ -514,7 +575,6 @@ async def maybe_run_goal_verifier(
         )
 
     goal.touch()
-    goal_storage.save_goal(session_dir, goal)
     # Reuses the same rich <system-reminder> shape the model already sees
     # on the ordinary once-per-activation / post-compaction reminders,
     # instead of the old bare "Goal check feedback:\n[objective]: reason"
@@ -541,7 +601,8 @@ async def maybe_run_goal_verifier(
         "reason": verdict.reason,
         "nextAction": next_action,
     }
-    _record_goal_result(session_dir, goal, not_yet_result, outcome="not_achieved", continuing=True)
+    if not commit_result(not_yet_result, outcome="not_achieved", continuing=True):
+        return result
     push_goal_state_via_acp(
         send_acp_notification,
         goal,

@@ -97,7 +97,6 @@ def test_noninteractive_exit_drains_children_before_provider_close(
     from siada.session.session_models import RunningSession
 
     events, instances = lifecycle
-    monkeypatch.setattr(siadahub, "_ensure_litellm_ready", lambda: None)
     monkeypatch.setattr(siadahub, "_ensure_agents_ready", lambda: None)
 
     async def run_agent(**kwargs):

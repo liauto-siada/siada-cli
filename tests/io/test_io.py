@@ -1,13 +1,10 @@
-import unittest
-from io import StringIO
-
-from rich.console import Console
-
-from siada.io.color_settings import ColorSettings, RunningConfigColorSettings
-from siada.io.io import InputOutput
 import json
+from io import BytesIO, StringIO, TextIOWrapper
 from unittest.mock import Mock
+
 import pytest
+
+from siada.io.io import InputOutput
 
 
 @pytest.fixture
@@ -18,7 +15,6 @@ def lifecycle_io():
     io.acp_enabled = True
     io.acp_adapter = Mock(builder=ACPMessageBuilder())
     io.acp_adapter.transport.is_connected = True
-    io._printer = Mock()
     return io
 
 
@@ -28,7 +24,7 @@ def lifecycle_io():
     ("Compacted: 100 → 22 messages (78 removed)",),
 ])
 @pytest.mark.parametrize("bold", [False, True])
-def test_print_info_preserves_legacy_tool_lifecycle_events(lifecycle_io, messages, bold):
+def test_print_info_preserves_legacy_tool_lifecycle_events(lifecycle_io, messages, bold, capsys):
     io = lifecycle_io
 
     io.print_info(*messages, bold=bold)
@@ -47,8 +43,23 @@ def test_print_info_preserves_legacy_tool_lifecycle_events(lifecycle_io, message
         "is_final": True,
         "stream_end": True,
     }
-    io.printer.output.assert_called_once_with(*messages, bold=bold)
+    assert capsys.readouterr().out == ""
     io.acp_adapter.tool_output.assert_not_called()
+
+
+def test_print_error_sends_acp_events_without_console_output(lifecycle_io, capsys):
+    io = lifecycle_io
+
+    io.print_error(RuntimeError("synthetic failure"))
+
+    io.acp_adapter.transport.send_sync.assert_called_once()
+    params = json.loads(io.acp_adapter.transport.send_sync.call_args.args[0].to_json())["params"]
+    assert params["reason"] == "lifecycle_event"
+    assert params["type"] == "error"
+    assert params["content"] == "RuntimeError: synthetic failure"
+    io.acp_adapter.error.assert_called_once_with("RuntimeError: synthetic failure")
+    assert io.num_error_outputs == 1
+    assert capsys.readouterr().out == ""
 
 
 @pytest.mark.parametrize("content", [
@@ -59,7 +70,7 @@ def test_print_info_preserves_legacy_tool_lifecycle_events(lifecycle_io, message
     "Compaction failed: synthetic failure",
     "Compaction interrupted.",
 ])
-def test_compaction_notices_use_standalone_lifecycle_events(lifecycle_io, content):
+def test_compaction_notices_use_standalone_lifecycle_events(lifecycle_io, content, capsys):
     io = lifecycle_io
 
     io.print_compaction_notice(content)
@@ -76,7 +87,7 @@ def test_compaction_notices_use_standalone_lifecycle_events(lifecycle_io, conten
         "content": content,
         "bold": False,
     }
-    io.printer.output.assert_called_once_with(content, bold=False)
+    assert capsys.readouterr().out == ""
     io.acp_adapter.tool_output.assert_not_called()
     io.acp_adapter.error.assert_not_called()
 
@@ -99,25 +110,86 @@ def test_compaction_notice_does_not_change_adjacent_info_events(lifecycle_io):
     assert "chunk_index" not in params[1]
 
 
-@pytest.mark.parametrize("method", ["print_info", "print_compaction_notice"])
-def test_info_and_compaction_notices_preserve_traditional_output(lifecycle_io, method):
-    io = lifecycle_io
-    io.acp_enabled = False
+@pytest.mark.parametrize("method", [
+    "print", "print_info", "print_compaction_notice", "print_error", "print_warning",
+    "print_tool_result", "print_tool_call", "tool_output", "tool_warning", "assistant_output",
+])
+def test_direct_output_writes_literal_text_to_stdout(method, capsys):
+    io = InputOutput(fancy_input=False)
+    text = "  [bold]结果[/bold]\n  **answer**  "
 
-    getattr(io, method)("Synthetic console feedback")
+    getattr(io, method)(text)
 
-    io.printer.output.assert_called_once_with("Synthetic console feedback", bold=False)
-    io.acp_adapter.transport.send_sync.assert_not_called()
+    output = capsys.readouterr()
+    assert output.out == text + "\n"
+    assert output.err == ""
+
+
+def test_configured_and_explicit_output_streams(capsys):
+    stream = StringIO()
+    other = StringIO()
+    io = InputOutput(fancy_input=False, output=stream)
+
+    io.print_info("Processed", 42, "[files]", bold=True)
+    io.print_info()
+    io.print("Answer", file=other)
+    io.print_tool_call_all_stages("[chunk]")
+    io.print_tool_call_all_stages(" more", final=True)
+
+    assert stream.getvalue() == "Processed 42 [files]\n\n[chunk] more\n"
+    assert other.getvalue() == "Answer\n"
+    assert capsys.readouterr().out == ""
+
+
+def test_unencodable_output_is_replaced_without_repeating_the_line():
+    with TextIOWrapper(BytesIO(), encoding="ascii", errors="strict") as stream:
+        io = InputOutput(fancy_input=False, output=stream)
+
+        io.print_info("Processed", "✓ [files]")
+
+        assert stream.buffer.getvalue() == b"Processed ? [files]\n"
+
+
+@pytest.mark.parametrize("method", [
+    "print", "print_info", "print_error", "print_warning", "print_compaction_notice",
+    "print_tool_result", "print_tool_call", "print_tool_call_all_stages", "tool_output",
+    "tool_warning", "assistant_output", "rule",
+])
+def test_acp_without_adapter_does_not_print_to_console(lifecycle_io, method, capsys):
+    lifecycle_io.acp_adapter = None
+
+    getattr(lifecycle_io, method)("Synthetic console feedback")
+
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("method", ["print_tool_result", "print_tool_call"])
+def test_acp_tool_output_skips_plain_text(lifecycle_io, method, capsys):
+    getattr(lifecycle_io, method)("Synthetic console feedback")
+
+    assert capsys.readouterr().out == ""
+
+
+def test_failed_acp_initialization_keeps_stdout_reserved(monkeypatch, capsys):
+    monkeypatch.setattr(
+        "siada.io.acp.legacy_adapter.create_io_adapter",
+        Mock(side_effect=OSError("synthetic transport failure")),
+    )
+    io = InputOutput(acp_enabled=True)
+    assert io.acp_adapter is None
+
+    io.print_warning("Synthetic warning")
+
+    assert capsys.readouterr().out == ""
 
 
 @pytest.mark.parametrize("adapter_present", [False, True])
-def test_compaction_notices_preserve_lark_local_logging(monkeypatch, adapter_present):
+def test_compaction_notices_preserve_lark_local_logging(monkeypatch, adapter_present, capsys):
     from siada.io.feishu_io import LarkIO
 
     io = object.__new__(LarkIO)
     io.acp_enabled = False
     io.acp_adapter = Mock() if adapter_present else None
-    io._printer = Mock()
     io._transport = Mock()
     logger = Mock()
     monkeypatch.setattr("siada.io.feishu_io.logger", logger)
@@ -125,17 +197,16 @@ def test_compaction_notices_preserve_lark_local_logging(monkeypatch, adapter_pre
     io.print_compaction_notice("Compacting context...")
 
     logger.info.assert_called_once_with("[LarkIO] Compacting context...")
-    io.printer.output.assert_not_called()
+    assert capsys.readouterr().out == ""
     io._transport.send.assert_not_called()
     if adapter_present:
         io.acp_adapter.transport.send_sync.assert_not_called()
 
 
-def test_hook_notification_uses_one_lifecycle_event_without_failure():
+def test_hook_notification_uses_one_lifecycle_event_without_failure(capsys):
     io = object.__new__(InputOutput)
     io.acp_enabled = True
     io.acp_adapter = Mock()
-    io._printer = Mock()
     io._send_lifecycle_event = Mock()
     io.print_hook("Synthetic hook notice", "PreToolUse", status="blocked")
     event = io._send_lifecycle_event.call_args.args[0]
@@ -144,20 +215,16 @@ def test_hook_notification_uses_one_lifecycle_event_without_failure():
     assert event["hook_event"] == "PreToolUse"
     assert event["hook_status"] == "blocked"
     io.acp_adapter.error.assert_not_called()
-    io.printer.output.assert_not_called()
+    assert capsys.readouterr().out == ""
     io.print_hook("", "PreToolUse")
     io._send_lifecycle_event.assert_called_once()
 
 
-def test_hook_notification_in_traditional_mode_is_not_an_error():
-    io = object.__new__(InputOutput)
-    io.acp_enabled = False
-    io._printer = Mock()
+def test_hook_notification_in_direct_cli_keeps_its_label(capsys):
+    io = InputOutput(fancy_input=False)
     io.print_hook("Synthetic hook notice", "PostToolUse")
-    io.printer.output.assert_called_once_with(
-        "[Hook · PostToolUse · notification] Synthetic hook notice"
-    )
-    io.printer.error.assert_not_called()
+    assert capsys.readouterr().out == "[Hook · PostToolUse · notification] Synthetic hook notice\n"
+    assert io.num_error_outputs == 0
 
 
 def test_acp_input_reads_request_id_from_envelope(monkeypatch):
@@ -213,7 +280,9 @@ def test_acp_input_does_not_construct_legacy_ui_or_print_prompt(monkeypatch, cap
     original_import = builtins.__import__
 
     def reject_legacy_ui(name, *args, **kwargs):
-        if name.startswith(("prompt_toolkit", "siada.io.custom_prompt_session")):
+        if name == "rich" or name.startswith(
+            ("rich.", "prompt_toolkit", "siada.io.custom_prompt_session")
+        ):
             raise AssertionError(f"Legacy UI imported: {name}")
         return original_import(name, *args, **kwargs)
 
@@ -222,13 +291,12 @@ def test_acp_input_does_not_construct_legacy_ui_or_print_prompt(monkeypatch, cap
     monkeypatch.setattr(InputOutput, "_instance", None)
     io = InputOutput(acp_enabled=True, fancy_input=True)
     assert io.prompt_session is None
-    assert not io.pretty
     io.ring_bell = Mock()
     monkeypatch.setattr("siada.io.stdin_interrupt_monitor.is_monitor_active", lambda: False)
     monkeypatch.setattr("sys.stdin", StringIO(
         '<<<SIADA_MSG_START>>>\nhello\n<<<SIADA_MSG_END>>>\n'
     ))
-    assert io.get_input(display_rule=False) == "hello"
+    assert io.get_input() == "hello"
     assert capsys.readouterr().out == ""
 
 
@@ -249,48 +317,10 @@ def test_acp_input_returns_background_wakeup_without_prompt(monkeypatch, capsys)
     assert capsys.readouterr().out == ""
 
 
+def test_direct_confirmation_accepts_piped_input(monkeypatch, capsys):
+    monkeypatch.setattr("sys.stdin", StringIO("n\n"))
+    io = InputOutput(fancy_input=False)
 
-class TestDisplayUserInput(unittest.TestCase):
+    assert not io.confirm_ask("Proceed?", subject="Install example")
 
-    def test_display_with_pretty_and_color(self):
-        """Demonstrates display_user_input with pretty=True and a color."""
-        print(f"\n--- Running: {self.test_display_with_pretty_and_color.__doc__} ---")
-        color_settings = ColorSettings(user_input_color="#123456")
-        running_color_settings = RunningConfigColorSettings(pretty=True, color_settings=color_settings)
-        io = InputOutput(pretty=True, running_color_settings=running_color_settings)
-        
-        # The console needs to support colors for this test.
-        # It will print directly to the terminal.
-        io._console = Console(force_terminal=True, color_system="truecolor")
-
-        io.display_user_input("This is a colored test input.")
-        print("--- End of Demo ---")
-
-    def test_display_with_pretty_no_color(self):
-        """Demonstrates display_user_input with pretty=True and no color."""
-        print(f"\n--- Running: {self.test_display_with_pretty_no_color.__doc__} ---")
-        color_settings = ColorSettings(user_input_color=None)
-        running_color_settings = RunningConfigColorSettings(pretty=True, color_settings=color_settings)
-        io = InputOutput(pretty=True, running_color_settings=running_color_settings)
-        
-        io._console = Console(force_terminal=True)
-
-        io.display_user_input("This is a default color test input.")
-        print("--- End of Demo ---")
-
-    def test_display_not_pretty(self):
-        """Demonstrates display_user_input with pretty=False."""
-        print(f"\n--- Running: {self.test_display_not_pretty.__doc__} ---")
-        color_settings = ColorSettings(user_input_color="#123456")
-        running_color_settings = RunningConfigColorSettings(pretty=False, color_settings=color_settings)
-        io = InputOutput(pretty=False, running_color_settings=running_color_settings)
-
-        # When not pretty, console is simple.
-        io._console = Console(no_color=True)
-
-        io.display_user_input("This is a non-pretty test input.")
-        print("--- End of Demo ---")
-
-
-if __name__ == '__main__':
-    unittest.main()
+    assert capsys.readouterr().out == "\nInstall example\nProceed? (Y)es/(N)o [Yes]: "

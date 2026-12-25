@@ -12,8 +12,11 @@ from collections.abc import Iterable, Iterator
 from typing import Any
 
 from agents.models.fake_id import FAKE_RESPONSES_ID
+from agents.tool import FunctionTool, Tool, ToolOriginType, get_function_tool_origin
 from openai.types.responses.response_reasoning_item import Summary as ReasoningSummary
 
+from siada.config.mcp_config import CHROME_ACP_BROWSER_MCP_NAME
+from siada.provider.reasoning_replay import is_anthropic_route
 from siada.support.chat_compat_items import to_chat_compatible_item
 
 
@@ -211,6 +214,11 @@ def sanitize_input_reasoning_items(
             continue
 
         item_type = item.get("type")
+        if item_type == "reasoning":
+            data = item.get("provider_data")
+            if isinstance(data, dict) and ("thinking_blocks" in data or is_anthropic_route(data.get("model"))):
+                # Claude signatures and reasoning IDs are local to Messages.
+                continue
 
         # Strip provider-specific fields (e.g. LiteLLM's ``provider_data``)
         # from ALL dict items — these are not part of the OpenAI spec and will
@@ -295,11 +303,32 @@ def sanitize_schema_for_openai(schema: Any) -> Any:
     return result
 
 
-def sanitize_responses_tools_for_openai(converted_tools: list[Any]) -> list[Any]:
-    """Sanitize Responses API tool schemas to satisfy OpenAI strict validation."""
+def sanitize_responses_tools_for_openai(converted_tools: list[Any], source_tools: list[Tool]) -> list[Any]:
+    """Sanitize tool definitions using the origins that the SDK drops during conversion."""
+    # Chrome ACP browser tools use the same Responses defaults as built-in tools.
+    non_strict_mcp_names = {
+        tool.qualified_name
+        for tool in source_tools
+        if isinstance(tool, FunctionTool)
+        and (origin := get_function_tool_origin(tool)) is not None
+        and origin.type == ToolOriginType.MCP
+        and origin.mcp_server_name != CHROME_ACP_BROWSER_MCP_NAME
+    }
     sanitized: list[Any] = []
     for tool in converted_tools:
-        if not isinstance(tool, dict) or tool.get("type") != "function":
+        if not isinstance(tool, dict):
+            sanitized.append(tool)
+            continue
+        if tool.get("type") == "namespace":
+            namespace = tool["name"]
+            children = [
+                dict(child, strict=False)
+                if f"{namespace}.{child['name']}" in non_strict_mcp_names else child
+                for child in tool["tools"]
+            ]
+            sanitized.append(dict(tool, tools=children))
+            continue
+        if tool.get("type") != "function":
             sanitized.append(tool)
             continue
 
@@ -308,8 +337,11 @@ def sanitize_responses_tools_for_openai(converted_tools: list[Any]) -> list[Any]
         if isinstance(params, dict):
             new_tool["parameters"] = sanitize_schema_for_openai(params)
 
-        # MCP tool schemas often contain free-form dicts and are not strict-compatible.
-        new_tool.pop("strict", None)
+        # Omitting strict lets Responses attempt to normalize the schema into strict mode.
+        if new_tool.get("name") in non_strict_mcp_names:
+            new_tool["strict"] = False
+        else:
+            new_tool.pop("strict", None)
         sanitized.append(new_tool)
 
     return sanitized

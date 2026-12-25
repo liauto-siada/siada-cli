@@ -3,6 +3,8 @@
  * Type definitions for autocomplete functionality
  */
 
+import type { SessionRefHint } from './session.js';
+
 export interface Suggestion {
   /** Display text shown to user */
   label: string;
@@ -14,7 +16,11 @@ export interface Suggestion {
   description?: string;
   
   /** Type of suggestion */
-  type: 'file' | 'command' | 'checkpoint' | 'resource' | 'prompt';
+  type: 'file' | 'command' | 'checkpoint' | 'resource' | 'prompt' | 'session' | 'journal';
+
+  group?: string;
+  reference?: string;
+  nextMentionOffset?: number;
   
   /** Matched index for highlighting */
   matchedIndex?: number;
@@ -30,6 +36,9 @@ export interface Suggestion {
   
   /** Command kind (for slash commands) */
   commandKind?: CommandKind;
+
+  /** Session metadata hint passed to backend when referencing a session via # */
+  sessionRef?: SessionRefHint;
 }
 
 export interface AutoCompleteState {
@@ -61,12 +70,14 @@ export interface AutoCompleteState {
 export enum CompletionMode {
   IDLE = 'IDLE',
   AT = 'AT',
+  HASH = 'HASH',
   SLASH = 'SLASH',
   PROMPT = 'PROMPT',
 }
 
 export enum AutoCompleteType {
   AT_COMMAND = '@',
+  HASH_COMMAND = '#',
   SLASH_COMMAND = '/',
   NONE = ''
 }

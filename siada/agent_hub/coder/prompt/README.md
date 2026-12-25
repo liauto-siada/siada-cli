@@ -28,7 +28,7 @@ the framed combined memory follow the template text.
 | Directory | Responsibility |
 | --- | --- |
 | `selection/` | Model-name feature predicates, prompt-family selection, and skill usage profiles. File-tool support is separate from prompt family. |
-| `models/default/`, `models/gpt5/`, `models/gpt6/`, `models/glm/`, `models/kimi_k3/`, `models/deepseek/` | Family-specific content. GPT-6's `templates/composition.toml` defines a common section order, defaults and model overrides; Kimi K3, GLM-5.2+, and DeepSeek use Markdown templates with explicit runtime substitutions. |
+| `models/default/`, `models/claude/`, `models/gpt5/`, `models/gpt6/`, `models/glm/`, `models/kimi_k3/`, `models/deepseek/` | Family-specific content. `models/claude/` serves Claude Opus 5.5+ and Fable/Mythos 5.1+ without altering the frozen `default` baseline; GPT-6's `templates/composition.toml` defines a common section order, defaults and model overrides; Kimi K3, GLM-5.2+, and DeepSeek use Markdown templates with explicit runtime substitutions. |
 | `sections/` | Shared capabilities, objectives, language, memory framing, and mode guidance. `sections/rules/` owns shared rules and family dispatch. |
 | `assembly/` | Render preselected sections into the final string; no model-name classification on the main path. |
 | `base/` | Thin imports for older callers; do not put new prompt content here. The deprecated `memory_section.py` is an empty compatibility stub. |
@@ -51,16 +51,17 @@ tables, not in `base/`.
 GPT-6 保留不带边界的记忆章节；Markdown 家族保留各自模板中的章节位置。
 运行时值只替换一次，其中的 `${...}`、`$$` 等文本不会再次展开。
 
-`tests/agent_hub/coder/test_system_prompt_rendering.py` 使用重构前冻结的
-SHA-256 基线，覆盖 56,160 组完整输出：全部六个家族、GPT-6 四个模板、模型别名、
-未来 GPT 回退、三种操作系统、交互和子 agent 开关、联网工具组合及可选章节边界。
+`tests/agent_hub/coder/test_system_prompt_rendering.py` 使用已审查的 SHA-256 基线，
+覆盖各提示词家族、GPT 版本与别名、三种操作系统、交互和子 agent 开关、
+联网工具组合及可选章节边界。
 每组提示词按字节长度和原始 UTF-8 内容依次计入摘要；基线不在测试中自动更新。
 
 GPT-6 templates and their source provenance/adaptations are documented in
 [`models/gpt6/templates/README.md`](models/gpt6/templates/README.md). GPT-6.1 Terra
 uses the Astra-equivalent base with its additional Default-mode execution
 preference. GPT-6.1 Sol, GPT-6 Sol, and GPT-6 Luna retain their individual upstream
-wording; Astra, its shorthand alias, and unrecognized GPT-6 variants use the Astra template.
+wording. GPT-6.3 and later numbered GPT models share the 6.3 Astra template.
+The unnumbered `astra` alias continues to use the original Astra template.
 The skills catalog is appended without a second skills usage block.
 The four former GPT-6 Markdown skeletons are replaced by one composition with
 explicit differences. No model prose, section order or whitespace is normalized.

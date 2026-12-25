@@ -1,10 +1,8 @@
 """
-Background-task registry for ``run_subtask(async=True)`` runs.
+Background-task registry for ``run_subtask`` runs.
 
-When a sub-agent is launched with ``async_mode=True``, ``run_subtask`` must
-return to the parent LLM call immediately instead of awaiting the sub-agent's
-full run. This module owns the resulting ``asyncio.Task`` for the rest of its
-lifetime:
+After launch admission, ``run_subtask`` returns to the parent. This module
+owns the resulting ``asyncio.Task`` for the rest of its lifetime:
 
 - ``register_background_subtask`` wraps the sub-agent coroutine, creates the
   task, and tracks it under the parent session's id so an unfinished task is
@@ -33,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import uuid
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Set
 
 from siada.foundation.logging import logger
@@ -88,10 +87,27 @@ def _tasks_for_session(session_id: str) -> Dict[str, "asyncio.Task"]:
     return _SESSION_TASKS.setdefault(session_id, {})
 
 
+def background_session_id(agent_context: "CodeAgentContext") -> str:
+    """A nested caller owns its launches even when borrowing the root session."""
+    child_id = getattr(agent_context, "subagent_self_id", None)
+    if isinstance(child_id, str) and child_id:
+        return child_id
+    return agent_context.session_id or "unknown-session"
+
+
+@dataclass(frozen=True)
+class ManagedAgentLaunch:
+    """A single child's identity and first-turn admission result on its owning loop."""
+
+    agent_id: str
+    ready: asyncio.Future[BaseException | None]
+
+
 def register_background_subtask(
     agent_context: "CodeAgentContext",
     run_coro_factory: Callable[[], Awaitable[str]],
     *, instruction: str = "", on_launch_failure: Callable[[], None] | None = None,
+    launch: ManagedAgentLaunch | None = None,
 ) -> str:
     """Schedule a sub-agent run in the background and return its task id.
 
@@ -111,12 +127,10 @@ def register_background_subtask(
         refer to this background run.
     """
     task_id = uuid.uuid4().hex[:8]
-    child_id = getattr(agent_context, "subagent_self_id", None)
-    session_id = (
-        child_id if isinstance(child_id, str) and child_id
-        else agent_context.session_id or "unknown-session"
-    )
-    ready = asyncio.get_running_loop().create_future()
+    session_id = background_session_id(agent_context)
+    if task_id in _SESSION_TASKS.get(session_id, {}):
+        raise RuntimeError("Background task identity already exists")
+    ready = launch.ready if launch else asyncio.get_running_loop().create_future()
 
     async def persist(function: Callable[..., None], *args: Any) -> None:
         from siada.services.file_session import FileSession
@@ -142,7 +156,7 @@ def register_background_subtask(
         from siada.services.background_task_state import record_launch, record_result
 
         try:
-            await persist(record_launch, task_id, instruction)
+            await persist(record_launch, task_id, instruction, launch.agent_id if launch else None)
         except BaseException as error:
             if isinstance(error, asyncio.CancelledError) and task_id in getattr(agent_context, "background_tasks", {}):
                 try:
@@ -154,9 +168,12 @@ def register_background_subtask(
                 on_launch_failure()
             logger.warning("[subagent_async] launch admission failed: %s", type(error).__name__)
             return
-        ready.set_result(None)
+        if launch is None:
+            ready.set_result(None)
         try:
             summary = await run_coro_factory()
+            if not ready.done():
+                raise RuntimeError("Sub-agent finished before its first turn was admitted")
             status = "completed"
             note = (
                 f"[Background sub-agent task {task_id} completed]\n{summary}"
@@ -165,30 +182,31 @@ def register_background_subtask(
                 "[subagent_async] task=%s session=%s completed, summary_len=%d",
                 task_id, session_id, len(summary or ""),
             )
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as error:
+            if not ready.done():
+                ready.set_result(error)
             logger.info("[subagent_async] task=%s session=%s cancelled", task_id, session_id)
             note = f"[Background sub-agent task {task_id} cancelled]"
             await persist(record_result, task_id, "cancelled", note)
             raise
         except Exception as e:
+            if not ready.done():
+                ready.set_result(e)
             status = "failed"
             note = f"[Background sub-agent task {task_id} failed]\n{type(e).__name__}: {e}"
             logger.warning(
                 "[subagent_async] task=%s session=%s failed: %s", task_id, session_id, e
             )
-        else:
-            pass
-        finally:
-            pass
+        except BaseException as error:
+            if not ready.done():
+                ready.set_result(error)
+            raise
 
         # Stage the completion note for the parent's next LLM call. Best
         # effort: a context that has since been torn down (e.g. process
         # exiting) must not raise out of the background task.
         try:
-            current_id = (
-                child_id if isinstance(child_id, str) and child_id
-                else agent_context.session_id or "unknown-session"
-            )
+            current_id = background_session_id(agent_context)
             if current_id != session_id:
                 logger.warning("[subagent_async] completion belongs to a replaced session: %s", session_id)
                 return
@@ -251,11 +269,18 @@ def register_background_subtask(
 
 
 async def wait_for_background_launch(session_id: str, task_id: str) -> None:
-    """Do not report a successful launch until its record is committed."""
+    """Wait for admission and drain this launch if its caller is cancelled."""
     ready = _SESSION_LAUNCHES.get(session_id, {}).get(task_id)
     if ready is None:
         raise RuntimeError("Background launch has no admission receipt")
-    error = await asyncio.shield(ready)
+    task = _SESSION_TASKS.get(session_id, {}).get(task_id)
+    try:
+        error = await asyncio.shield(ready)
+    except asyncio.CancelledError:
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        raise
     if error is not None:
         raise error
 
@@ -321,7 +346,7 @@ async def wait_for_session_background_subtasks(
     sub-agent tasks to finish, WITHOUT cancelling them on timeout.
 
     Used when a conversation turn's model output looks like a final,
-    no-more-tool-calls completion while background ``run_subtask(async=True)``
+    no-more-tool-calls completion while background ``run_subtask``
     tasks are still outstanding (see ``Controller._maybe_await_background_subtask_summary``):
     give the tasks a bounded grace period to land their real result before
     deciding whether to hand control back to the user or inject an

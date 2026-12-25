@@ -1,5 +1,7 @@
 """Host-owned agent operations shared by terminal and ACP transports."""
 
+import asyncio
+
 from siada.services.agent_control import AgentControlError, get_agent_control
 
 
@@ -17,8 +19,10 @@ async def dispatch_agent_request(context, params: dict) -> dict:
         text = params.get("text")
         if text == "/model":
             from siada.services.model_info_service import ModelInfoService
+
+            models = await asyncio.to_thread(ModelInfoService.get_selectable_model_names)
             control.emit("ui/showModelSelector", {
-                "models": ModelInfoService.get_model_names(),
+                "models": models,
                 "currentModel": control.view(agent_id).get("nextModel"),
                 "modelNotes": ModelInfoService.get_model_notes(),
             })

@@ -1,27 +1,31 @@
 import base64
-import mimetypes
+import difflib
 from io import BytesIO
 from pathlib import Path
 
 from agents import RunContextWrapper, function_tool, ToolOutputImage
-# openhands_aci imports deferred: pandas/numpy DLL loading deadlocks on Windows non-main threads.
-def _get_openhands_imports():
-    from openhands_aci.editor import ToolResult, ToolError
-    from openhands_aci.utils.diff import get_diff
-    return ToolResult, ToolError, get_diff
 
 from siada.foundation.logging import logger
 
 from siada.tools.coder.observation.file_observation import FileEditObservation
 from siada.tools.coder.observation.observation import FunctionCallResult, FileEditSource
 from siada.tools.coder.observation.error import ErrorObservation
-# SiadaEditor lazy-imported in _edit_file() to avoid openhands_aci at import time
+from siada.tools.coder.siada_editor import SiadaEditor, ToolError
 from siada.tools.coder.tool_docs import EDIT_DOCS
 from siada.foundation.code_agent_context import CodeAgentContext
 from siada.tools.resolve_cwd import resolve_cwd
 
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+
+
+def _edit_diff(path: str, before: str | None, after: str | None) -> str:
+    """Keep the observation's zero-context diff, including terminal empty lines."""
+    changes = difflib.unified_diff(
+        (before or "").split("\n"), (after or "").split("\n"), path, path, n=0
+    )
+    return "\n".join(line.rstrip() for line in changes)
+
 
 @function_tool(
     name_override="edit_file", description_override=EDIT_DOCS
@@ -73,7 +77,7 @@ def _edit_file(
             path=path,
             old_content=None,
             new_content=None,
-            impl_source=FileEditSource.OH_ACI,
+            impl_source=FileEditSource.EDITOR,
             diff='',
             command=command,
         )
@@ -83,10 +87,6 @@ def _edit_file(
     if _path.suffix.lower() in IMAGE_EXTENSIONS:
         return _read_image_for_model(context, command, path, effective_root)
 
-    # Use the Siada-customized editor that applies a line-count + per-line
-    # character truncation policy on the ``view`` command (see
-    # ``siada_editor.py`` for details).
-    from siada.tools.coder.siada_editor import SiadaEditor
     file_editor = SiadaEditor(workspace_root=effective_root)
     result_str, (old_content, new_content) = _execute_file_editor(
         file_editor,
@@ -108,12 +108,8 @@ def _edit_file(
         path=path,
         old_content=old_str,
         new_content=new_str,
-        impl_source=FileEditSource.OH_ACI,
-        diff=_get_openhands_imports()[2](
-            old_contents=old_content or '',
-            new_contents=new_content or '',
-            filepath=path,
-        ),
+        impl_source=FileEditSource.EDITOR,
+        diff=_edit_diff(path, old_content, new_content),
         command=command,
     )
 
@@ -164,7 +160,7 @@ def _edit_file(
 
 
 def _execute_file_editor(
-    editor,
+    editor: SiadaEditor,
     command: str,
     path: str,
     file_text: str | None = None,
@@ -178,7 +174,7 @@ def _execute_file_editor(
     """Execute file editor command and handle exceptions.
 
     Args:
-        editor: The editor instance (``SiadaEditor``, a subclass of ``OHEditor``)
+        editor: The editor instance
         command: Editor command to execute
         path: File path
         file_text: Optional file text content
@@ -192,9 +188,6 @@ def _execute_file_editor(
     Returns:
         tuple: A tuple containing the output string and a tuple of old and new file content
     """
-    ToolResult, ToolError, _ = _get_openhands_imports()
-    result: ToolResult | None = None
-
     if file_text is None:
         file_text = ''
 
@@ -219,11 +212,8 @@ def _execute_file_editor(
             insert_line=insert_line,
             enable_linting=enable_linting,
         )
-    except ToolError as e:
-        result = ToolResult(error=e.message)
-    except TypeError as e:
-        # Handle unexpected arguments or type errors
-        return f'ERROR:\n{str(e)}', (None, None)
+    except (ToolError, TypeError) as e:
+        return f'ERROR:\n{e}', (None, None)
 
     if result.error:
         return f'ERROR:\n{result.error}', (None, None)
@@ -299,7 +289,7 @@ def _read_image_for_model(
                     path=path,
                     old_content=None,
                     new_content=None,
-                    impl_source=FileEditSource.OH_ACI,
+                    impl_source=FileEditSource.EDITOR,
                     diff='',
                     command=command,
                 )

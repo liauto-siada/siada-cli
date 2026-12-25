@@ -20,11 +20,11 @@ def test_command_routing_ignores_parent_tty(
     monkeypatch.setattr(cmd_runner.platform, "system", lambda: system)
     monkeypatch.setattr(cmd_runner.sys, "stdin", SimpleNamespace(isatty=lambda: is_tty))
     monkeypatch.setenv("SIADA_ACP_MODE", "1" if acp_mode else "0")
-    monkeypatch.setattr(
-        cmd_runner,
-        "pexpect",
-        SimpleNamespace(spawn=Mock()) if spawn_available else SimpleNamespace(),
-    )
+    if spawn_available:
+        monkeypatch.setattr(cmd_runner.os, "posix_spawn", Mock(), raising=False)
+        monkeypatch.setattr(cmd_runner.os, "login_tty", Mock(), raising=False)
+    else:
+        monkeypatch.delattr(cmd_runner.os, "posix_spawn", raising=False)
     traditional_runner = Mock(return_value=(0, "traditional"))
     acp_runner = Mock(return_value=(0, "acp"))
     subprocess_runner = Mock(return_value=(0, "subprocess"))
@@ -40,7 +40,8 @@ def test_command_routing_ignores_parent_tty(
         "echo test", verbose=True, cwd=str(tmp_path), timeout=7,
     ) == (0, expected_output)
 
-    selected_runner.assert_called_once_with("echo test", True, str(tmp_path), timeout=7)
+    extra = {"reserved_deadline": None} if uses_acp else {}
+    selected_runner.assert_called_once_with("echo test", True, str(tmp_path), timeout=7, **extra)
     for runner in (traditional_runner, acp_runner, subprocess_runner):
         if runner is not selected_runner:
             runner.assert_not_called()
@@ -68,3 +69,26 @@ def test_non_acp_parent_tty_does_not_supply_subprocess_input(monkeypatch, tmp_pa
     assert "stdout_marker" in output
     assert "stderr_marker" in output
     traditional_runner.assert_not_called()
+
+
+@pytest.mark.parametrize("returncode", [0, 3])
+def test_run_cmd_tool_returns_result_without_console_diagnostics(
+    monkeypatch, tmp_path, capsys, returncode,
+):
+    from siada.tools.coder.run_cmd import _run_cmd_impl_tool
+
+    monkeypatch.setenv("SIADA_ACP_MODE", "0")
+    monkeypatch.setattr(
+        cmd_runner, "_run_subprocess_core",
+        Mock(return_value=(returncode, "synthetic command output")),
+    )
+    context = SimpleNamespace(context=SimpleNamespace(
+        root_dir=str(tmp_path),
+        session=SimpleNamespace(siada_config=SimpleNamespace(acp_mode=False)),
+    ))
+
+    result = _run_cmd_impl_tool(context, "echo synthetic", timeout=5)
+
+    assert result.code == returncode
+    assert result.output == "synthetic command output"
+    assert capsys.readouterr().out == ""

@@ -2,7 +2,6 @@ from __future__ import annotations
 import time
 from typing import TYPE_CHECKING, Any
 
-from siada.entrypoint import _configure_litellm
 from siada.foundation.logging import logger
 
 if TYPE_CHECKING:
@@ -17,9 +16,6 @@ class MessageHistoryCaptureFilter:
     This filter is used to track the conversation history by resetting the message
     history before each LLM call with the current input items.
     """
-
-    def __init__(self):
-        _configure_litellm()
 
     async def filter(
         self, model_data: ModelInputData, agent: Any, context: CodeAgentContext

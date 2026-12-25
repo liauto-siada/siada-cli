@@ -17,7 +17,7 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
@@ -343,7 +343,14 @@ class DaemonAutoUpdater:
         strategy_factory: Optional[Callable[[str], BaseUpdateStrategy]] = None,
         log: Optional[logging.Logger] = None,
     ):
-        self.config = config
+        # Updating a checkout's interpreter replaces its editable installation
+        # with a release wheel, making subprocesses load a different codebase.
+        package_file = getattr(siada, "__file__", None)
+        self._source_checkout = bool(
+            package_file
+            and (Path(package_file).resolve().parent.parent / "pyproject.toml").is_file()
+        )
+        self.config = replace(config, enabled=False) if self._source_checkout else config
         self._stop_event = stop_event
         self._state_store = state_store or AutoUpdateStateStore()
         self._strategy_factory = strategy_factory or build_update_strategy
@@ -395,7 +402,10 @@ class DaemonAutoUpdater:
                 current_version=siada.__version__,
                 install_mode=detect_install_mode(),
             )
-            self._logger.info("Auto-update disabled by configuration")
+            self._logger.info(
+                "Auto-update disabled for source checkout"
+                if self._source_checkout else "Auto-update disabled by configuration"
+            )
             return
 
         self._thread = threading.Thread(

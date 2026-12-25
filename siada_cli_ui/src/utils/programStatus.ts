@@ -1,10 +1,11 @@
 /**
  * One owner for terminal agent state, OSC 0 titles and OSC 7501 records.
  * Control sequences use the same captured stdout writer as Ink frames.
- * Automatic reporting requires a support reply through the UI input parser.
+ * Orca also accepts its JSON status protocol if the OSC 7501 probe fails.
  */
 
 import { flushTerminalOutput, writeToStdout } from './stdio.js';
+import { isOrcaTerminal } from './terminalDetector.js';
 
 export type ProgramStatusState =
   | 'idle'
@@ -193,18 +194,56 @@ const STATUS_LABELS: Record<ProgramStatusState, string> = {
 const PROBE_TIMEOUT_MS = 1500;
 export const PROGRAM_STATUS_QUERY = '\x1b]7501;?\x07\x1b[c';
 
+type Activity = 'Thinking' | 'Running tools' | 'Writing response';
+type ChildRecord = ProgramStatusReport & { id: string; startedAt: number };
+
+// Only send fixed labels, counts and validated child IDs on the unnegotiated channel.
+function orcaStatus(
+  root: ProgramStatusReport, records: ReadonlyMap<string, ChildRecord>,
+  startedAt: number, interrupted: boolean, activity?: Activity, progress?: number,
+): string {
+  const state = root.state === 'working' ? 'working' :
+    root.state === 'blocked' ? (root.kind === 'permission' || root.kind === 'question' ? 'waiting' : 'blocked') :
+    'done';
+  const outcome = root.state === 'error' ? 'failure' : root.state === 'done' ? 'success' :
+    interrupted ? 'cancellation' : undefined;
+  const subagents = [...records.values()]
+    .filter(child => child.state === 'working' && child.id.length <= 64)
+    .map(({ id, startedAt }) => ({ id, startedAt, agentType: PROGRAM_STATUS_APP, state: 'working' }));
+  const held = state === 'done' && !!outcome && !interrupted && subagents.length > 0;
+  const payload = {
+    state: held ? 'working' : state, agentType: PROGRAM_STATUS_APP, prompt: '',
+    mainAgent: { state, stateStartedAt: startedAt, outcome },
+    ...(subagents.length ? { subagents } : {}),
+    ...(root.state === 'idle' && !interrupted ? { sessionBoundary: true } : {}),
+    ...(interrupted ? { interrupted: true } : {}),
+    ...(state === 'working' ? {
+      toolInput: [activity, progress === undefined ? undefined : `${progress}%`].filter(Boolean).join(' '),
+    } : {}),
+    ...(state === 'waiting' ? {
+      interactivePrompt: root.kind === 'permission' ? 'Approval required' : 'Answer required',
+    } : {}),
+  };
+  return `\x1b]9999;${JSON.stringify(payload)}\x07`;
+}
+
 export class TerminalStatusReporter {
   private root: ProgramStatusReport = { state: 'idle' };
   private title = 'cli';
-  private records = new Map<string, ProgramStatusReport>();
+  private records = new Map<string, ChildRecord>();
   private sent = new Map<string, string>();
+  private pendingClear = false;
   private sentTitle = '';
-  private support: 'unasked' | 'pending' | 'yes' | 'no' = 'unasked';
+  private support: 'unasked' | 'pending' | '7501' | '9999' | 'no' = 'unasked';
   private probeTimer: ReturnType<typeof setTimeout> | undefined;
   private active = false;
   private closed = false;
   private interrupted = false;
   private supportedStates: Set<string> | undefined;
+  private supportedKinds: Set<string> | undefined;
+  private stateStartedAt = Date.now();
+  private activity?: Activity;
+  private progress?: number;
 
   constructor(
     private readonly write: (sequence: string) => unknown = writeToStdout,
@@ -219,7 +258,7 @@ export class TerminalStatusReporter {
     if (!isProgramStatusEnabled(this.env, process.platform, this.isTTY())) {
       this.support = 'no';
     } else if (/^(1|true|on|yes|enabled)$/i.test(this.env.SIADA_PROGRAM_STATUS?.trim() ?? '')) {
-      this.support = 'yes';
+      this.support = '7501';
     } else if (this.env.TERM === 'dumb' || /^(st|rxvt)(-|$)/.test(this.env.TERM ?? '')) {
       this.support = 'no';
     } else {
@@ -234,8 +273,12 @@ export class TerminalStatusReporter {
   acceptResponse(body: string): void {
     const reply = body.replace(/\s+/g, '');
     if (this.support !== 'pending' || !/^7501;\?(?:$|[:;])/.test(reply)) return;
-    const states = /(?:^|[:;])states=([a-z,]+)/.exec(reply.slice(6));
-    if (states) this.supportedStates = new Set(states[1].split(','));
+    for (const field of reply.slice(6).split(/[:;]/)) {
+      const [key, values] = field.split('=');
+      if (values === undefined) continue;
+      if (key === 'states') this.supportedStates = new Set(values.split(','));
+      if (key === 'kinds') this.supportedKinds = new Set(values.split(','));
+    }
     this.settleProbe(true);
   }
 
@@ -246,7 +289,7 @@ export class TerminalStatusReporter {
   private settleProbe(supported: boolean): void {
     if (this.probeTimer) clearTimeout(this.probeTimer);
     this.probeTimer = undefined;
-    this.support = supported ? 'yes' : 'no';
+    this.support = supported ? '7501' : isOrcaTerminal(this.env) && this.isTTY() ? '9999' : 'no';
     this.publish();
   }
 
@@ -269,8 +312,16 @@ export class TerminalStatusReporter {
         for (const id of this.records.keys()) {
           if (id === report.id || id.startsWith(`${report.id}/`)) this.records.delete(id);
         }
-      } else this.records.set(report.id, report);
+      } else {
+        this.records.set(report.id, this.childRecord(report.id, report));
+      }
     } else {
+      if (this.root.state !== report.state || this.root.kind !== report.kind) {
+        this.stateStartedAt = Date.now();
+        this.activity = undefined;
+      }
+      if (report.state !== 'working' && report.state !== 'blocked') this.progress = undefined;
+      if (report.state === 'error') this.records.clear();
       this.root = { ...report };
     }
     this.active = true;
@@ -280,6 +331,19 @@ export class TerminalStatusReporter {
   beginTurn(): void {
     this.interrupted = false;
     this.report({ state: 'working' });
+  }
+
+  setActivity(activity: Activity): void {
+    if (this.root.state !== 'working' || this.closed) return;
+    this.activity = activity;
+    this.publish();
+  }
+
+  setTodoProgress(completed: number, total: number): void {
+    if (this.closed || (this.root.state !== 'working' && this.root.state !== 'blocked')) return;
+    this.progress = total > 0 && completed >= 0 && completed <= total
+      ? Math.floor(100 * completed / total) : undefined;
+    this.publish();
   }
 
   finishTurn(): void {
@@ -301,16 +365,28 @@ export class TerminalStatusReporter {
     if (this.root.state === 'blocked' && !this.interrupted) this.report({ state: 'working' });
   }
 
+  private childRecord(id: string, report: ProgramStatusReport): ChildRecord {
+    const previous = this.records.get(id);
+    const startedAt = previous?.state === 'working' ? previous.startedAt : Date.now();
+    return { ...report, id, startedAt };
+  }
+
   setSubAgents(items: SubAgentStatus[]): void {
-    const next = new Map<string, ProgramStatusReport>();
-    for (const item of items.slice(0, 32)) {
+    if (this.closed || this.interrupted || this.root.state === 'error') return;
+    const next = new Map<string, ChildRecord>();
+    // Snapshots include the session's finished agents. Reserve slots for live work first.
+    const live = items.filter(item => item.status === 'running').slice(0, 32);
+    const finished = items.filter(item => item.status === 'completed' || item.status === 'failed');
+    const recent = finished.slice(Math.max(0, finished.length - (32 - live.length)));
+    for (const item of [...live, ...recent]) {
       const id = `agents/${item.id}`;
+      // The backend title is derived from the instruction, which can contain private text.
       const report: ProgramStatusReport = {
-        id, title: item.title,
+        id,
         state: item.status === 'running' ? 'working' :
-          item.status === 'completed' ? 'done' : item.status === 'failed' ? 'error' : 'idle',
+          item.status === 'completed' ? 'done' : 'error',
       };
-      if (encodeProgramStatusReport(report)) next.set(id, report);
+      if (encodeProgramStatusReport(report)) next.set(id, this.childRecord(id, report));
     }
     this.records = next;
     this.publish();
@@ -318,10 +394,13 @@ export class TerminalStatusReporter {
 
   resetSession(): void {
     if (this.closed) return;
-    if (this.sent.size && !this.safeWrite('\x1b]7501;state=clear\x07')) return;
+    this.pendingClear ||= this.sent.size > 0;
     this.sent.clear();
     this.records.clear();
     this.interrupted = false;
+    this.activity = undefined;
+    this.progress = undefined;
+    this.stateStartedAt = Date.now();
     this.root = { state: 'idle' };
     this.title = 'cli';
     this.publish();
@@ -331,16 +410,39 @@ export class TerminalStatusReporter {
     try { this.write(sequence); return true; } catch { return false; }
   }
 
+  private clearSequence(): string {
+    return this.support === '9999'
+      ? '\x1b]9999;{"agentType":"siada","state":"done","prompt":"","sessionBoundary":true}\x07'
+      : '\x1b]7501;state=clear\x07';
+  }
+
   private publish(): boolean {
     if (!this.active || this.closed) return false;
     const title = `siada-${this.title} | ${STATUS_LABELS[this.root.state]}`;
     const titleSequence = this.isTTY() && title !== this.sentTitle ? `\x1b]0;${title}\x07` : '';
     const next = new Map<string, string>();
-    let sequences = titleSequence;
-    if (this.support === 'yes') {
-      for (const [id, report] of [['', this.root] as const, ...this.records.entries()]) {
+    let sequences = (this.pendingClear ? this.clearSequence() : '') + titleSequence;
+    if (this.support === '9999') {
+      if (this.root.state !== 'idle' || this.interrupted || this.sent.size) {
+        const encoded = orcaStatus(this.root, this.records, this.stateStartedAt, this.interrupted, this.activity, this.progress);
+        next.set('', encoded);
+        if (this.sent.get('') !== encoded) sequences += encoded;
+      }
+    } else if (this.support === '7501' && this.supportedStates && !this.supportedStates.has(this.root.state)) {
+      // A partial implementation must never keep displaying a stale working record.
+      if (this.sent.size) sequences += this.clearSequence();
+    } else if (this.support === '7501') {
+      const root = {
+        ...this.root,
+        progress: this.root.progress ?? (this.root.kind === 'auth' ? undefined : this.progress),
+        msg: this.root.msg ?? this.activity,
+      };
+      for (const [id, report] of [['', root] as const, ...this.records.entries()]) {
         if (this.supportedStates && !this.supportedStates.has(report.state)) continue;
-        const encoded = encodeProgramStatusReport(report);
+        const encoded = encodeProgramStatusReport(
+          report.kind && this.supportedKinds && !this.supportedKinds.has(report.kind)
+            ? { ...report, kind: undefined } : report,
+        );
         if (!encoded) continue;
         next.set(id, encoded);
         if (this.sent.get(id) !== encoded) sequences += encoded;
@@ -350,8 +452,9 @@ export class TerminalStatusReporter {
       }
     }
     if (!sequences || !this.safeWrite(sequences)) return false;
+    this.pendingClear = false;
     if (titleSequence) this.sentTitle = title;
-    if (this.support === 'yes') this.sent = next;
+    this.sent = next;
     return true;
   }
 
@@ -359,7 +462,7 @@ export class TerminalStatusReporter {
     if (this.closed) return;
     if (this.probeTimer) clearTimeout(this.probeTimer);
     this.probeTimer = undefined;
-    const sequences = (this.sent.size ? '\x1b]7501;state=clear\x07' : '') +
+    const sequences = (this.sent.size || this.pendingClear ? this.clearSequence() : '') +
       (this.sentTitle ? '\x1b]0;\x07' : '');
     if (sequences) this.safeWrite(sequences);
     this.sent.clear();
@@ -376,6 +479,10 @@ export function handleProgramStatusResponse(body: string): void { reporter.accep
 export function handleProgramStatusDA1(): void { reporter.acceptDA1(); }
 export function setProgramStatusTitle(title: string): void { reporter.setTitle(title); }
 export function beginProgramStatusTurn(): void { reporter.beginTurn(); }
+export function setProgramStatusActivity(activity: Activity): void { reporter.setActivity(activity); }
+export function setProgramStatusProgress(completed: number, total: number): void {
+  reporter.setTodoProgress(completed, total);
+}
 export function finishProgramStatusTurn(): void { reporter.finishTurn(); }
 export function interruptProgramStatusTurn(): void { reporter.interruptTurn(); }
 export function resumeProgramStatusInput(): void { reporter.resumeInput(); }

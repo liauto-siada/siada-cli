@@ -423,7 +423,16 @@ export class SiadaACPClient extends EventEmitter {
   /**
    * Send a message to siada-cli
    */
-  async sendMessage(content: string, imagePaths?: string[], options?: { queueId?: string; requestId?: string }): Promise<void> {
+  async sendMessage(
+    content: string,
+    imagePaths?: string[],
+    options?: {
+      queueId?: string;
+      requestId?: string;
+      historyObservation?: false;
+      sessionRefs?: import('../types/index.js').SessionRefHint[];
+    },
+  ): Promise<void> {
     return logger.withContext({ requestId: options?.requestId || randomUUID() }, () =>
       this.sendMessageWithContext(content, imagePaths, options));
   }
@@ -502,7 +511,16 @@ export class SiadaACPClient extends EventEmitter {
     });
   }
 
-  private async sendMessageWithContext(content: string, imagePaths?: string[], options?: { queueId?: string; requestId?: string }): Promise<void> {
+  private async sendMessageWithContext(
+    content: string,
+    imagePaths?: string[],
+    options?: {
+      queueId?: string;
+      requestId?: string;
+      historyObservation?: false;
+      sessionRefs?: import('../types/index.js').SessionRefHint[];
+    },
+  ): Promise<void> {
     if (!this.connected) {
       const error = new Error('Not connected to siada-cli');
       logger.error('Cannot send message: not connected', error, {
@@ -526,9 +544,13 @@ export class SiadaACPClient extends EventEmitter {
 
     const message: ACPMessage = {
       method: 'agent/execute',
-      params: imagePaths && imagePaths.length > 0
-        ? { prompt: content, image_paths: imagePaths, ...(options?.queueId ? { queue_id: options.queueId } : {}) }
-        : { prompt: content, ...(options?.queueId ? { queue_id: options.queueId } : {}) },
+      params: {
+        prompt: content,
+        ...(imagePaths?.length ? { image_paths: imagePaths } : {}),
+        ...(options?.sessionRefs?.length ? { session_refs: options.sessionRefs } : {}),
+        ...(options?.queueId ? { queue_id: options.queueId } : {}),
+        ...(options?.historyObservation === false ? { historyObservation: false } : {}),
+      },
       id: messageId,
     };
 
@@ -621,13 +643,36 @@ export class SiadaACPClient extends EventEmitter {
    * Fire-and-forget — backend clears _pending_injections deque.
    */
   cancelPendingQueue(): void {
+    const operation = this.adapter.createHistoryOperation('ui.cancel_requested', { target_kind: 'queue' });
     this.adapter.sendNotification('queue/cancelPending', {});
+    this.adapter.reportHistoryOperation(operation);
+  }
+
+  reportPanelToggle(panel: 'diff' | 'subagents', open: boolean): void {
+    this.adapter.reportHistoryOperation(this.adapter.createHistoryOperation('ui.panel_toggled', { panel, open }));
+  }
+
+  reportCommandEcho(text: string, requestId?: string): string | undefined {
+    const trimmed = text.trim();
+    if (!trimmed.startsWith('/') || trimmed.startsWith('//')) return;
+    const token = trimmed.split(/\s+/, 1)[0];
+    const commandName = token.slice(1);
+    // Reject absolute file paths such as /tmp/example.py or /Users/me/file.
+    if (!/^[a-zA-Z0-9:_-]+$/.test(commandName)) return;
+    const command = token.toLowerCase();
+    if (['/btw', '/clear', '/diff', '/exit', '/login', '/logout', '/quit', '/resume'].includes(command)) {
+      return;
+    }
+    const bounded = trimmed.length > 1024 ? `${trimmed.slice(0, 1008)}\n... [truncated]` : trimmed;
+    const operation = this.adapter.createHistoryOperation('ui.command_echo', { text: bounded }, requestId);
+    this.adapter.reportHistoryOperation(operation);
+    return operation?.requestId;
   }
 
   /**
    * Send interrupt signal to agent (Ctrl+C)
    */
-  async interrupt(): Promise<void> {
+  async interrupt(options?: { silent?: boolean }): Promise<void> {
     if (!this.connected) {
       logger.warn('Cannot interrupt: not connected', {
         component: 'Client',
@@ -642,7 +687,7 @@ export class SiadaACPClient extends EventEmitter {
     });
 
     // Send SIGINT to the siada-cli process
-    await this.adapter.interrupt();
+    await this.adapter.interrupt(options);
   }
 
   /**

@@ -31,7 +31,7 @@ class MemoryServiceConfig:
     
     # Message validation
     VALID_ROLES: Set[str] = {'user', 'assistant'}
-    VALID_CONTENT_TYPES: Set[str] = {'text', 'output_text'}
+    VALID_CONTENT_TYPES: Set[str] = {'text', 'output_text', 'input_text'}
     COMMAND_PREFIX: str = '/'
 
 
@@ -687,19 +687,27 @@ class MemoryService:
         Returns:
             Text content, or empty string if not a text block
         """
+        text = ''
         # Handle dict blocks
         if isinstance(block, dict):
             block_type = block.get('type')
             if block_type in MemoryServiceConfig.VALID_CONTENT_TYPES:
-                return block.get('text', '')
+                text = block.get('text', '')
         
         # Handle object blocks
         elif hasattr(block, 'type'):
             block_type = getattr(block, 'type', None)
             if block_type in MemoryServiceConfig.VALID_CONTENT_TYPES:
-                return getattr(block, 'text', '')
-        
-        return ''
+                text = getattr(block, 'text', '')
+
+        if not isinstance(text, str) or not text:
+            return ''
+
+        from siada.support.message_classifier import is_hidden_runtime_text
+
+        if is_hidden_runtime_text(text):
+            return ''
+        return text
     
     def _is_command(self, text: str) -> bool:
         """

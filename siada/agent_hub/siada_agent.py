@@ -2,8 +2,6 @@ from abc import ABC, abstractmethod
 from typing import Generic
 import copy
 import dataclasses
-import yaml
-import os
 
 from agents import Agent, RunConfig, RunHooks, RunResult, RunResultStreaming, TContext, TResponseInputItem, set_trace_processors
 from siada.foundation.agent_logging import LoggingRunner as Runner
@@ -11,14 +9,9 @@ from agents.tool import FunctionTool
 from siada.agent_hub.hooks.guardrails import PLUGIN_HOOK_INPUT_GUARDRAIL, PLUGIN_HOOK_OUTPUT_GUARDRAIL
 from siada.agent_hub.hooks.siada_run_hooks import SiadaRunHooks
 from siada.services.plugins.hook_runner import get_active
-from siada.tools.coder.repo_map.repo_map import RepoMap
-from siada.tools.coder.repo_map.token_counter import TokenCounterModel
-from siada.tools.coder.repo_map.io import SilentIO
 
-from siada.foundation.logging import logger as logging
 from siada.foundation.tool_arguments import normalize_tool_arguments
 from siada.agent_hub.hooks.siada_agent_hooks import SiadaAgentHooks
-from siada.models.model_base_config import DEFAULT_MODEL_NAME
 
 class SiadaAgent(Agent[Generic[TContext]], ABC):
 
@@ -72,73 +65,6 @@ class SiadaAgent(Agent[Generic[TContext]], ABC):
             RunResultStreaming: The stream result of the agent's execution.
         """
         pass
-
-    def get_repo_map_model_name(self) -> str:
-        """
-        Get the model name used for repo map generation
-        
-        Returns:
-            str: Model name, defaults to DEFAULT_MODEL_NAME
-        """
-        try:
-            # Read configuration file
-            config_path = os.path.join(os.getcwd(), "agent_config.yaml")
-            if os.path.exists(config_path):
-                with open(config_path, 'r', encoding='utf-8') as f:
-                    config = yaml.safe_load(f)
-                    llm_config = config.get('llm_config', {})
-                    return llm_config.get('model_name', DEFAULT_MODEL_NAME)
-        except Exception as e:
-            logging.warning(f"Failed to read agent config file for repo map model name: {str(e)}")
-
-        # If reading configuration fails, use default value
-        return DEFAULT_MODEL_NAME
-
-    def get_repo_map_instance(self, root_dir: str):
-        """
-        Get RepoMap instance
-        
-        Args:
-            root_dir (str): Repository root directory
-            
-        Returns:
-            RepoMap: Configured RepoMap instance
-        """
-        try:
-
-            # Read configuration
-            config_path = os.path.join(os.getcwd(), "agent_config.yaml")
-            llm_config = {}
-            if os.path.exists(config_path):
-                try:
-                    with open(config_path, 'r', encoding='utf-8') as f:
-                        config = yaml.safe_load(f)
-                        llm_config = config.get('llm_config', {})
-                except Exception as e:
-                    logging.warning(f"Failed to read agent config file for repo map instance: {str(e)}")
-
-            # Get configuration parameters
-            model_name = llm_config.get('model_name', DEFAULT_MODEL_NAME)
-            repo_map_tokens = llm_config.get('repo_map_tokens', 8192)
-            repo_map_mul_no_files = llm_config.get('repo_map_mul_no_files', 16)
-            repo_verbose = llm_config.get('repo_verbose', True)
-
-            # Create components
-            token_counter = TokenCounterModel(model_name)
-            io = SilentIO()  # Use silent IO to avoid output interference
-
-            return RepoMap(
-                root=root_dir,
-                main_model=token_counter,
-                io=io,
-                verbose=repo_verbose,
-                map_tokens=repo_map_tokens,
-                map_mul_no_files=repo_map_mul_no_files
-            )
-        except Exception as e:
-            logging.warning(f"Failed to create RepoMap instance for root directory '{root_dir}': {str(e)}")
-            # If creation fails, return None
-            return None
 
     def _attach_plugin_guardrails(self, agent: Agent) -> Agent:
         """Return a copy of agent whose FunctionTools have plugin hook guardrails attached.
@@ -222,30 +148,34 @@ class SiadaAgent(Agent[Generic[TContext]], ABC):
         Returns:
             RunResult: The result of execution
         """
-        # Use SiadaAgentHooks with default processors if no hooks provided
+        # Create request-local RunHooks; agent.hooks remains independently registered.
         if hooks is None:
-            hooks = SiadaRunHooks()
+            hooks = SiadaRunHooks(agent=starting_agent, user_input=input)
 
         starting_agent = self._attach_plugin_guardrails(starting_agent)
 
         from siada.foundation.sdk_patches import configure_sdk_run_config
         run_config = configure_sdk_run_config(run_config)
 
-        from siada.services.effective_context_session import configure_effective_run
+        from siada.services.effective_context_session import EffectiveContextSession, configure_effective_run
         openai_session, run_config = await configure_effective_run(
             openai_session, run_config, agent=starting_agent,
         )
 
-        return await Runner.run(
-            starting_agent=starting_agent,
-            input=input,
-            context=context,
-            max_turns=max_turns,
-            hooks=hooks,
-            run_config=run_config,
-            previous_response_id=previous_response_id,
-            session=openai_session,
-        )
+        try:
+            return await Runner.run(
+                starting_agent=starting_agent,
+                input=input,
+                context=context,
+                max_turns=max_turns,
+                hooks=hooks,
+                run_config=run_config,
+                previous_response_id=previous_response_id,
+                session=openai_session,
+            )
+        finally:
+            if isinstance(openai_session, EffectiveContextSession):
+                await openai_session.flush_ui_history()
 
     async def run_streamed_impl(
         self,
@@ -274,9 +204,9 @@ class SiadaAgent(Agent[Generic[TContext]], ABC):
         Returns:
             RunResultStreaming: The streaming result of execution
         """
-        # Use SiadaAgentHooks with default processors if no hooks provided
+        # Create request-local RunHooks; agent.hooks remains independently registered.
         if hooks is None:
-            hooks = SiadaRunHooks()
+            hooks = SiadaRunHooks(agent=starting_agent, user_input=input)
 
         starting_agent = self._attach_plugin_guardrails(starting_agent)
 

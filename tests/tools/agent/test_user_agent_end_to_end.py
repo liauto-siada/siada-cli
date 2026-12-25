@@ -169,9 +169,7 @@ class _UserAgentE2ETestCase(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(home_patch.stop)
 
     def _make_context(self) -> CodeAgentContext:
-        session = MagicMock(spec=RunningSession)
-        session.session_id = "e2e-user-agent-session"
-        session.siada_config = MagicMock()
+        session = RunningSession(siada_config=MagicMock(), session_id="e2e-user-agent-session")
         llm_config = ModelRunConfig(self.MODEL_NAME)
         llm_config.provider = "default"
         session.siada_config.llm_config = llm_config
@@ -496,7 +494,7 @@ class TestUserAgentBackgroundEndToEnd(_UserAgentE2ETestCase):
         from agents import RunContextWrapper
 
         # The patch must stay active while the background task actually runs
-        # (the tool returns before the sub-agent starts), hence the manual
+        # (the tool returns when the first turn is accepted), hence the manual
         # start/stop instead of a `with` block around the tool call only.
         config_patch = patch(
             "siada.tools.agent.run_subtask.build_sub_agent_run_config",
@@ -510,9 +508,8 @@ class TestUserAgentBackgroundEndToEnd(_UserAgentE2ETestCase):
                 json.dumps({"instruction": "Watch target.py", "agent": "watcher"}),
             )
 
-            # The tool returned immediately with a task id instead of waiting.
-            self.assertIn("background", result)
-            self.assertIn("task_id=", result)
+            receipt = json.loads(result)
+            self.assertEqual(receipt["agent_id"], context.sub_agent_items[0].id)
 
             # ... but the sub-agent really did run: the completion note lands in
             # the parent's pending-context queue (how the parent "hears back").
@@ -523,6 +520,7 @@ class TestUserAgentBackgroundEndToEnd(_UserAgentE2ETestCase):
         self.assertTrue(context.hook_pending_contexts, "no completion note staged")
         note = context.hook_pending_contexts[0]
         self.assertIn("Background sub-agent task", note)
+        self.assertIn(receipt["task_id"], note)
         self.assertIn("WATCH-DONE: nothing to report", note)
 
         # The definition's own prompt/tool surface drove that run.
@@ -567,10 +565,12 @@ class TestUserAgentModelOverrideEndToEnd(_UserAgentE2ETestCase):
             "siada.services.sub_agent_run_config.resolve_sub_agent_llm_config",
             return_value=context.session.siada_config.llm_config,
         ):
-            summary = await run_subtask.on_invoke_tool(
+            receipt = await run_subtask.on_invoke_tool(
                 _make_tool_context(RunContextWrapper(context=context)),
                 json.dumps({"instruction": "Review target.py", "agent": "reviewer"}),
             )
+            self.assertEqual(json.loads(receipt)["agent_id"], context.sub_agent_items[0].id)
+            self.assertTrue(await wait_for_session_background_subtasks(context.session_id, timeout=5))
 
         # The definition's model — not the parent's claude-sonnet-5 — was the
         # effective model of the run, with the effort mapped onto it
@@ -581,7 +581,7 @@ class TestUserAgentModelOverrideEndToEnd(_UserAgentE2ETestCase):
         )
 
         # ... and the run really happened on that configuration.
-        self.assertEqual(summary, "MODEL-OVERRIDE-DONE")
+        self.assertTrue(any("MODEL-OVERRIDE-DONE" in note for note in context.hook_pending_contexts))
         self.assertIn("meticulous reviewer", scripted.requests[0]["instructions"])
 
     async def test_unknown_definition_model_falls_back_to_the_resolved_config(self):

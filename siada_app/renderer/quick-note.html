@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>Siada · 悬浮便签</title>
+  <link rel="stylesheet" href="./assets/siada-theme.css">
+  <link rel="stylesheet" href="./assets/scrollbars.css">
+  <link rel="stylesheet" href="./quick-note.css">
+</head>
+<body>
+  <div id="note-shell" class="note-shell">
+    <header class="note-header">
+      <button id="open-main" class="icon-btn" type="button" title="返回 Siada 主窗口">Siada</button>
+      <div class="draft-picker">
+        <select id="draft-select" aria-label="切换本地便签"></select>
+        <button id="new-draft" class="icon-btn" type="button" title="新建便签">＋</button>
+      </div>
+      <button id="close-note" class="icon-btn" type="button" title="隐藏便签（保留草稿）">×</button>
+    </header>
+    <div class="note-toolbar" role="toolbar" aria-label="格式">
+      <button type="button" data-fmt="bold" title="加粗"><b>B</b></button>
+      <button type="button" data-fmt="italic" title="斜体"><i>I</i></button>
+      <button type="button" data-fmt="heading" title="标题">H</button>
+      <button type="button" data-fmt="list" title="列表">•</button>
+      <button type="button" data-fmt="code" title="代码块">{}</button>
+    </div>
+    <main class="note-body">
+      <textarea id="note-editor" maxlength="10000" placeholder="随时记下想法，Ctrl+Enter 保存到随手记…"></textarea>
+    </main>
+    <footer class="note-footer">
+      <span id="note-status" class="note-status">本地草稿已自动保存</span>
+      <div class="note-actions">
+        <button id="note-mic" class="action-btn" type="button" title="语音听写">麦克风</button>
+        <button id="note-send" class="action-btn primary" type="button" title="保存到随手记（Ctrl+Enter）" disabled>保存</button>
+      </div>
+    </footer>
+  </div>
+  <script src="./quick-note.js"></script>
+</body>
+</html>

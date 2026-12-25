@@ -511,6 +511,7 @@ def make_sub_agent_compaction_filter(
                 current_instructions=original_instructions,
                 fixed_overhead_tokens=overhead,
                 counting_info=counting_info,
+                tools=tools,
                 **({"mandatory_only": True} if mandatory_only else {}),
             )
             raise_for_empty_summary(result)

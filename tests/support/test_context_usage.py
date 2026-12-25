@@ -5,6 +5,8 @@ from unittest.mock import Mock, call
 
 import pytest
 
+from siada.agent_hub.context_filter.request_token_estimator import RequestTokenBaseline
+from siada.models import model_base_config
 from siada.provider.token_counting import TokenCountingInfo
 from siada.support import context_usage
 
@@ -105,6 +107,78 @@ async def test_resume_publishes_effective_context_without_counting_ui_history(mo
     assert (state.usage, state.context_token_baseline, state.pending_session_resume_note) == before
     assert store.get_history_items_sync() == history
     assert store.get_context_snapshot_sync()["items"] == effective
+
+
+@pytest.mark.parametrize("tail", [[], [{"role": "user", "content": "Unanchored input"}]])
+def test_resume_publishes_server_baseline_and_counts_only_tail(monkeypatch, tail):
+    from siada.services.session_management import SessionData
+
+    prefix = [{"type": "reasoning", "encrypted_content": "opaque"}, {"role": "assistant", "content": "Reply"}]
+    session_id = "synthetic-resume"
+    baseline = RequestTokenBaseline("test", prefix, 108_043, session_id, restore_generation=2, response_tokens=84)
+    state = SimpleNamespace(openai_session=None, context_token_baseline=baseline)
+    io = SimpleNamespace(acp_enabled=True, _send_lifecycle_event=Mock())
+    config = SimpleNamespace(model_name="configured-model", context_window=560_000)
+    session = SimpleNamespace(session_id=session_id, state=state,
+                              siada_config=SimpleNamespace(io=io, llm_config=config))
+    data = SessionData(
+        session_id=session_id, items=[{"role": "user", "content": "Full history"}],
+        metadata={"model_name": config.model_name},
+        context_snapshot={"session_id": session_id, "items": prefix + tail, "restore_generation": 2},
+    )
+    info = TokenCountingInfo("wire-model", "responses", "siada_responses")
+    monkeypatch.setattr(context_usage, "context_token_counting_info", lambda _: info)
+    monkeypatch.setattr(model_base_config, "get_extended_context_window", lambda _: None)
+    count = Mock(return_value=24)
+    monkeypatch.setattr(context_usage, "calculate_tokens", count)
+
+    context_usage.publish_restored_context_usage(session, data)
+
+    if tail:
+        count.assert_called_once_with(info.model_name, tail, counting_info=info)
+    else:
+        count.assert_not_called()
+    event = io._send_lifecycle_event.call_args.args[0]
+    assert event["context_size"] == 108_127 + (24 if tail else 0)
+    assert event["context_max"] == 560_000
+    assert state.context_token_baseline is baseline
+
+
+@pytest.mark.parametrize(
+    ("anchor_owner", "generation", "prefix", "saved_model"),
+    [
+        ("different-session", 2, "Current context", "current-model"),
+        ("synthetic-resume", 1, "Current context", "current-model"),
+        ("synthetic-resume", 2, "Replaced context", "current-model"),
+        ("synthetic-resume", 2, "Current context", "previous-model"),
+    ],
+)
+def test_resume_recounts_when_the_baseline_cannot_describe_the_snapshot(
+    monkeypatch, anchor_owner, generation, prefix, saved_model,
+):
+    from siada.services.session_management import SessionData
+
+    session_id = "synthetic-resume"
+    messages = [{"role": "user", "content": "Current context"}]
+    baseline = RequestTokenBaseline(
+        "test", [{"role": "user", "content": prefix}], 108_127, anchor_owner, restore_generation=generation,
+    )
+    io = SimpleNamespace(acp_enabled=True, _send_lifecycle_event=Mock())
+    session = SimpleNamespace(
+        session_id=session_id, state=SimpleNamespace(openai_session=None, context_token_baseline=baseline),
+        siada_config=SimpleNamespace(io=io, llm_config=SimpleNamespace(model_name="current-model")),
+    )
+    data = SessionData(session_id=session_id, items=[], metadata={"model_name": saved_model},
+                       context_snapshot={"session_id": session_id, "items": messages, "restore_generation": 2})
+    publish = Mock()
+    monkeypatch.setattr(context_usage, "publish_context_usage", publish)
+
+    context_usage.publish_restored_context_usage(session, data)
+
+    publish.assert_called_once()
+    assert publish.call_args.args[1] == messages
+    assert publish.call_args.kwargs == {"instructions": None}
+    io._send_lifecycle_event.assert_not_called()
 
 
 def test_resume_estimates_legacy_snapshot_plus_native_tail(monkeypatch):

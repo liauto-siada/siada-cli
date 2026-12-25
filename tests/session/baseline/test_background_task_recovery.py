@@ -2,10 +2,12 @@
 
 import asyncio
 import copy
+import json
+import threading
 from unittest.mock import MagicMock
 
 import pytest
-from agents import Agent
+from agents import Agent, RunConfig
 
 from siada.agent_hub.hooks.siada_run_hooks import SiadaRunHooks
 from siada.services import background_task_state as tasks
@@ -15,6 +17,8 @@ from siada.services.session_storage import SessionStorageError
 from siada.services.siada_runner import SiadaRunner
 from siada.support.slash_commands import SlashCommands
 from siada.tools.agent import subagent_async
+from siada.tools.agent.run_subtask import run_subtask
+from siada.tools.coder.run_cmd import run_cmd
 from tests.session.baseline.test_compaction_runtime_recovery import configure_compaction, state_sources
 from tests.session.baseline.test_default_context_cutover import run_default
 from tests.session.baseline.test_state_resume import load_and_restore
@@ -71,6 +75,83 @@ async def test_launch_record_is_committed_before_child_execution(baseline):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_parallel_launches_notify_next_model_request_after_sleep(baseline, monkeypatch, stream):
+    session = baseline.session()
+    context = baseline.context(session)
+    loop = asyncio.get_running_loop()
+    sleeping = asyncio.Event()
+    both_started = asyncio.Event()
+    both_delivered = threading.Event()
+    started = set()
+
+    async def child(instruction, *args, **kwargs):
+        started.add(instruction)
+        if started == {"A", "B"}:
+            both_started.set()
+        await both_started.wait()
+        await sleeping.wait()
+        return f"Finished {instruction}"
+
+    def wake():
+        if len(context.hook_pending_contexts) == 2:
+            both_delivered.set()
+
+    # Hold the shell call open until both completions arrive, without racing a timer.
+    def sleep_command(command, **kwargs):
+        assert command == "sleep 1"
+        records = load_state(session.openai_session.session_folder, session.session_id)["background_tasks"]
+        assert len(records) == 2
+        for record in records.values():
+            path = session.openai_session.session_folder / "managed_agents" / f"{record['agent_id']}.json"
+            meta = json.loads(path.read_text())["meta"]
+            assert (meta["turnId"], meta["status"], meta["title"]) == (1, "running", record["title"])
+        loop.call_soon_threadsafe(sleeping.set)
+        assert both_delivered.wait(5)
+        return 0, ""
+
+    monkeypatch.setattr("siada.tools.agent.run_subtask._run_subtask_turn", child)
+    monkeypatch.setattr("siada.tools.agent.run_subtask.build_sub_agent_run_config", lambda *a, **kw: RunConfig())
+    monkeypatch.setattr("siada.tools.coder.run_cmd.run_cmd_impl", sleep_command)
+    model = baseline.model(session, [
+        [baseline.call(label, "run_subtask", {"instruction": label}) for label in ("A", "B")],
+        [baseline.call("pause", "run_cmd", {"command": "sleep 1"})],
+        [baseline.text("Integrated both summaries")],
+    ])
+    subagent_async.register_session_wakeup(session.session_id, wake)
+    try:
+        async with asyncio.timeout(10):
+            await run_default(baseline, session, model, stream=stream, context=context,
+                              tools=[run_subtask, run_cmd], hooks=SiadaRunHooks(processors=[]))
+    finally:
+        both_started.set()
+        sleeping.set()
+        subagent_async.unregister_session_wakeup(session.session_id)
+        await subagent_async.shutdown_session_background_subtasks(session.session_id)
+
+    assert started == {"A", "B"}
+    receipts = [item["output"] for item in model.requests[1]["input"]
+                if item.get("type") == "function_call_output"]
+    assert len({json.loads(receipt)["agent_id"] for receipt in receipts}) == 2
+    state = load_state(session.openai_session.session_folder, session.session_id)
+    records = list(state["background_tasks"].values())
+    assert {r["launch_message"] for r in records} == set(receipts)
+    for item in model.requests[1]["input"]:
+        if item.get("type") == "function_call_output":
+            receipt = json.loads(item["output"])
+            record = state["background_tasks"][receipt["task_id"]]
+            assert record["agent_id"] == receipt["agent_id"]
+            assert record["title"] == item["call_id"]
+            assert record["notification_text"].endswith(f"Finished {item['call_id']}")
+    assert {r["notification_text"].splitlines()[-1] for r in records} == {"Finished A", "Finished B"}
+    for record in records:
+        note = {"role": "system", "content": record["notification_text"]}
+        assert note not in model.requests[1]["input"]
+        assert model.requests[2]["input"].count(note) == 1
+        assert record["notification_status"] == "delivered"
+
+
+@pytest.mark.asyncio
 async def test_failed_launch_never_executes_child(baseline, monkeypatch):
     session = baseline.session()
     context = baseline.context(session)
@@ -118,7 +199,7 @@ async def test_terminal_record_survives_live_task_cleanup(baseline, status):
         gate.set()
         await task
     await asyncio.sleep(0)
-    assert session.session_id not in subagent_async._SESSION_TASKS
+    assert not subagent_async.has_pending_background_subtasks(session.session_id)
     state = load_state(session.openai_session.session_folder, session.session_id)
     assert state["background_tasks"][task_id]["result_status"] == status
     assert state["background_tasks"][task_id]["notification_status"] == "pending"
@@ -128,13 +209,14 @@ async def test_terminal_record_survives_live_task_cleanup(baseline, status):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("manual", [False, True])
-async def test_launch_message_is_rebuilt_without_raw_history(baseline, monkeypatch, stream, manual):
+@pytest.mark.parametrize("agent_id", [None, "sa_test"])
+async def test_launch_message_is_rebuilt_without_raw_history(baseline, monkeypatch, stream, manual, agent_id):
     session, history, completion = configure_compaction(baseline, monkeypatch)
     store = session.openai_session
     await store.add_items(history)
     await store.migrate_legacy_context(allow_history_only=True)
     context = baseline.context(session)
-    tasks.record_launch(context, "synthetic-task", "Observe background work")
+    tasks.record_launch(context, "synthetic-task", "Observe background work", agent_id)
     assert "synthetic-task" not in str(history)
     if manual:
         monkeypatch.setattr(SiadaRunner, "find_session_context", lambda _: context)
@@ -148,7 +230,8 @@ async def test_launch_message_is_rebuilt_without_raw_history(baseline, monkeypat
     source = state_sources(model.requests[0]["input"])["background_tasks"]
     record = source["content"]["items"][0]
     assert record["task_id"] == "synthetic-task"
-    assert record["launch_message"] == tasks.launch_message("synthetic-task")
+    assert record.get("agent_id") == agent_id
+    assert record["launch_message"] == tasks.launch_message("synthetic-task", agent_id)
     assert record["execution_state"] == "unverified"
     completion.assert_awaited_once()
 

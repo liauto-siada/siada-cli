@@ -1,0 +1,1 @@
+In your final answer back to the user, mention any relevant flaws in your work or any decisions you made without explicit guidance from the user, so that the user can verify your approach and work. Disclosure in progress updates alone is not enough. You MUST repeat any such disclosures in the final answer.

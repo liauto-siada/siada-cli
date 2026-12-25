@@ -201,6 +201,7 @@ export const App: React.FC<AppProps> = ({ config, initialPrompt, onExit }) => {
     subAgentMessages,
   } = useACP(config);
   const managed = useManagedAgents(client, sessionId);
+  const reportSubagentPanel = useCallback((open: boolean) => client?.reportPanelToggle('subagents', open), [client]);
   const [agentNotices, setAgentNotices] = useState<Map<string, string | null>>(new Map());
   const noticeKey = `${sessionId}:${managed.focusedId ?? 'root'}`;
   const agentNotice = agentNotices.get(noticeKey) ?? null;
@@ -214,12 +215,18 @@ export const App: React.FC<AppProps> = ({ config, initialPrompt, onExit }) => {
     cacheAgent?.rootId === sessionId ? cacheAgent?.cacheUsage : null);
   const messages = managed.focusedId
     ? currentAgent ? managedAgentMessages(currentAgent) : [] : rootMessages;
+  const nativeLiveMessages = currentAgent && currentAgent.entries.some(entry => entry.fromOlderPage)
+    ? managedAgentMessages(currentAgent, false) : undefined;
   const loading = managed.focusedId
     ? managed.connection?.status === 'connected' && currentAgent?.status === 'running' : rootLoading;
   const bannerInfo = currentAgent && rootBannerInfo
     ? { ...rootBannerInfo, agent: currentAgent.title, model: currentAgent.model ?? rootBannerInfo.model }
     : rootBannerInfo;
-  const sendMessage = useCallback(async (text: string, imagePaths?: string[], options?: { queueId?: string }) => {
+  const sendMessage = useCallback(async (
+    text: string,
+    imagePaths?: string[],
+    options?: { queueId?: string; sessionRefs?: import('../types/index.js').SessionRefHint[] },
+  ) => {
     // The host handles workspace queries and session navigation. Keep the
     // current agent selected until the backend confirms a new session ID.
     if (!managed.focusedId || /^\/(?:diff|resume)(?:\s|$)/.test(text.trim())) {
@@ -243,6 +250,16 @@ export const App: React.FC<AppProps> = ({ config, initialPrompt, onExit }) => {
     setAgentNotice(null);
     managed.retry().catch(error => setAgentNotice(String(error)));
   }, [managed.retry, setAgentNotice]);
+  const loadOlderAgentHistory = useCallback(async (forNativeReplay = false) => {
+    setAgentNotice(null);
+    try {
+      await managed.loadOlder(forNativeReplay);
+      return true;
+    } catch (error) {
+      setAgentNotice(String(error));
+      return false;
+    }
+  }, [managed.loadOlder, setAgentNotice]);
 
   // Backend pushed a one-shot notice (goal set / verification pass-fail) on
   // this context/goalState update — surface it as the transient flash.
@@ -253,31 +270,6 @@ export const App: React.FC<AppProps> = ({ config, initialPrompt, onExit }) => {
       setGoalNotice(null);
     }
   }, [goalState?.notice, goalState?.goal]);
-
-  // Result identity survives reconnects. Check the current messages rather
-  // than a process-local seen set, since restoring history replaces them.
-  useEffect(() => {
-    const results = [...(goalState?.results ?? []), ...(goalState?.result ? [goalState.result] : [])];
-    const existing = new Set(messages.filter(message => message.metadata?.subtype === 'goal_result')
-      .map(message => message.id));
-    for (const r of results) {
-      const identity = r.id ?? JSON.stringify({ createdAt: goalState?.goal?.createdAt, result: r });
-      const id = `goal_result_${identity}`;
-      if (existing.has(id)) continue;
-      existing.add(id);
-      addMessage({
-        id,
-        type: 'system',
-        content: '',
-        timestamp: r.timestamp ?? new Date().toISOString(),
-        author: 'System',
-        metadata: {
-          subtype: 'goal_result',
-          goalResult: r,
-        },
-      });
-    }
-  }, [goalState, messages, addMessage]);
 
   // /btw: called when backend sends ui/showSideQuestion — update matching pending item
   const appendSideQuestion = useCallback(
@@ -337,8 +329,13 @@ export const App: React.FC<AppProps> = ({ config, initialPrompt, onExit }) => {
     appendSideQuestion,
   });
 
-  const stableSendMessage = useCallback((message: string, imagePaths?: string[]) => {
-    if (managed.focusedId) { void sendMessage(message, imagePaths); return; }
+  const stableSendMessage = useCallback((
+    message: string,
+    imagePaths?: string[],
+    sessionRefs?: import('../types/index.js').SessionRefHint[],
+  ) => {
+    const sendOptions = sessionRefs?.length ? { sessionRefs } : undefined;
+    if (managed.focusedId) { void sendMessage(message, imagePaths, sendOptions); return; }
     const trimmed = message.trim();
     if (/^\/effort(?:\s|$)/.test(trimmed)) {
       sendMessage(message);
@@ -355,23 +352,23 @@ export const App: React.FC<AppProps> = ({ config, initialPrompt, onExit }) => {
         return;
       }
       appendPendingSideQuestion(question);
-      setTimeout(() => sendMessage(message, imagePaths), 0);
+      setTimeout(() => sendMessage(message, imagePaths, sendOptions), 0);
       return;
     }
 
     if (slashCommandService.isImmediateCommand(message)) {
-      sendMessage(message, imagePaths);
+      sendMessage(message, imagePaths, sendOptions);
       return;
     }
 
     // When agent is busy: enqueue in UI store first (to get the id), then send
     // to backend with the same queue_id so the backend can echo a consumed notification.
     if (loading) {
-      const item = promptQueueStore.enqueue(message, imagePaths);
-      sendMessage(message, imagePaths, { queueId: item.id });
+      const item = promptQueueStore.enqueue(message, imagePaths, sessionRefs);
+      sendMessage(message, imagePaths, { queueId: item.id, ...(sessionRefs?.length ? { sessionRefs } : {}) });
       return;
     }
-    sendMessage(message, imagePaths);
+    sendMessage(message, imagePaths, sendOptions);
   }, [sendMessage, appendPendingSideQuestion, showSideQuestionUsage, loading, managed.focusedId]);
 
 
@@ -615,7 +612,8 @@ export const App: React.FC<AppProps> = ({ config, initialPrompt, onExit }) => {
   }, [dockedDiffView, diffFocused, closeDiffView, toggleDiffFile, toggleAllDiffFiles,
     selectDiffCommit, showWorkingTree]);
   const diffModalActive = Boolean(diffView) && (!diffDocked || diffFocused);
-  const modalActive = Boolean(agentPickerActive || pluginManagerData || modelSelectorData || effortSelectorData ||
+  const [conversationSearchActive, setConversationSearchActive] = useState(false);
+  const modalActive = Boolean(conversationSearchActive || agentPickerActive || pluginManagerData || modelSelectorData || effortSelectorData ||
     themeSelectorData || diffModalActive || taskSelectorTasks !== null || showSessionBrowser || sideQuestionPanelVisible ||
     loginState?.phase === 'selecting' || loginState?.phase === 'waiting');
 
@@ -908,12 +906,16 @@ export const App: React.FC<AppProps> = ({ config, initialPrompt, onExit }) => {
               onSelectManagedAgent={managed.select}
               onRefreshManagedAgents={managed.refresh}
               onRetryManagedAgent={retryManagedAgent}
+              onLoadOlderAgentHistory={loadOlderAgentHistory}
+              nativeLiveMessages={nativeLiveMessages}
               agentNotice={agentNotice}
               onManagedPickerChange={setAgentPickerActive}
+              onConversationSearchChange={setConversationSearchActive}
               demoPresentation
               fullStatusBar
               bannerInHistory
               demoOverlayHeight={paneHeight}
+              demoOverlaySelectable={viewState !== 'diff'}
               diffPaneWidth={diffDockWidth || undefined}
               diffPane={dockedDiffView ? renderDiffPane : undefined}
               onToggleDiff={toggleDiffView}
@@ -935,8 +937,10 @@ export const App: React.FC<AppProps> = ({ config, initialPrompt, onExit }) => {
               loading={loading}
               activeStep={activeStep}
               isReady={connectionStatus.ready}
+              submissionPending={bannerInfo?.startupPending && !startupComplete}
               tokenUsage={currentAgent ? null : tokenUsage}
               onSendMessage={stableSendMessage}
+              onSubagentPanelToggle={reportSubagentPanel}
               onAddMessage={stableAddMessage}
               onUpdateMessage={stableUpdateMessage}
               onStopExecution={stableStopExecution}

@@ -1,0 +1,33 @@
+{
+  "name": "siada-ui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "A local interaction prototype with optional small-model journal processing for Siada Proactive Agent v3.",
+  "scripts": {
+    "build:journal-preload": "esbuild ../siada_app/journal-preload.cjs --bundle --minify --platform=browser --format=cjs --external:electron --outfile=../siada_app/journal-preload.bundle.cjs",
+    "build:zip-reader": "esbuild dev/zip-reader.js --bundle --minify --format=esm --platform=browser --legal-comments=inline --outfile=public/assets/zip-reader.js",
+    "start": "node dev/server.mjs",
+    "build:markdown": "esbuild dev/markdown-parser.js --bundle --format=esm --platform=browser --legal-comments=inline --outfile=public/assets/markdown-parser.js",
+    "build:topic-editor": "esbuild dev/topic-editor.js --bundle --minify --format=esm --platform=browser --legal-comments=inline --outfile=public/assets/topic-editor.js",
+    "build:capture-editor": "esbuild dev/capture-editor.js --bundle --minify --format=esm --platform=browser --legal-comments=inline --outfile=public/assets/capture-editor.js",
+    "check": "node --check public/app.js && node --check public/capture-markdown.js && node --check public/interactive-pages.js && node --check public/production-client.js && node --check public/reviews-client.js && node --check public/review-calendar.js && node --check public/goals-client.js && node --check public/data.js && node --check public/state.js && node --check public/conversation.js && node --check public/journal-dialogue.js && node --check public/journal-client.js && node --check dev/journal-service.mjs && node --check public/reviews.js && node --check public/data-source.js && node --check public/source-config.js && node --check public/text.js && node --check public/review-prose.js && node --check public/legacy-content.js && node --check dev/server.mjs",
+    "test": "node --test tests/*.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {
+    "@zip.js/zip.js": "^2.25.1",
+    "easymde": "2.21.0",
+    "esbuild": "0.27.0",
+    "marked": "17.0.1",
+    "prosemirror-commands": "1.7.2",
+    "prosemirror-history": "1.5.2",
+    "prosemirror-keymap": "1.2.3",
+    "prosemirror-markdown": "1.14.0",
+    "prosemirror-schema-list": "1.6.1",
+    "prosemirror-state": "1.4.4",
+    "prosemirror-view": "1.44.0"
+  }
+}

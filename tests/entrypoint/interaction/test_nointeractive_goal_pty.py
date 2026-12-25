@@ -37,7 +37,6 @@ def test_goal_start_and_pause_are_visible_before_first_turn_finishes(tmp_path):
         from siada.support.slash_commands import SlashCommands
 
         assert sys.stdin.isatty() and sys.stdout.isatty()
-        siadahub._ensure_litellm_ready = lambda: None
         siadahub._ensure_agents_ready = lambda: None
         io = SimpleNamespace(
             print=print, print_info=print, print_error=print, print_warning=print,

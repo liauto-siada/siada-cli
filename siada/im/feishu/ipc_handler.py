@@ -69,19 +69,20 @@ class IpcMessageHandler:
         because the routing table may change between enqueue and drain
         (e.g. user does /clear or /resume).
         """
+        queue_size = len(self._pending_messages) + 1
+        result = {"sent": True, "status": "queued", "queue_size": queue_size}
         self._pending_messages.append({
             "content": content,
             "content_type": content_type,
             "source_session_id": source_session_id,
             "header_title": header_title,
+            "result": result,
         })
-
-        queue_size = len(self._pending_messages)
         logger.info(
             "IPC message enqueued (queue_size=%d, source=%s)",
             queue_size, source_session_id,
         )
-        return {"sent": True, "status": "queued", "queue_size": queue_size}
+        return result
 
     async def drain_pending(
         self,
@@ -99,14 +100,19 @@ class IpcMessageHandler:
 
         logger.info("Draining %d pending IPC message(s)", len(messages))
         for idx, msg_info in enumerate(messages):
+            sent = False
             try:
-                await self._deliver_single_message(
+                sent = await self._deliver_single_message(
                     idx, len(messages), msg_info, routing=routing,
                 )
             except Exception as e:
                 logger.error(
                     "Failed to drain IPC message [%d]: %s", idx + 1, e, exc_info=True,
                 )
+            result = msg_info["result"]
+            result.update(sent=sent, status="sent" if sent else "failed", queue_size=0)
+            if not sent:
+                result["reason"] = "Lark did not confirm delivery"
 
     # ── Resolution helpers (called at drain time) ─────────────────────
 
@@ -158,7 +164,7 @@ class IpcMessageHandler:
     async def _deliver_single_message(
         self, idx: int, total: int, msg_info: dict,
         *, routing: Optional["RoutingTable"] = None,
-    ) -> None:
+    ) -> bool:
         """Deliver a single IPC message with drain-time target resolution.
 
         Resolves the delivery target (chat_id, open_id) and builds the card
@@ -214,15 +220,17 @@ class IpcMessageHandler:
                 card_json=card_json, header_title=header_title,
                 is_open_id=is_open_id,
             )
-            await self._write_to_session_history(
-                target_id, content, source_session_id,
-                message_id=msg_id, is_open_id=is_open_id,
-            )
-            return
+            if not msg_id:
+                return False
+            if current_session_id:
+                await self._write_to_session_history(
+                    current_session_id, content, source_session_id, message_id=msg_id,
+                )
+            return True
 
         # Fallback: email notification when no target was resolved
         logger.info("No target resolved at drain time, falling back to email notification")
-        await self._send_notification_by_email(
+        return await self._send_notification_by_email(
             content, content_type, source_session_id,
             current_session_id=current_session_id,
             header_title=header_title,
@@ -308,7 +316,7 @@ class IpcMessageHandler:
         current_session_id: str = "",
         *,
         header_title: str | None = None,
-    ) -> None:
+    ) -> bool:
         """Send IPC notification to configured email via Lark API.
 
         When source_session_id is provided, sends as a Feishu card with:
@@ -321,7 +329,7 @@ class IpcMessageHandler:
             logger.warning(
                 "No target or notify_email configured, IPC message not delivered",
             )
-            return
+            return False
 
         try:
             card_json = None
@@ -341,27 +349,16 @@ class IpcMessageHandler:
                 logger.info("IPC notification sent via email to %s (msg_id=%s)", email, msg_id)
             else:
                 logger.warning("Failed to send IPC notification via email to %s", email)
+            return bool(msg_id)
         except Exception as e:
             logger.error("Error sending IPC notification by email: %s", e)
+            return False
 
     async def _write_to_session_history(
-        self, target_id: str, content: str, source_session_id: str | None,
-        *, message_id: str | None = None, is_open_id: bool = False,
+        self, session_id: str, content: str, source_session_id: str | None,
+        *, message_id: str,
     ) -> None:
-        """Write an IPC message into the current active session's history.
-
-        Args:
-            target_id: A chat_id or open_id used to resolve the session via routing.
-            is_open_id: Whether target_id is an open_id (vs chat_id).
-        """
-        if is_open_id:
-            session_id = self._get_routed_session_id("", open_id=target_id)
-        else:
-            session_id = self._get_routed_session_id(target_id)
-        if not session_id:
-            logger.debug("No session routed for target_id=%s, skipping history write", target_id)
-            return
-
+        """Write a delivered IPC message to the session named on the card."""
         session = self._get_session(session_id)
         if session is None or session.openai_session is None:
             logger.debug("No cached session for session_id=%s, skipping history write", session_id)

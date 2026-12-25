@@ -10,12 +10,16 @@ Ownership is tracked via `active_owner` field in session metadata.json:
 - None/missing: session is idle, can be claimed by either side
 """
 
+import asyncio
 import json
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from typing import Optional
 
+import psutil
 from filelock import FileLock
 from siada.foundation.logging import logger
 from siada.services.session_storage import recover_transaction, session_storage_lock
@@ -26,6 +30,7 @@ class SessionOwner(str, Enum):
     """Who currently owns/controls the session."""
     LARK = "lark"
     CLI = "cli"
+    DESKTOP = "desktop"
 
 
 class OwnershipError(Exception):
@@ -107,6 +112,69 @@ class SessionOwnershipManager:
             metadata = cls._read_metadata(metadata_path)
             metadata[cls.FIELD_SESSION_SOURCE] = source.value
             cls._write_metadata(metadata_path, metadata)
+
+    @classmethod
+    def _update_turn_activity(cls, session_dir: Path, update: Callable[[dict], bool]) -> None:
+        """Publish sidebar activity without changing the history timestamps."""
+        try:
+            if not session_dir.is_dir():
+                return
+            with cls._get_lock(session_dir):
+                recover_transaction(session_dir)
+                path = cls._get_metadata_path(session_dir)
+                metadata = cls._read_metadata(path)
+                if metadata and update(metadata):
+                    cls._write_metadata(path, metadata)
+        except Exception:
+            logger.warning("Could not record activity for session %s", session_dir.name, exc_info=True)
+
+    @classmethod
+    def record_desktop_prompt(cls, session_dir: Path) -> None:
+        def record(metadata):
+            metadata["last_prompt"] = {"at": datetime.now().astimezone().isoformat()}
+            return True
+
+        cls._update_turn_activity(session_dir, record)
+
+    @classmethod
+    @contextmanager
+    def track_cli_turn(cls, session_dir: Path | None, turn_id: str) -> Iterator[dict[str, str]]:
+        """Expose a terminal turn to other processes for the duration of execution."""
+        activity = {"status": "completed"}
+        if session_dir is None:
+            yield activity
+            return
+
+        def start(metadata):
+            process = psutil.Process()
+            metadata.setdefault(cls.FIELD_SESSION_SOURCE, SessionOwner.CLI.value)
+            metadata["last_prompt"] = {
+                "at": datetime.now().astimezone().isoformat(),
+                "id": turn_id,
+                "status": "running",
+                "pid": process.pid,
+                "process_started_at": process.create_time(),
+            }
+            return True
+
+        def finish(metadata):
+            record = metadata.get("last_prompt") or {}
+            if record.get("id") != turn_id:
+                return False
+            metadata["last_prompt"] = {"at": record["at"], "status": activity["status"]}
+            return True
+
+        cls._update_turn_activity(session_dir, start)
+        try:
+            yield activity
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            activity["status"] = "cancelled"
+            raise
+        except Exception:
+            activity["status"] = "failed"
+            raise
+        finally:
+            cls._update_turn_activity(session_dir, finish)
 
     @classmethod
     def acquire_ownership(

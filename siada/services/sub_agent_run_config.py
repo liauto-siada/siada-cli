@@ -30,20 +30,28 @@ class SubAgentRunConfig(RunConfig):
     model_run_config: ModelRunConfig = field(kw_only=True, repr=False, compare=False)
 
 
+def _read_sub_agent_config():
+    from siada.config.config_loader import load_conf
+
+    return load_conf().sub_agent_config.llm_config
+
+
+def make_sub_agent_model_config(model_name: str, provider: str | None) -> ModelRunConfig:
+    return ModelRunConfig.for_provider(model_name, resolve_provider_by_model(model_name, provider))
+
+
 def resolve_sub_agent_llm_config(context: CodeAgentContext):
     """Resolve the effective LLM config for sub-agents launched from ``context``.
 
     Priority:
-      1. conf.yaml ``sub_agent.llm_config.model`` (when set and different from
-         the parent's model)
+      1. Explicit overrides in conf.yaml ``sub_agent.llm_config``
       2. The parent agent's effective LLM config: for a sub-agent parent this
          is the model that parent actually runs on (``subagent_llm_config``,
          e.g. a named-agent ``model`` override), so a recursive grandchild
          inherits its direct parent's model; for the main agent it is the
          session's llm_config (original behaviour)
 
-    A model-only override inherits the parent's provider so it keeps using the
-    same gateway. An explicitly configured sub-agent provider takes precedence.
+    Model overrides use the parent's provider and its connection configuration.
 
     Extracted from ``build_sub_agent_run_config`` so other call sites that must
     know the sub-agent's model *before* the run starts (e.g. adapting forked
@@ -58,32 +66,42 @@ def resolve_sub_agent_llm_config(context: CodeAgentContext):
     else:
         parent_llm = context.session.siada_config.llm_config
 
-    llm_config = parent_llm
     try:
-        from siada.config.config_loader import load_conf
-        conf = load_conf()
-        sub_llm = conf.sub_agent_config.llm_config
-        if sub_llm and sub_llm.model and sub_llm.model != parent_llm.model_name:
-            mrc = ModelRunConfig(sub_llm.model)
-            mrc.provider = resolve_provider_by_model(
-                sub_llm.model, sub_llm.provider or parent_llm.provider
-            )
-            llm_config = mrc
+        sub = _read_sub_agent_config()
+        if not sub:
+            return parent_llm
+        model_name = sub.model or parent_llm.model_name
+        provider = resolve_provider_by_model(model_name, parent_llm.provider)
+        config = parent_llm
+        if model_name != parent_llm.model_name or provider != parent_llm.provider:
+            config = make_sub_agent_model_config(model_name, provider)
+        thinking = sub.enable_thinking if sub.enable_thinking is not None else sub.thinking
+        if sub.reasoning_effort or thinking is not None or sub.parallel_tool_calls is not None:
+            config = copy.copy(config)
+            if sub.reasoning_effort:
+                config = _with_reasoning_effort(config, sub.reasoning_effort)
+            if thinking is not None:
+                config.enable_thinking = thinking
+                if not thinking:
+                    config.thinking_tokens = None
+            if sub.parallel_tool_calls is not None:
+                config.parallel_tool_calls = sub.parallel_tool_calls
+        return config
     except Exception as e:
         logger.warning("[resolve_sub_agent_llm_config] failed to read sub_agent conf: %s", e)
 
-    return llm_config
+    return parent_llm
 
 
 def adapt_fork_tools_for_effective_model(tools: list | None, model_name: str | None) -> list | None:
-    """Adapt an inherited (forked) tool list to the effective sub-agent model.
+    """Adapt inherited clock and file tools to the effective sub-agent model.
 
     Forked sub-agents inherit the parent's tool list verbatim so the request
     prefix stays cache-aligned.  When the sub-agent runs on a different model
     that does not speak the native Responses apply_patch protocol (anything
     outside GPT-5-or-newer / Astra), the inherited ``ApplyPatchTool`` fails
     ChatCompletions tool conversion outright ("Hosted tools are not supported
-    with the ChatCompletions API").  In that case -- and only then -- replace
+    with the ChatCompletions API").  In that case replace
     it with the regular ``edit`` function tool so the sub-agent keeps a working
     file-editing surface.
 
@@ -96,8 +114,17 @@ def adapt_fork_tools_for_effective_model(tools: list | None, model_name: str | N
 
     try:
         from siada.agent_hub.coder.prompt.selection.model_features import (
+            is_gpt63_or_newer_model,
             uses_native_patch_file_tools,
         )
+        from siada.tools.coder.clock import curr_time
+
+        has_clock = any(getattr(tool, "qualified_name", None) == curr_time.qualified_name for tool in tools)
+        if is_gpt63_or_newer_model(model_name):
+            if not has_clock:
+                tools = [*tools, curr_time]
+        elif has_clock:
+            tools = [tool for tool in tools if getattr(tool, "qualified_name", None) != curr_time.qualified_name]
 
         if uses_native_patch_file_tools(model_name):
             return tools
@@ -140,10 +167,8 @@ def adapt_fork_tools_for_effective_model(tools: list | None, model_name: str | N
 def _model_override_llm_config(model_name: str, base_llm_config):
     """Build the effective LLM config for a definition-specified model.
 
-    The provider always follows ``base_llm_config`` — the provider this spawn
-    would use anyway (conf.yaml ``sub_agent.llm_config.provider`` when set, the
-    parent's provider otherwise) — so switching the model never switches the
-    gateway.
+    The provider follows ``base_llm_config`` so switching the model keeps the
+    same gateway.
 
     Returns None when *model_name* is not in the model catalog: the override is
     then ignored by the caller, so the run keeps the configured sub-agent model

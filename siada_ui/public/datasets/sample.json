@@ -1,0 +1,729 @@
+{
+  "schemaVersion": 1,
+  "datasetId": "siada-personal-space",
+  "revision": 5,
+  "clock": { "anchorDate": "2026-10-21" },
+  "workspace": {
+    "version": 5,
+    "entries": [
+      {
+        "id": "e-scope", "occurredAt": "2026-10-21T10:42:00", "recordedAt": "2026-10-21T10:43:00",
+        "content": "把作品集做得太完整，反而一直没发出去。今天想先做一个可以分享的首页，放三个作品就够了。",
+        "kind": "灵感", "category": "创作", "goalId": "g-portfolio", "source": "本人记录",
+        "derived": { "summary": "先让一个小版本被看见", "tags": ["作品集", "缩小范围"] }
+      },
+      {
+        "id": "e-reading-today", "occurredAt": "2026-10-21T08:55:00", "recordedAt": "2026-10-21T08:56:00",
+        "content": "读完一本书好像不该是目标。我真正想要的是，每周有一个能用来解释问题、或做出判断的观点。",
+        "kind": "灵感", "category": "成长", "goalId": "g-reading", "source": "本人记录",
+        "derived": { "summary": "从读了多少，转向形成自己的判断", "tags": ["阅读与思考"] }
+      },
+      {
+        "id": "e-walk-today", "occurredAt": "2026-10-21T12:35:00", "recordedAt": "2026-10-21T12:36:00",
+        "content": "午饭后出去走了二十分钟，下午坐下来时脑子明显清楚了。给自己一点空隙，好像也能让工作更顺。",
+        "kind": "进展", "category": "生活", "goalId": "g-energy", "source": "本人记录",
+        "derived": { "summary": "一次小小的停顿，让下午更有精力", "tags": ["能量与生活", "散步"] }
+      },
+      {
+        "id": "e-portfolio-decision", "occurredAt": "2026-10-20T19:40:00", "recordedAt": "2026-10-20T19:41:00",
+        "content": "作品集第一版就保留三个部分：我是谁、做过的三个作品、怎么联系我。其他内容先留到下一版。",
+        "kind": "决定", "category": "创作", "goalId": "g-portfolio", "source": "本人记录",
+        "derived": { "summary": "明确了第一版的边界", "tags": ["作品集", "第一版"] }
+      },
+      {
+        "id": "e-portfolio-proof", "occurredAt": "2026-10-20T16:20:00", "recordedAt": "2026-10-20T16:21:00",
+        "content": "把原来六个页面的想法缩成了一个首页，已经画出内容草图。范围一小，终于有了想动手的感觉。",
+        "kind": "进展", "category": "创作", "goalId": "g-portfolio", "source": "本人记录",
+        "derived": { "summary": "从六个页面，收敛到一个首页", "tags": ["作品集", "缩小范围"] }
+      },
+      {
+        "id": "e-walk-yesterday", "occurredAt": "2026-10-20T18:15:00", "recordedAt": "2026-10-20T18:16:00",
+        "content": "今天及时收工，去公园走了一圈。没有带着“还得做点什么”的负担，回来反而想到了首页可以怎么排。",
+        "kind": "随记", "category": "生活", "goalId": "g-energy", "source": "本人记录",
+        "derived": { "summary": "生活里的留白，也给想法留了空间", "tags": ["能量与生活"] }
+      },
+      {
+        "id": "e-portfolio-origin", "occurredAt": "2026-10-15T22:10:00", "recordedAt": "2026-10-15T22:11:00",
+        "content": "很想有一个自己的作品集。不是为了证明做了多少，而是想把真正喜欢的东西放在一起，发给别人时也会开心。",
+        "kind": "灵感", "category": "创作", "goalId": "g-portfolio", "source": "本人记录",
+        "derived": { "summary": "一个愿意主动分享的个人作品集", "tags": ["作品集"] }
+      },
+      {
+        "id": "e-portfolio-selection", "occurredAt": "2026-10-17T20:30:00", "recordedAt": "2026-10-17T20:31:00",
+        "content": "挑出了最能代表我的三个项目：一个小工具、一次视觉探索、一篇关于创作过程的文章。这三个就很像我。",
+        "kind": "进展", "category": "创作", "goalId": "g-portfolio", "source": "本人记录",
+        "derived": { "summary": "找到了作品集最想表达的内容", "tags": ["作品集"] }
+      },
+      {
+        "id": "e-reading-origin", "occurredAt": "2026-10-14T21:05:00", "recordedAt": "2026-10-14T21:06:00",
+        "content": "最近收藏了不少书，但真正消化的很少。想慢慢建立自己的阅读节奏，让输入变成有用的思考。",
+        "kind": "灵感", "category": "成长", "goalId": "g-reading", "source": "本人记录",
+        "derived": { "summary": "让阅读进入自己的思考过程", "tags": ["阅读与思考"] }
+      },
+      {
+        "id": "e-reading-block", "occurredAt": "2026-10-18T22:00:00", "recordedAt": "2026-10-18T22:01:00",
+        "content": "又在纠结先读哪一本了。列了书单之后反而更难开始，也许“每天读完一章”给自己的压力太大。",
+        "kind": "随记", "category": "成长", "goalId": "g-reading", "source": "本人记录",
+        "derived": { "summary": "开始之前，卡在了选书和阅读量上", "tags": ["阅读与思考", "卡住的事"] }
+      },
+      {
+        "id": "e-outdoor-one", "occurredAt": "2026-10-16T14:20:00", "recordedAt": "2026-10-16T14:21:00",
+        "content": "周末想去山里走走，不一定要很远。找个能当天来回的地方，离开屏幕半天应该就很好。",
+        "kind": "灵感", "category": "生活", "goalId": null, "source": "本人记录",
+        "derived": { "summary": "给周末安排一次轻量的户外时间", "tags": ["户外", "能量与生活"] }
+      },
+      {
+        "id": "e-outdoor-two", "occurredAt": "2026-10-18T13:10:00", "recordedAt": "2026-10-18T13:11:00",
+        "content": "朋友发来的步道照片真好看。等这个忙碌阶段过去，想约一次不赶路的徒步。",
+        "kind": "随记", "category": "生活", "goalId": null, "source": "本人记录",
+        "derived": { "summary": "想要一次不赶路的徒步", "tags": ["户外"] }
+      },
+      {
+        "id": "e-outdoor-three", "occurredAt": "2026-10-20T09:25:00", "recordedAt": "2026-10-20T09:26:00",
+        "content": "发现“忙完再出去”一直没有发生。也许应该反过来，先给周末留半天，再安排其他事。",
+        "kind": "决定", "category": "生活", "goalId": null, "source": "本人记录",
+        "derived": { "summary": "先把休息放进生活的安排里", "tags": ["户外", "留白"] }
+      },
+      {
+        "id": "e-energy-origin", "occurredAt": "2026-10-12T20:10:00", "recordedAt": "2026-10-12T20:11:00",
+        "content": "想找回那种一天结束时还有一点精力的状态。先从每天出门走一会儿、晚上早点放下电脑开始。",
+        "kind": "灵感", "category": "生活", "goalId": "g-energy", "source": "本人记录",
+        "derived": { "summary": "用小习惯找回有精力的日常", "tags": ["能量与生活"] }
+      },
+      {
+        "id": "e-energy-proof", "occurredAt": "2026-10-17T18:40:00", "recordedAt": "2026-10-17T18:41:00",
+        "content": "这周试了三次在傍晚出去走十五分钟，比要求自己每天跑五公里容易坚持得多。",
+        "kind": "进展", "category": "生活", "goalId": "g-energy", "source": "本人记录",
+        "derived": { "summary": "找到了一个容易坚持的小习惯", "tags": ["能量与生活", "缩小范围"] }
+      },
+      {
+        "id": "e-conversation", "occurredAt": "2026-10-19T21:15:00", "recordedAt": "2026-10-19T21:16:00",
+        "content": "和朋友聊创作的那一个小时很有意思。以后想把这种好对话留下来，也许可以做一个很轻的小播客。",
+        "kind": "灵感", "category": "创作", "goalId": "g-conversation", "source": "本人记录",
+        "derived": { "summary": "把一段好对话留下来", "tags": ["还没成形", "对话"] }
+      },
+      {
+        "id": "e-share-proof", "occurredAt": "2026-10-13T17:00:00", "recordedAt": "2026-10-13T17:01:00",
+        "content": "终于把那次分享的材料整理完了，发给了同事。有人说那张流程图很清楚，原来先把一个点讲好就够了。",
+        "kind": "进展", "category": "工作", "goalId": "g-share", "source": "本人记录",
+        "derived": { "summary": "完成并分享了一份清晰的材料", "tags": ["分享", "缩小范围"] }
+      },
+      {
+        "id": "e-share-origin", "occurredAt": "2026-10-11T11:20:00", "recordedAt": "2026-10-11T11:21:00",
+        "content": "想把最近的小工具做一次简短分享，不用面面俱到，讲清楚它解决了什么问题就好。",
+        "kind": "灵感", "category": "工作", "goalId": "g-share", "source": "本人记录",
+        "derived": { "summary": "用一次小分享留下工作经验", "tags": ["分享"] }
+      },
+      {
+        "id": "e-gathering-origin", "occurredAt": "2026-10-15T19:30:00", "recordedAt": "2026-10-15T19:31:00",
+        "content": "一直想把喜欢做东西的朋友约在一起，不用办成很正式的活动。八到十个人，每人带一个最近在做的小东西，一起聊一晚，就很好。",
+        "kind": "灵感", "category": "创作", "goalId": "g-gathering", "source": "本人记录",
+        "derived": { "summary": "让喜欢做东西的人，坐在一起聊一晚", "tags": ["分享会"] }
+      },
+      {
+        "id": "e-gathering-plan", "occurredAt": "2026-10-18T19:30:00", "recordedAt": "2026-10-18T19:31:00",
+        "content": "这次分享会就邀请十位朋友，每人分享五分钟，留一小时自由聊天。准备工作拆成十件小事，一件一件做好，不用同时完成。",
+        "kind": "决定", "category": "创作", "goalId": "g-gathering", "source": "本人记录",
+        "derived": { "summary": "把一场小分享会，拆成十件准备工作", "tags": ["分享会"] }
+      },
+      {
+        "id": "e-gathering-intro", "occurredAt": "2026-10-19T19:30:00", "recordedAt": "2026-10-19T19:31:00",
+        "content": "写好了分享会的介绍：“带一个还没完成的小作品，来交换一点灵感。”读起来很轻，也符合我想要的氛围。",
+        "kind": "进展", "category": "创作", "goalId": "g-gathering", "source": "本人记录",
+        "derived": { "summary": "写好了一句话介绍，确定了活动的气质", "tags": ["分享会"] }
+      },
+      {
+        "id": "e-gathering-place", "occurredAt": "2026-10-20T19:30:00", "recordedAt": "2026-10-20T19:31:00",
+        "content": "已经确认了一间有长桌的小空间，活动时间定在周末晚上。能坐十个人，有投影，大家也不用赶着离开。",
+        "kind": "进展", "category": "创作", "goalId": "g-gathering", "source": "本人记录",
+        "derived": { "summary": "场地和时间已经确认", "tags": ["分享会"] }
+      },
+      {
+        "id": "e-listening-before", "occurredAt": "2026-09-29T20:10:00", "recordedAt": "2026-09-29T20:11:00",
+        "content": "朋友说最近很累，我马上给了几个解决办法。聊完才觉得，他可能只是想把难处说出来，而我急着把话题变成一个待解决的问题。",
+        "kind": "随记", "category": "生活", "goalId": null, "source": "本人记录",
+        "derived": { "summary": "急着给建议，也许错过了对方真正想说的话", "tags": ["沟通与关系"] }
+      },
+      {
+        "id": "e-listening-middle", "occurredAt": "2026-10-15T19:10:00", "recordedAt": "2026-10-15T19:11:00",
+        "content": "又遇到朋友说起烦心事。这次我问他想一起想办法，还是只想说一说。他说“听我说就好”。原来先确认对方想要什么，真的会让对话不一样。",
+        "kind": "随记", "category": "生活", "goalId": null, "source": "本人记录",
+        "derived": { "summary": "先问对方需要怎样的回应", "tags": ["沟通与关系"] }
+      },
+      {
+        "id": "e-listening-today", "occurredAt": "2026-10-21T09:10:00", "recordedAt": "2026-10-21T09:11:00",
+        "content": "今天和朋友聊到一个分歧，我忍住了立刻解释自己的冲动，先问“你最担心的是什么”。听完发现，我们担心的其实不是同一件事。分歧还在，但这次我更明白他了。",
+        "kind": "随记", "category": "生活", "goalId": null, "source": "本人记录", "important": true,
+        "whyImportant": "这次我没有急着说服别人。对话没有立刻达成一致，但我确实听懂了一点。",
+        "derived": { "summary": "先理解担心，再回应分歧", "tags": ["沟通与关系"] }
+      },
+      {
+        "id": "e-boundary-before", "occurredAt": "2026-10-03T21:10:00", "recordedAt": "2026-10-03T21:11:00",
+        "content": "本来很累，还是答应了周末的聚会。怕拒绝显得不够重视朋友，结果那天一直在勉强自己，回来更疲惫了。",
+        "kind": "随记", "category": "生活", "goalId": null, "source": "本人记录",
+        "derived": { "summary": "答应邀请时，忽略了自己的状态", "tags": ["生活的边界"] }
+      },
+      {
+        "id": "e-boundary-today", "occurredAt": "2026-10-21T10:10:00", "recordedAt": "2026-10-21T10:11:00",
+        "content": "今天谢绝了一个临时邀约，直接说这周有点累，想留时间休息。朋友回了“好，下次约”。原来这次诚实说出自己的状态，并没有让关系变糟。",
+        "kind": "随记", "category": "生活", "goalId": null, "source": "本人记录", "important": true,
+        "whyImportant": "我想记住这次实际发生的回应，下次不用只凭担心做决定。",
+        "derived": { "summary": "一次诚实的拒绝，给自己留下了休息的空间", "tags": ["生活的边界"] }
+      },
+      {
+        "id": "e-judgment-before", "occurredAt": "2026-10-08T22:10:00", "recordedAt": "2026-10-08T22:11:00",
+        "content": "今天的讨论没有讲清楚，回来一直觉得自己不擅长表达。可仔细想想，我其实没有提前整理要说的重点。一次没做好，好像被我直接解释成了能力不行。",
+        "kind": "随记", "category": "成长", "goalId": null, "source": "本人记录",
+        "derived": { "summary": "把一次失误，扩大成了对自己的判断", "tags": ["理解与判断"] }
+      },
+      {
+        "id": "e-judgment-today", "occurredAt": "2026-10-21T11:10:00", "recordedAt": "2026-10-21T11:11:00",
+        "content": "回看上次没讲清楚的讨论，我开始把“这次准备不够”和“我不擅长表达”分开。前者可以补准备、再试一次；后者像是提前把路封住。现在还没证明自己能讲好，但至少知道下一次可以改什么。",
+        "kind": "随记", "category": "成长", "goalId": null, "source": "本人记录", "important": true,
+        "whyImportant": "这个区分让我从责备自己，回到了一个能调整的具体原因。",
+        "derived": { "summary": "把一次失误，和对自己的评价分开", "tags": ["理解与判断"] }
+      },
+      {
+        "id": "e-idea-before", "occurredAt": "2026-10-10T18:10:00", "recordedAt": "2026-10-10T18:11:00",
+        "content": "和朋友聊天时常会冒出很好的问题，聊完就忘了。比起整理一份完整的聊天纪要，也许我更想留下那些让人突然换个角度的问题。",
+        "kind": "随记", "category": "创作", "goalId": null, "source": "本人记录",
+        "derived": { "summary": "想留下好对话里，让人换个角度的问题", "tags": ["交换好问题"] }
+      },
+      {
+        "id": "e-idea-today", "occurredAt": "2026-10-21T12:10:00", "recordedAt": "2026-10-21T12:11:00",
+        "content": "今天想到一个小玩法：聚会时每人带一个最近想不明白的问题，写在小卡片上交换。先不用做成产品，看看别人会不会愿意接着聊。这个想法还没有试过。",
+        "kind": "灵感", "category": "创作", "goalId": null, "source": "本人记录",
+        "derived": { "summary": "一张问题卡，也许能让好对话继续发生", "tags": ["交换好问题"] }
+      },
+      {
+        "id": "e-rest-before", "occurredAt": "2026-09-27T20:10:00", "recordedAt": "2026-09-27T20:11:00",
+        "content": "休息时总觉得应该做点有产出的事，连散步都会想着顺便听完一集播客。一天结束后，事情做了不少，但脑子还是没有真正停下来。",
+        "kind": "随记", "category": "生活", "goalId": null, "source": "本人记录",
+        "derived": { "summary": "休息也被排成了另一张清单", "tags": ["能量与生活"] }
+      },
+      {
+        "id": "e-question-today", "occurredAt": "2026-10-21T14:10:00", "recordedAt": "2026-10-21T14:11:00",
+        "content": "另一次讨论里，我试着先听对方说完，却一直惦记着自己要怎么回应，听得有点僵硬。先听确实是个方向，但我还不知道怎样才能既理解对方，也自然表达自己的意见。",
+        "kind": "随记", "category": "成长", "goalId": null, "source": "本人记录",
+        "derived": { "summary": "怎样先听，也能自然地表达自己？", "tags": ["沟通与关系"] }
+      },
+      {
+        "id": "e-family-today", "occurredAt": "2026-10-21T07:40:00", "recordedAt": "2026-10-21T07:41:00",
+        "content": "今天和父母慢慢吃了一顿早饭。爸爸讲起小时候上学的路，妈妈一直笑。我没有想着拍照或安排接下来做什么，只觉得能这样坐在一起就很好。想记住桌上热着的粥、他们说话的声音，还有那种不用赶时间的感觉。",
+        "kind": "随记", "category": "生活", "goalId": null, "source": "本人记录",
+        "derived": { "summary": "一顿不用赶时间的早饭", "tags": ["家人与相处"] }
+      }
+    ],
+    "goals": [
+      {
+        "id": "g-portfolio", "title": "做一个愿意分享的作品集", "why": "把真正喜欢的东西放在一起，发给别人时也会开心。",
+        "category": "创作", "status": "active", "createdAt": "2026-10-15T12:00:00",
+        "sourceIds": ["e-portfolio-origin", "e-portfolio-selection", "e-portfolio-decision"], "blocker": ""
+      },
+      {
+        "id": "g-reading", "title": "把阅读变成自己的判断", "why": "希望输入能变成有用的思考，而不只是越来越长的书单。",
+        "category": "学习", "status": "active", "createdAt": "2026-10-14T12:00:00",
+        "sourceIds": ["e-reading-origin", "e-reading-block", "e-reading-today"],
+        "blocker": "一直在纠结先读哪一本，还没找到一个足够具体的起点。"
+      },
+      {
+        "id": "g-energy", "title": "找回有精力的日常", "why": "一天结束时，仍有一点属于自己的精力。",
+        "category": "健康", "status": "active", "createdAt": "2026-10-12T12:00:00",
+        "sourceIds": ["e-energy-origin", "e-energy-proof", "e-walk-today"], "blocker": ""
+      },
+      {
+        "id": "g-conversation", "title": "把一段好对话留下来", "why": "也许可以做一个很轻的小播客，留下和朋友那些有意思的讨论。",
+        "category": "播客", "status": "idea", "createdAt": "2026-10-19T12:00:00",
+        "sourceIds": ["e-conversation"], "blocker": ""
+      },
+      {
+        "id": "g-share", "title": "完成一次清晰的小分享", "why": "把最近的工作经验整理成别人也能用的东西。",
+        "category": "工作", "status": "completed", "createdAt": "2026-10-11T12:00:00",
+        "sourceIds": ["e-share-origin", "e-share-proof"], "blocker": ""
+      },
+      {
+        "id": "g-gathering", "title": "办一场小而有趣的分享会", "why": "让十位喜欢做东西的朋友坐在一起，交换作品、想法和一点新的可能。",
+        "category": "社群", "status": "active", "createdAt": "2026-10-15T12:00:00",
+        "sourceIds": ["e-gathering-origin", "e-gathering-plan"], "blocker": ""
+      }
+    ],
+    "actions": [
+      {
+        "id": "a-portfolio-layout", "goalId": "g-portfolio", "title": "整理一页作品集的内容结构",
+        "description": "把已有的三个作品放进一个清楚的首页结构里。今天只需要一个能看懂的草稿。",
+        "focus": { "title": "让第一版作品集，先被看见。", "description": "方向已经足够清楚了。今天先留下一个能分享的小版本，剩下的慢慢补齐。" },
+        "hours": 1, "scheduledAt": "2026-10-21",
+        "sourceIds": ["e-scope", "e-portfolio-decision", "e-portfolio-proof"], "status": "todo",
+        "plan": ["用一句话写下你想让别人记住的自己。", "为三个作品各写一句：做了什么，为什么喜欢它。", "排成「关于我 → 三个作品 → 联系方式」的首页草稿。"]
+      },
+      {
+        "id": "a-portfolio-assets", "goalId": "g-portfolio", "title": "给三个作品各选一张封面",
+        "description": "每个作品只选一张最能说明它的图，不需要把所有截图都放进去。",
+        "hours": 0.5, "scheduledAt": "2026-10-21", "sourceIds": ["e-portfolio-selection"], "status": "todo",
+        "plan": ["打开已经选好的三个作品。", "各选一张最能表达它的图片。", "把图片和一句介绍放在一起。"]
+      },
+      {
+        "id": "a-portfolio-feedback", "goalId": "g-portfolio", "title": "请两位朋友看看第一版",
+        "description": "问一个具体的问题：看完这个首页，你觉得我是一个什么样的人？",
+        "hours": 0.5, "scheduledAt": "2026-10-24", "sourceIds": ["e-portfolio-origin"], "status": "todo",
+        "plan": ["选两位愿意给真实反馈的朋友。", "分享首页，并只问一个具体问题。", "记下最有用的一条反馈。"]
+      },
+      {
+        "id": "a-reading-question", "goalId": "g-reading", "title": "选一本书，读完第一章",
+        "description": "这是你之前给自己定的起点。也可以先调整成一个更容易开始的动作。",
+        "hours": 1, "scheduledAt": "2026-10-22", "sourceIds": ["e-reading-origin", "e-reading-block"], "status": "todo",
+        "plan": ["从书单里选择一本书。", "留半小时阅读第一章。", "记下一句与你有关的内容。"]
+      },
+      {
+        "id": "a-energy-walk", "goalId": "g-energy", "title": "给傍晚留二十分钟，出门走走",
+        "description": "不用追求步数，走一条你喜欢的路就好。",
+        "hours": 0.5, "scheduledAt": "2026-10-21", "sourceIds": ["e-energy-proof", "e-walk-yesterday"], "status": "todo",
+        "plan": ["把电脑放下，穿上舒服的鞋。", "走一条不用赶路的路线。", "回来后，用一句话记下身体和心情的变化。"]
+      },
+      {
+        "id": "a-energy-pause", "goalId": "g-energy", "title": "午饭后，给自己一个小停顿",
+        "description": "试着在下午开始前出门走一会儿。",
+        "hours": 0.5, "scheduledAt": "2026-10-21", "sourceIds": ["e-energy-origin"], "status": "done",
+        "plan": ["出门走一会儿。", "留意回来后的状态。"], "completedAt": "2026-10-21T12:35:00", "evidenceId": "e-walk-today"
+      },
+      {
+        "id": "a-portfolio-direction", "goalId": "g-portfolio", "title": "选出三个最想分享的作品", "description": "找到能代表自己的内容。",
+        "hours": 1, "scheduledAt": "2026-10-17", "sourceIds": ["e-portfolio-origin"], "status": "done",
+        "plan": ["挑出最喜欢的三个作品。"], "completedAt": "2026-10-17T20:30:00", "evidenceId": "e-portfolio-selection"
+      },
+      {
+        "id": "a-portfolio-scope", "goalId": "g-portfolio", "title": "确定第一版只做一个首页", "description": "把范围缩小到可以开始。",
+        "hours": 0.5, "scheduledAt": "2026-10-20", "sourceIds": ["e-portfolio-origin"], "status": "done",
+        "plan": ["画出首页的内容草图。"], "completedAt": "2026-10-20T16:20:00", "evidenceId": "e-portfolio-proof"
+      },
+      {
+        "id": "a-energy-habit", "goalId": "g-energy", "title": "试一次容易坚持的小习惯", "description": "找到一个适合当前生活的小动作。",
+        "hours": 0.5, "scheduledAt": "2026-10-17", "sourceIds": ["e-energy-origin"], "status": "done",
+        "plan": ["傍晚出门十五分钟。"], "completedAt": "2026-10-17T18:40:00", "evidenceId": "e-energy-proof"
+      },
+      {
+        "id": "a-share-finish", "goalId": "g-share", "title": "把分享材料发出去", "description": "完成一次小分享。",
+        "hours": 0.5, "scheduledAt": "2026-10-13", "sourceIds": ["e-share-origin"], "status": "done",
+        "plan": ["把材料分享给同事。"], "completedAt": "2026-10-13T17:00:00", "evidenceId": "e-share-proof"
+      },
+      {
+        "id": "a-gathering-intro", "goalId": "g-gathering", "title": "写好分享会的一句话介绍",
+        "description": "用一句话说清楚为什么想约大家来，以及这次活动想要的氛围。",
+        "hours": 0.5, "scheduledAt": "2026-10-19", "sourceIds": ["e-gathering-plan", "e-gathering-origin"], "status": "done",
+        "plan": ["回看这次分享会想要的氛围。", "用一句话说清楚为什么想约大家来，以及这次活动想要的氛围。", "留下一个具体结果，作为这一步的进展证据。"],
+        "completedAt": "2026-10-19T19:30:00", "evidenceId": "e-gathering-intro"
+      },
+      {
+        "id": "a-gathering-place", "goalId": "g-gathering", "title": "确认一个舒服的场地和时间",
+        "description": "找一个能坐十个人、有投影、不用赶着离开的空间。",
+        "hours": 1, "scheduledAt": "2026-10-20", "sourceIds": ["e-gathering-plan", "e-gathering-origin"], "status": "done",
+        "plan": ["回看这次分享会想要的氛围。", "找一个能坐十个人、有投影、不用赶着离开的空间。", "留下一个具体结果，作为这一步的进展证据。"],
+        "completedAt": "2026-10-20T19:30:00", "evidenceId": "e-gathering-place"
+      },
+      {
+        "id": "a-gathering-guests", "goalId": "g-gathering", "title": "列出第一批想邀请的十位朋友",
+        "description": "先想到那些愿意带着一个小作品来聊天的人，留下邀请名单。",
+        "hours": 0.5, "scheduledAt": "2026-10-22", "sourceIds": ["e-gathering-plan", "e-gathering-origin"], "status": "todo",
+        "plan": ["回看这次分享会想要的氛围。", "先想到那些愿意带着一个小作品来聊天的人，留下邀请名单。", "留下一个具体结果，作为这一步的进展证据。"]
+      },
+      {
+        "id": "a-gathering-invite", "goalId": "g-gathering", "title": "发出邀请，收集参加意愿",
+        "description": "把活动介绍、时间和地点发给名单上的朋友，记下谁有兴趣参加。",
+        "hours": 0.5, "scheduledAt": "2026-10-23", "sourceIds": ["e-gathering-plan", "e-gathering-origin"], "status": "todo",
+        "plan": ["回看这次分享会想要的氛围。", "把活动介绍、时间和地点发给名单上的朋友，记下谁有兴趣参加。", "留下一个具体结果，作为这一步的进展证据。"]
+      },
+      {
+        "id": "a-gathering-prompts", "goalId": "g-gathering", "title": "给报名的朋友准备三个轻量的分享提示",
+        "description": "准备三个问题：在做什么、遇到了什么、希望得到怎样的反馈。",
+        "hours": 0.5, "scheduledAt": "2026-10-24", "sourceIds": ["e-gathering-plan", "e-gathering-origin"], "status": "todo",
+        "plan": ["回看这次分享会想要的氛围。", "准备三个问题：在做什么、遇到了什么、希望得到怎样的反馈。", "留下一个具体结果，作为这一步的进展证据。"]
+      },
+      {
+        "id": "a-gathering-agenda", "goalId": "g-gathering", "title": "整理一份不用赶时间的活动流程",
+        "description": "把开场、每人五分钟的分享和自由聊天排好，给交流留一点余量。",
+        "hours": 1, "scheduledAt": "2026-10-24", "sourceIds": ["e-gathering-plan", "e-gathering-origin"], "status": "todo",
+        "plan": ["回看这次分享会想要的氛围。", "把开场、每人五分钟的分享和自由聊天排好，给交流留一点余量。", "留下一个具体结果，作为这一步的进展证据。"]
+      },
+      {
+        "id": "a-gathering-equipment", "goalId": "g-gathering", "title": "准备投影、音箱和备用连接线",
+        "description": "列好设备清单，确认不同电脑连接投影时需要的转接头。",
+        "hours": 0.5, "scheduledAt": "2026-10-25", "sourceIds": ["e-gathering-plan", "e-gathering-origin"], "status": "todo",
+        "plan": ["回看这次分享会想要的氛围。", "列好设备清单，确认不同电脑连接投影时需要的转接头。", "留下一个具体结果，作为这一步的进展证据。"]
+      },
+      {
+        "id": "a-gathering-food", "goalId": "g-gathering", "title": "安排饮品和简单的小食",
+        "description": "按照预计人数准备饮品和易分享的小食，照顾可能的饮食偏好。",
+        "hours": 0.5, "scheduledAt": "2026-10-25", "sourceIds": ["e-gathering-plan", "e-gathering-origin"], "status": "todo",
+        "plan": ["回看这次分享会想要的氛围。", "按照预计人数准备饮品和易分享的小食，照顾可能的饮食偏好。", "留下一个具体结果，作为这一步的进展证据。"]
+      },
+      {
+        "id": "a-gathering-card", "goalId": "g-gathering", "title": "做一张有地点、时间和到达方式的活动卡片",
+        "description": "把地址、时间、交通和需要带的小作品放在一张清楚的卡片上。",
+        "hours": 1, "scheduledAt": "2026-10-26", "sourceIds": ["e-gathering-plan", "e-gathering-origin"], "status": "todo",
+        "plan": ["回看这次分享会想要的氛围。", "把地址、时间、交通和需要带的小作品放在一张清楚的卡片上。", "留下一个具体结果，作为这一步的进展证据。"]
+      },
+      {
+        "id": "a-gathering-reminder", "goalId": "g-gathering", "title": "活动前一天确认人数，发一条温柔的提醒",
+        "description": "确认最终人数，发出活动卡片，也告诉大家未完成的作品同样欢迎。",
+        "hours": 0.5, "scheduledAt": "2026-10-27", "sourceIds": ["e-gathering-plan", "e-gathering-origin"], "status": "todo",
+        "plan": ["回看这次分享会想要的氛围。", "确认最终人数，发出活动卡片，也告诉大家未完成的作品同样欢迎。", "留下一个具体结果，作为这一步的进展证据。"]
+      }
+    ],
+    "reviewCards": [
+      {
+        "id": "r-listening", "revision": 1, "anchorId": "e-listening-today", "topic": "沟通与关系", "category": "生活", "kind": "新的尝试", "priority": 100,
+        "versions": {
+          "daily": {
+            "schemaVersion": 1, "title": "一次分歧里，你先听懂了对方的担心。",
+            "summary": "和朋友意见不同时，你先问了“你最担心的是什么”。分歧没有消失，但你发现彼此在担心不同的事。",
+            "sourceIds": ["e-listening-before", "e-listening-middle", "e-listening-today"],
+            "blocks": [
+              { "id": "meaning", "type": "text", "heading": "为什么值得关注", "text": "这次对话多了一步理解，也给自己的回应找到了更准确的起点。它是一次具体尝试，是否能在其他情境中奏效，还可以继续观察。", "sourceIds": ["e-listening-today"] },
+              { "id": "response", "type": "comparison", "heading": "这次回应有什么不同", "beforeLabel": "之前", "before": "听到朋友的困扰时，曾急着给出解决办法。", "beforeSourceIds": ["e-listening-before"], "afterLabel": "这次", "after": "遇到分歧，先问对方担心什么，再考虑怎样回应。", "afterSourceIds": ["e-listening-today"] },
+              { "id": "observation", "type": "text", "heading": "可以带走", "text": "下次出现分歧时，可以先弄清楚双方各自在意什么。", "sourceIds": ["e-listening-middle", "e-listening-today"] }
+            ]
+          },
+          "weekly": {
+            "schemaVersion": 1, "title": "你开始尝试，让理解走在回应前面。",
+            "summary": "从询问朋友需要建议还是倾听，到这次先问分歧背后的担心，你正在试不同的回应方式。",
+            "sourceIds": ["e-listening-before", "e-listening-middle", "e-listening-today"],
+            "blocks": [
+              { "id": "meaning", "type": "text", "heading": "值得继续的尝试", "text": "值得继续的是“先确认对方需要什么”。这次仍有分歧，效果需要在更多情境中观察。" },
+              { "id": "response", "type": "comparison", "heading": "谈话的起点变了", "beforeLabel": "较早的回应", "before": "把谈话迅速带到解决问题。", "beforeSourceIds": ["e-listening-before"], "afterLabel": "最近的尝试", "after": "开始把倾听、理解和给建议分开。", "afterSourceIds": ["e-listening-middle", "e-listening-today"] },
+              { "id": "observation", "type": "text", "heading": "下次可以留意", "text": "继续试着先问、再回应，留意什么时候有效，什么时候不自然。" }
+            ]
+          },
+          "monthly": {
+            "schemaVersion": 1, "title": "对话的起点，开始从“我怎么回答”移向“对方想说什么”。",
+            "summary": "几周前，你发现立即给建议可能错过对方的需要。后来问过“想要建议还是倾听”，今天又尝试先理解分歧。",
+            "sourceIds": ["e-listening-before", "e-listening-middle", "e-listening-today"],
+            "blocks": [
+              { "id": "moments", "type": "timeline", "heading": "几次对话，留下的不同发现", "items": [
+                { "label": "较早的一次", "text": "给出解决办法后，发现可能错过了对方真正想说的话。", "sourceIds": ["e-listening-before"] },
+                { "label": "后来", "text": "先问想要建议还是倾听，朋友明确说只想被听见。", "sourceIds": ["e-listening-middle"] },
+                { "label": "这次", "text": "先问分歧背后的担心，发现双方担心的并不是同一件事。", "sourceIds": ["e-listening-today"] }
+              ] },
+              { "id": "meaning", "type": "text", "heading": "正在形成的变化", "text": "回应之前，你更愿意确认对方的需要。这些是多次经历里的线索，还没有成为稳定习惯。" },
+              { "id": "observation", "type": "text", "heading": "继续观察", "text": "把“先理解”继续用在真实对话里，也为表达自己的观点留出空间。" }
+            ]
+          }
+        }
+      },
+      {
+        "id": "r-judgment", "revision": 1, "anchorId": "e-judgment-today", "topic": "理解与判断", "category": "成长", "kind": "认识的变化", "priority": 97,
+        "versions": {
+          "daily": {
+            "schemaVersion": 1, "title": "你把“这次没做好”，和“我做不好”分开了。",
+            "summary": "回看一次没有讲清楚的讨论，你找到了“准备不够”这个具体原因，而不是只用“不擅长表达”评价自己。",
+            "sourceIds": ["e-judgment-before", "e-judgment-today"],
+            "blocks": [
+              { "id": "distinction", "type": "comparison", "heading": "同一件事，两种解释", "beforeLabel": "当时的判断", "before": "一次没讲清楚，就觉得自己不擅长表达。", "beforeSourceIds": ["e-judgment-before"], "afterLabel": "这次回看", "after": "先检查这次的准备和做法，再判断下一次能改什么。", "afterSourceIds": ["e-judgment-today"] },
+              { "id": "meaning", "type": "text", "heading": "问题变得可以调整", "text": "你还没有验证下次的结果，但已经知道可以改哪里。一次失误不必马上成为对自己的长期结论。" }
+            ]
+          },
+          "weekly": {
+            "schemaVersion": 1, "title": "面对一次失误，你找到了能调整的原因。",
+            "summary": "你重新解释了之前的表达失误：这次缺少准备，不等于已经证明自己不擅长表达。",
+            "sourceIds": ["e-judgment-before", "e-judgment-today"],
+            "blocks": [
+              { "id": "distinction", "type": "list", "heading": "现在能分开的几件事", "items": ["当次没有讲清楚的结果。", "可以补充的准备和表达重点。", "仍需通过下一次尝试判断的能力。"] },
+              { "id": "meaning", "type": "text", "heading": "下一次验证什么", "text": "这个认识把注意力从自我评价带回了具体做法。看看提前整理重点后，结果是否不同。" }
+            ]
+          },
+          "monthly": {
+            "schemaVersion": 1, "title": "评价自己时，你开始为“还能再试一次”留出空间。",
+            "summary": "两周前，你把没讲清楚解释成能力不足；这次回看，你分出了当次准备和对自身能力的判断。",
+            "sourceIds": ["e-judgment-before", "e-judgment-today"],
+            "blocks": [
+              { "id": "distinction", "type": "comparison", "heading": "评价自己时，多留了一步", "beforeLabel": "之前", "before": "坏结果容易成为对自己的长期结论。", "beforeSourceIds": ["e-judgment-before"], "afterLabel": "现在", "after": "开始检查情境与做法，保留重新尝试的可能。", "afterSourceIds": ["e-judgment-today"] },
+              { "id": "meaning", "type": "text", "heading": "变化的边界", "text": "这是一次有依据的认知变化，还不能说明表达能力已经提升。接下来可以留意调整做法之后，判断是否也会改变。" }
+            ]
+          }
+        }
+      },
+      {
+        "id": "r-scope", "revision": 1, "anchorId": "e-scope", "topic": "作品集", "category": "创作", "kind": "重要的进展", "priority": 90,
+        "versions": {
+          "daily": {
+            "schemaVersion": 1, "title": "作品集第一版，有了足够清楚的边界。",
+            "summary": "你决定先做一个首页，只放三个作品，把其他内容留到下一版。",
+            "sourceIds": ["e-portfolio-origin", "e-portfolio-proof", "e-portfolio-decision", "e-scope"],
+            "blocks": [
+              { "id": "scope", "type": "list", "heading": "第一版保留什么", "items": ["我是谁。", "最能代表自己的三个作品。", "别人怎样联系我。"], "sourceIds": ["e-portfolio-decision"] },
+              { "id": "result", "type": "text", "heading": "现在已经有的结果", "text": "首页内容草图已经画出。现在可以更具体地判断做到哪里就能分享。", "sourceIds": ["e-portfolio-proof", "e-scope"] }
+            ]
+          },
+          "weekly": {
+            "schemaVersion": 1, "title": "一个模糊的作品集愿望，变成了可以验证的小版本。",
+            "summary": "你挑出了三个作品，画了首页草图，并确认第一版的内容边界。",
+            "sourceIds": ["e-portfolio-origin", "e-portfolio-selection", "e-portfolio-proof", "e-portfolio-decision", "e-scope"],
+            "blocks": [
+              { "id": "results", "type": "list", "heading": "这一周留下了什么", "items": ["三个想分享的项目已经选出。", "六页的设想收敛成一个首页草图。", "第一版的内容范围已经确定。"] },
+              { "id": "feedback", "type": "text", "heading": "还需要真实反馈", "text": "完整作品集尚未完成。先看这个版本能否表达自己，再用别人看过后的反馈决定是否补充内容。" }
+            ]
+          },
+          "monthly": {
+            "schemaVersion": 1, "title": "你正在用可见的反馈，替代对完整版本的等待。",
+            "summary": "作品集从一个愿望，走到了选作品、画首页草图和确定第一版范围。",
+            "sourceIds": ["e-portfolio-origin", "e-portfolio-selection", "e-portfolio-proof", "e-portfolio-decision", "e-scope"],
+            "blocks": [
+              { "id": "process", "type": "timeline", "heading": "一个想法怎样慢慢成形", "items": [
+                { "label": "留下愿望", "text": "想把真正喜欢的作品放在一起，愿意主动分享。", "sourceIds": ["e-portfolio-origin"] },
+                { "label": "找到内容", "text": "挑出一个小工具、一次视觉探索和一篇文章。", "sourceIds": ["e-portfolio-selection"] },
+                { "label": "缩小第一版", "text": "画出首页草图，明确三个部分的边界。", "sourceIds": ["e-portfolio-proof", "e-portfolio-decision", "e-scope"] }
+              ] },
+              { "id": "feedback", "type": "text", "heading": "离验证更近了一步", "text": "这个方向已有可见成果。能否被别人看懂，还需要分享后验证。" }
+            ]
+          }
+        }
+      },
+      {
+        "id": "r-family", "revision": 1, "anchorId": "e-family-today", "topic": "家人与相处", "category": "生活", "kind": "想记住的一刻", "priority": 89,
+        "versions": {
+          "daily": {
+            "schemaVersion": 1, "title": "一顿不用赶时间的早饭，就已经很好。",
+            "summary": "和父母一起吃早饭，听爸爸讲小时候上学的路，看妈妈笑。你想记住的是坐在一起的感觉。",
+            "sourceIds": ["e-family-today"],
+            "blocks": [
+              { "id": "words", "type": "quote", "heading": "你当时写下的感受", "text": "我没有想着拍照或安排接下来做什么，只觉得能这样坐在一起就很好。", "sourceId": "e-family-today" },
+              { "id": "details", "type": "list", "heading": "想记住的细节", "items": ["桌上还热着的粥。", "他们说话的声音。", "不用赶时间的感觉。"] }
+            ]
+          },
+          "weekly": {
+            "schemaVersion": 1, "title": "这一周，有一刻只是坐在一起。",
+            "summary": "和父母慢慢吃早饭，没有忙着拍照或安排下一件事。这一刻的价值就是相处本身。",
+            "sourceIds": ["e-family-today"],
+            "blocks": [
+              { "id": "words", "type": "quote", "heading": "值得留下的原话", "text": "想记住桌上热着的粥、他们说话的声音，还有那种不用赶时间的感觉。", "sourceId": "e-family-today" }
+            ]
+          },
+          "monthly": {
+            "schemaVersion": 1, "title": "这个月想留下的，也有家人说话的声音。",
+            "summary": "一顿慢慢吃的早饭，爸爸的旧故事，妈妈的笑。这些细节不需要成为成果，也值得在回顾里保留。",
+            "sourceIds": ["e-family-today"],
+            "blocks": []
+          }
+        }
+      },
+      {
+        "id": "r-idea", "revision": 1, "anchorId": "e-idea-today", "topic": "交换好问题", "category": "创作", "kind": "值得继续的灵感", "priority": 88,
+        "versions": {
+          "daily": {
+            "schemaVersion": 1, "title": "一个好问题，可能成为朋友之间的新玩法。",
+            "summary": "你想到让朋友把最近想不明白的问题写在小卡片上，聚会时交换。",
+            "sourceIds": ["e-idea-before", "e-idea-today"],
+            "blocks": [
+              { "id": "possibility", "type": "text", "heading": "吸引人的可能性", "text": "不用整理完整纪要，一张小卡片也许就能让别人接着聊，让好问题在朋友之间继续发生。" },
+              { "id": "unknown", "type": "list", "heading": "还没有答案的问题", "items": ["朋友是否愿意带来自己的问题？", "交换之后，会不会真的接着聊？", "这个想法尚未验证，先不用做成产品。"] }
+            ]
+          },
+          "weekly": {
+            "schemaVersion": 1, "title": "“留下好对话”，长出了一个可以小试的形式。",
+            "summary": "之前你想记住让人换个角度的问题，这次把它具体化成了聚会时交换问题卡。",
+            "sourceIds": ["e-idea-before", "e-idea-today"],
+            "blocks": [
+              { "id": "possibility", "type": "text", "heading": "形式开始清楚", "text": "创意的进展是有了别人可以参与的办法，还没有使用结果。" },
+              { "id": "unknown", "type": "list", "heading": "可以先试的一个小玩法", "ordered": true, "items": ["带一个自己的问题去聊天。", "邀请朋友交换一个问题。", "留意对方愿不愿意继续交流。"] }
+            ]
+          },
+          "monthly": {
+            "schemaVersion": 1, "title": "你在寻找，让好对话继续发生的轻量方式。",
+            "summary": "从不想忘掉好问题，到想到交换问题卡，这个想法跨过了两次记录，有了具体形态。",
+            "sourceIds": ["e-idea-before", "e-idea-today"],
+            "blocks": [
+              { "id": "possibility", "type": "text", "heading": "值得继续的方向", "text": "值得继续的是让别人参与的可能性。先观察问题卡是否带来了好对话，再决定是否继续投入。" },
+              { "id": "unknown", "type": "text", "heading": "尚未验证", "text": "目前没有朋友实际使用后的反馈，它还无需成为一个长期目标。" }
+            ]
+          }
+        }
+      },
+      {
+        "id": "r-boundary", "revision": 1, "anchorId": "e-boundary-today", "topic": "生活的边界", "category": "生活", "kind": "生活里的变化", "priority": 85,
+        "versions": {
+          "daily": {
+            "schemaVersion": 1, "title": "你诚实说出了想休息，也保留了和朋友的连接。",
+            "summary": "今天你谢绝了临时邀约，说自己有点累。朋友回应“好，下次约”。",
+            "sourceIds": ["e-boundary-before", "e-boundary-today"],
+            "blocks": [
+              { "id": "reply", "type": "quote", "heading": "这次实际收到的回应", "text": "好，下次约", "sourceId": "e-boundary-today", "attribution": "朋友的回复，来自你的记录" },
+              { "id": "difference", "type": "comparison", "heading": "担心与实际发生的事", "beforeLabel": "之前担心", "before": "拒绝会显得不重视朋友，即使很累也答应。", "beforeSourceIds": ["e-boundary-before"], "afterLabel": "这次发生", "after": "说明了自己的状态，朋友接受了这次拒绝。", "afterSourceIds": ["e-boundary-today"] }
+            ]
+          },
+          "weekly": {
+            "schemaVersion": 1, "title": "一次拒绝，让你看到了担心之外的可能。",
+            "summary": "你尝试直接说明疲惫，朋友接受了这次拒绝，并没有因此断开联系。",
+            "sourceIds": ["e-boundary-before", "e-boundary-today"],
+            "blocks": [
+              { "id": "difference", "type": "comparison", "heading": "这次选择的依据", "beforeLabel": "较早的选择", "before": "优先避免让别人失望，忽略了自己的疲惫。", "beforeSourceIds": ["e-boundary-before"], "afterLabel": "这次的选择", "after": "把自己的状态也放进决定。", "afterSourceIds": ["e-boundary-today"] },
+              { "id": "scope", "type": "text", "heading": "这条反馈的边界", "text": "这个反馈可以帮助下一次选择，但还不能推广到所有关系或邀请。" }
+            ]
+          },
+          "monthly": {
+            "schemaVersion": 1, "title": "安排生活时，你开始把自己的状态也算进去。",
+            "summary": "之前勉强参加聚会后更累；这次你说出了疲惫，选择休息，并收到朋友的理解。",
+            "sourceIds": ["e-boundary-before", "e-boundary-today"],
+            "blocks": [
+              { "id": "difference", "type": "table", "heading": "两次选择，放在一起看", "columns": ["当时怎样选", "发生了什么"], "rows": [["疲惫时仍答应邀请", "勉强参加后更累"], ["说明疲惫，选择休息", "朋友回应下次再约"]] },
+              { "id": "scope", "type": "text", "heading": "继续照顾关系，也照顾自己", "text": "这两次选择提供了具体对照。接下来可以观察哪些安排真的让自己恢复。" }
+            ]
+          }
+        }
+      },
+      {
+        "id": "r-reading", "revision": 1, "anchorId": "e-reading-today", "topic": "阅读与思考", "category": "成长", "kind": "认识的变化", "priority": 83,
+        "versions": {
+          "daily": {
+            "schemaVersion": 1, "title": "你重新明确了阅读想带来的价值。",
+            "summary": "你写下，真正想要的是能解释问题、帮助判断的观点。",
+            "sourceIds": ["e-reading-origin", "e-reading-block", "e-reading-today"],
+            "blocks": [
+              { "id": "purpose", "type": "quote", "heading": "你给自己的新标准", "text": "我真正想要的是，每周有一个能用来解释问题、或做出判断的观点。", "sourceId": "e-reading-today" },
+              { "id": "question", "type": "text", "heading": "选材料时，可以带着的问题", "text": "这段内容能否帮助自己弄明白一件具体的事？" }
+            ]
+          },
+          "weekly": {
+            "schemaVersion": 1, "title": "阅读的衡量方式，从完成数量移向形成判断。",
+            "summary": "书单和读完一章带来的压力，让你重新想清楚自己期待从阅读得到什么。",
+            "sourceIds": ["e-reading-origin", "e-reading-block", "e-reading-today"],
+            "blocks": [
+              { "id": "purpose", "type": "comparison", "heading": "想用什么衡量阅读", "beforeLabel": "原来的要求", "before": "先选好一本书，完成一章。", "beforeSourceIds": ["e-reading-block"], "afterLabel": "现在期待", "after": "看输入是否变成能解释问题的观点。", "afterSourceIds": ["e-reading-today"] },
+              { "id": "question", "type": "text", "heading": "仍需要检验", "text": "有了更贴近需要的标准，但还要通过一次实际阅读来检验。" }
+            ]
+          },
+          "monthly": {
+            "schemaVersion": 1, "title": "你更在意，输入能否进入自己的判断。",
+            "summary": "从想建立阅读节奏，到发现书单难以开始，再到提出“形成有用的观点”，阅读的目的逐渐清楚。",
+            "sourceIds": ["e-reading-origin", "e-reading-block", "e-reading-today"],
+            "blocks": [
+              { "id": "purpose", "type": "text", "heading": "学习方式的一条线索", "text": "你开始追问输入怎样帮助真实的思考。这个变化尚未证明新方法已经有效。" },
+              { "id": "question", "type": "text", "heading": "下一阶段值得判断", "text": "用一个具体问题检验阅读方式，再决定如何安排输入。" }
+            ]
+          }
+        }
+      },
+      {
+        "id": "r-rest", "revision": 1, "anchorId": "e-walk-today", "topic": "能量与生活", "category": "生活", "kind": "生活里的变化", "priority": 80,
+        "versions": {
+          "daily": {
+            "schemaVersion": 1, "title": "午后的一点空隙，让这一次的状态更清楚。",
+            "summary": "午饭后你出去走了二十分钟，回到桌前时感觉脑子更清楚。",
+            "sourceIds": ["e-rest-before", "e-energy-proof", "e-walk-yesterday", "e-walk-today"],
+            "blocks": [
+              { "id": "feeling", "type": "text", "heading": "这一次的感受", "text": "这次体验说明小停顿对当时有帮助，还不能证明每次都会如此。", "sourceIds": ["e-walk-today"] }
+            ]
+          },
+          "weekly": {
+            "schemaVersion": 1, "title": "休息开始有了自己的价值，不必每次都附带产出。",
+            "summary": "散步后，你既记录过更清楚的状态，也记下过自然冒出的首页想法。",
+            "sourceIds": ["e-rest-before", "e-energy-proof", "e-walk-yesterday", "e-walk-today"],
+            "blocks": [
+              { "id": "feelings", "type": "list", "heading": "几次体验留下的反馈", "items": ["轻量散步更容易开始和重复。", "及时收工后，想法自然冒了出来。", "午后的停顿，让这一次的状态更清楚。"] },
+              { "id": "feeling", "type": "text", "heading": "还可以继续摸索", "text": "几次体验让留一点空隙值得继续尝试，是否适合不同状态还可以再观察。" }
+            ]
+          },
+          "monthly": {
+            "schemaVersion": 1, "title": "你在摸索，一种更适合自己的恢复方式。",
+            "summary": "从休息也要有产出的压力，到尝试短散步、及时收工，你留下了几种不同的生活体验。",
+            "sourceIds": ["e-rest-before", "e-energy-proof", "e-walk-yesterday", "e-walk-today"],
+            "blocks": [
+              { "id": "feelings", "type": "table", "heading": "目前的恢复线索", "columns": ["做法", "自己记录的感受"], "rows": [["短散步", "更容易开始，午后脑子清楚"], ["及时收工", "少了负担，想法自然出现"], ["休息也安排产出", "脑子没有真正停下来"]] },
+              { "id": "feeling", "type": "text", "heading": "按真实状态调整", "text": "继续找愿意重复的恢复方式，不需要马上变成严格习惯，也不急着加更多要求。" }
+            ]
+          }
+        }
+      },
+      {
+        "id": "r-question", "revision": 1, "anchorId": "e-question-today", "topic": "沟通与关系", "category": "成长", "kind": "还没想明白", "priority": 70,
+        "versions": {
+          "daily": {
+            "schemaVersion": 1, "title": "先听，也怎样能自然地表达自己？",
+            "summary": "另一次讨论里，你试着先听，却一直惦记着自己的回答，感觉有点僵硬。",
+            "sourceIds": ["e-listening-today", "e-question-today"],
+            "blocks": [
+              { "id": "tension", "type": "text", "heading": "仍然卡住的地方", "text": "先听确实是个方向，但理解对方和表达自己怎样同时自然发生，还没有答案。" },
+              { "id": "words", "type": "quote", "heading": "把不顺利的感受也留下", "text": "我试着先听对方说完，却一直惦记着自己要怎么回应，听得有点僵硬。", "sourceId": "e-question-today" }
+            ]
+          },
+          "weekly": {
+            "schemaVersion": 1, "title": "新的回应方式，也出现了不自然的时候。",
+            "summary": "先理解对方带来过更清楚的对话，也有一次让你感觉僵硬。",
+            "sourceIds": ["e-listening-today", "e-question-today"],
+            "blocks": [
+              { "id": "tension", "type": "table", "heading": "两次体验，结果不一样", "columns": ["当时的尝试", "实际感受"], "rows": [["先问对方担心什么", "更清楚了彼此在意的事"], ["先听，但想着自己的回答", "感觉僵硬，不够自然"]] },
+              { "id": "unknown", "type": "text", "heading": "一个开放的问题", "text": "不自然来自怕打断、怕忘记自己的话，还是别的原因？现在还不能判断。" }
+            ]
+          },
+          "monthly": {
+            "schemaVersion": 1, "title": "倾听与表达之间，仍有一个值得继续探索的问题。",
+            "summary": "你留下了先理解对方的积极体验，也诚实记录了刻意倾听时的僵硬。",
+            "sourceIds": ["e-listening-today", "e-question-today"],
+            "blocks": [
+              { "id": "tension", "type": "text", "heading": "问题仍然开放", "text": "怎样在同一次对话里理解对方，也自然表达自己的观点？暂时无需把它归结为能力不足或方法无效。" }
+            ]
+          }
+        }
+      },
+      {
+        "id": "r-share", "revision": 1, "anchorId": "e-share-proof", "topic": "分享", "category": "工作", "kind": "重要的进展", "priority": 90,
+        "versions": {
+          "daily": {
+            "schemaVersion": 1, "title": "你的经验，第一次有了别人能用的反馈。",
+            "summary": "你整理完分享材料并发给同事，有人反馈那张流程图很清楚。",
+            "sourceIds": ["e-share-origin", "e-share-proof"],
+            "blocks": [
+              { "id": "result", "type": "list", "heading": "实际完成的事情", "items": ["分享材料已经整理并发出。", "同事看过后，对流程图给出了清楚的反馈。"] },
+              { "id": "reply", "type": "quote", "heading": "一条具体反馈", "text": "有人说那张流程图很清楚", "sourceId": "e-share-proof" }
+            ]
+          },
+          "weekly": {
+            "schemaVersion": 1, "title": "工作经验变成了一份能分享的材料。",
+            "summary": "你完成并发出了小分享，同事反馈其中的流程图很清楚。",
+            "sourceIds": ["e-share-origin", "e-share-proof"],
+            "blocks": [
+              { "id": "result", "type": "list", "heading": "留下的成果和反馈", "items": ["一份可以分享的材料。", "流程图收到别人看过后的回应。"] },
+              { "id": "use", "type": "text", "heading": "还可以了解什么", "text": "这条反馈可以帮助选择下次该保留或补充什么，还可以继续了解同事实际用到了哪些部分。" }
+            ]
+          },
+          "monthly": {
+            "schemaVersion": 1, "title": "你把一段工作经验，整理成了别人能理解的东西。",
+            "summary": "这个月，你完成一次小分享，把材料发给同事，流程图收到了“很清楚”的反馈。",
+            "sourceIds": ["e-share-origin", "e-share-proof"],
+            "blocks": [
+              { "id": "result", "type": "table", "heading": "落地的结果", "columns": ["已经发生", "仍想了解"], "rows": [["材料已发给同事", "谁会实际复用它"], ["流程图收到清楚的反馈", "哪些部分最能帮助别人"]] }
+            ]
+          }
+        }
+      }
+    ],
+    "reviewEdits": {},
+    "simulation": {
+      "topicRoutes": [
+        { "pattern": "作品集|首页|封面", "tag": "作品集", "category": "创作" },
+        { "pattern": "阅读|读书|书单|读完", "tag": "阅读与思考", "category": "成长" },
+        { "pattern": "散步|精力|走路|运动", "tag": "能量与生活", "category": "生活" },
+        { "pattern": "分歧|倾听|先听|先理解|对方.*担心", "tag": "沟通与关系", "category": "生活" },
+        { "pattern": "拒绝|谢绝|邀约|勉强|边界", "tag": "生活的边界", "category": "生活" },
+        { "pattern": "失误|自责|责备自己|评价自己|准备不够|改了看法", "tag": "理解与判断", "category": "成长" },
+        { "pattern": "问题卡|交换.*问题", "tag": "交换好问题", "category": "创作" }
+      ],
+      "artifacts": {
+        "g-portfolio": {
+          "title": "{title} · 首页草稿",
+          "body": "# 一个愿意分享的小小首页\n\n## 你好，这是我的创作空间。\n我喜欢把一个模糊的想法，做成能被看见、被使用的东西。\n\n## 三个我很喜欢的作品\n### 01 / 一个让日常轻一点的小工具\n- 它解决了什么：让一件重复的小事更容易完成。\n- 我喜欢它的原因：小而具体，真的有人愿意用。\n- 这里放一张你选好的作品封面。\n\n### 02 / 一次关于形式的视觉探索\n- 它探索了什么：用更少的元素，表达更清楚的感受。\n- 我喜欢它的原因：试着找到了属于自己的表达。\n- 这里放一张最能说明它的图。\n\n### 03 / 一篇关于创作过程的文章\n- 它记录了什么：一个想法从模糊到成形的过程。\n- 我喜欢它的原因：留下了选择、试错和真正学到的东西。\n- 这里放文章的标题或一小段摘录。\n\n## 想聊聊？\n在这里留下你希望使用的联系方式。\n\n## 第一版，做到这里就好。\n一个首页、三个作品、一种联系你的方式。先把它发给两位朋友，再慢慢迭代。"
+        },
+        "g-reading": {
+          "title": "带着一个问题开始 · 思考卡",
+          "body": "# 让阅读变成自己的判断\n\n## 最近真正想弄明白的问题\n为什么有些想法，缩小范围之后反而更容易开始？\n\n## 带着这个问题，先找一小段材料\n- 不必先选一本要读完的书。\n- 找一篇文章、一个章节，或回看自己的一次经历。\n- 留下一段真正与你的问题有关的内容。\n\n## 我现在的理解\n把第一步缩小，可以让反馈来得更快，也让开始的压力更小。\n\n## 怎样用一次\n选一个一直没有开始的小想法，把它的第一步缩成二十分钟左右能做完的动作。\n\n## 留给自己的下一句话\n在这里写下你读完之后的不同理解。"
+        },
+        "生活": {
+          "title": "给生活留一点空间 · 小计划",
+          "body": "# {title}\n\n## 先留一个小空隙\n把这段时间留给自己，选一个不用赶路、容易开始的方式。\n\n## 今天只做这些\n- 找一个合适的开始时间。\n- 把需要的东西提前放在眼前。\n- 只做这一个小动作，先不加更多目标。\n\n## 回来后，留下一句话\n身体或心情有什么变化？这个动作下次还愿意做吗？\n\n## 可以调整的地方\n在这里写下更适合你当前生活的安排。"
+        },
+        "default": {
+          "title": "{title} · 推进草稿",
+          "body": "# {title}\n\n## 这一步，想看见什么\n{description}\n\n## 一个小小的推进路径\n{plan}\n\n## 完成之后，留下的证据\n一份结果、一句反馈，或一个更清楚的决定。\n\n## 留给你调整的地方\n先把这里改成更贴合自己的具体内容。"
+        }
+      }
+    }
+  }
+}

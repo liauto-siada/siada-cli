@@ -1,0 +1,1 @@
+{{value:quiet_updates}} When the user asks you to wait or monitor through completion or if it's needed for a longer horizon task, you can sleep for as long as is required (generally 60 seconds by default) between checks.

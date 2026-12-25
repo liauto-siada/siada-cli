@@ -126,6 +126,24 @@ class TestBuildSubAgentRunConfigModelOverride:
 
 
 class TestSubAgentProviderInheritance:
+    def test_same_model_inherits_provider_and_can_override_reasoning(self, tmp_path):
+        parent = _llm_config("gpt-6-luna", provider="default")
+        context = _context(parent, tmp_path)
+        conf = SimpleNamespace(sub_agent_config=SubAgentConfig(llm_config=LLMConfig(
+            model=parent.model_name, provider="alternate", reasoning_effort="medium",
+            enable_thinking=False, parallel_tool_calls=False,
+        )))
+        with patch("siada.config.config_loader.load_conf", return_value=conf):
+            config = resolve_sub_agent_llm_config(context)
+
+        assert config.model_name == parent.model_name
+        assert config.provider == "default"
+        assert config.reasoning_effort == "medium"
+        assert config.enable_thinking is False
+        assert config.parallel_tool_calls is False
+        assert parent.provider == "default"
+        assert parent.parallel_tool_calls is True
+
     @pytest.mark.parametrize("provider", [None, ""])
     def test_model_only_override_inherits_parent_provider(
         self, provider, isolated_providers, tmp_path
@@ -147,7 +165,7 @@ class TestSubAgentProviderInheritance:
         assert parent.model_name == "claude-sonnet-5"
         assert parent.provider == "default"
 
-    def test_explicit_sub_agent_provider_is_preserved(self, isolated_providers, tmp_path):
+    def test_legacy_sub_agent_provider_does_not_replace_parent_provider(self, isolated_providers, tmp_path):
         context = _context(_llm_config(provider="default"), tmp_path)
         conf = SimpleNamespace(
             sub_agent_config=SubAgentConfig(
@@ -157,4 +175,4 @@ class TestSubAgentProviderInheritance:
         with patch("siada.config.config_loader.load_conf", return_value=conf):
             run_config = build_sub_agent_run_config(context)
 
-        assert run_config.model_provider.base_provider is isolated_providers["alternate"]
+        assert run_config.model_provider.base_provider is isolated_providers["default"]

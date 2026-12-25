@@ -41,6 +41,11 @@ class _RemovedWaitingSpinner:
         return False
 
 
+class _RemovedRepoMapDependency:
+    def __init__(self, *args, **kwargs):
+        raise RuntimeError("Frozen session replay cannot run the removed repo-map feature")
+
+
 def frozen_switch(monkeypatch):
     root = Path(__file__).resolve().parents[3]
     # Keep the baseline's module-level import resolvable without reintroducing
@@ -50,6 +55,18 @@ def frozen_switch(monkeypatch):
     monkeypatch.setattr(
         spinner_module, "WaitingSpinner", _RemovedWaitingSpinner, raising=False
     )
+    # The removed repo-map imports are required to load the pinned class.
+    # An attempted repo-map call makes the offline replay fail explicitly.
+    for suffix, symbol in (("repo_map", "RepoMap"), ("token_counter", "TokenCounterModel"), ("io", "SilentIO")):
+        module_name = f"siada.tools.coder.repo_map.{suffix}"
+        try:
+            spec = importlib.util.find_spec(module_name)
+        except ModuleNotFoundError:
+            spec = None
+        if spec is None:
+            placeholder = types.ModuleType(module_name)
+            setattr(placeholder, symbol, _RemovedRepoMapDependency)
+            monkeypatch.setitem(sys.modules, module_name, placeholder)
     changes, hashes = [], {}
     for module_name, class_name in CLASSES.items():
         path = module_name.replace(".", "/") + ".py"

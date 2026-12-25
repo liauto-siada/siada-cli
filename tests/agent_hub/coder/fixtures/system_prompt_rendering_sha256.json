@@ -25,75 +25,75 @@
   },
   "[\"gpt-5.4\", \"Darwin\"]": {
     "cases": 1440,
-    "sha256": "feb606233bbb1c0948befeb5b993ea3bcf00df7d82f34aa3da4d64379367e8dc"
+    "sha256": "087565fe92633d61943e6775edcc793cafca6d46a047aeb484c425020239b26c"
   },
   "[\"gpt-5.4\", \"Linux\"]": {
     "cases": 1440,
-    "sha256": "a38ebf9a5b948932eefaf4ab72f57322f6edc6f6032cd0516cd06009f453ad76"
+    "sha256": "091f2f64caa56b86f052e8b44cf3be1ab48fb84103e0f42666825c1a7c9fcefe"
   },
   "[\"gpt-5.4\", \"Windows\"]": {
     "cases": 1440,
-    "sha256": "75620c07777dea5d686f5604c91a72f9505126ed0a355d3546dad40b9a1b497e"
+    "sha256": "7c18705d0c860b5e33f17df4c49bfd8abbcb778765175db10addff77c3fa8c18"
   },
   "[\"gpt-6-astra\", \"Darwin\"]": {
     "cases": 1440,
-    "sha256": "4053a388a41f3cae6fa4448341710d7f96d2738beb5ee3b656b976a718bf6754"
+    "sha256": "c941a10d8b82171f02578395823cd8d95b0a3735fc75f6a2419bab91d5c3cfce"
   },
   "[\"gpt-6-astra\", \"Linux\"]": {
     "cases": 1440,
-    "sha256": "b3887fdb670015a2cf01957f9856f5b4318feee00355317d1dfab5cb8b836646"
+    "sha256": "76452ac7d7d537e122b590d57669f66b77ea130a9591ca08159417c2f442af55"
   },
   "[\"gpt-6-astra\", \"Windows\"]": {
     "cases": 1440,
-    "sha256": "3808565daa3cc7fbf5e5c03328f084ea6ea37701982fcce1eba39f94589ae5dd"
+    "sha256": "6c6b236519456bde9239108046bf3bbfea99baf8717412349ea76beb5aa25093"
   },
   "[\"astra\", \"Darwin\"]": {
     "cases": 1440,
-    "sha256": "4053a388a41f3cae6fa4448341710d7f96d2738beb5ee3b656b976a718bf6754"
+    "sha256": "c941a10d8b82171f02578395823cd8d95b0a3735fc75f6a2419bab91d5c3cfce"
   },
   "[\"astra\", \"Linux\"]": {
     "cases": 1440,
-    "sha256": "b3887fdb670015a2cf01957f9856f5b4318feee00355317d1dfab5cb8b836646"
+    "sha256": "76452ac7d7d537e122b590d57669f66b77ea130a9591ca08159417c2f442af55"
   },
   "[\"astra\", \"Windows\"]": {
     "cases": 1440,
-    "sha256": "3808565daa3cc7fbf5e5c03328f084ea6ea37701982fcce1eba39f94589ae5dd"
+    "sha256": "6c6b236519456bde9239108046bf3bbfea99baf8717412349ea76beb5aa25093"
   },
   "[\"gpt-6-sol\", \"Darwin\"]": {
     "cases": 1440,
-    "sha256": "a427ab14757dcd1ca5d573e7fad9ddafd6320edc23f452e6dc7cb1f9ea7a980c"
+    "sha256": "2f9bd09de73345107e87bd952d9526b565779ee09db58583d5b2586e03b2e7d9"
   },
   "[\"gpt-6-sol\", \"Linux\"]": {
     "cases": 1440,
-    "sha256": "20c3b53f37cde0d36eb4e213006e511b8aeb062c8798ab123f3a8479cf62959e"
+    "sha256": "91a4d197d994873f7bc5125c85319a2fc2e63017467c3f7b973370886f6078e3"
   },
   "[\"gpt-6-sol\", \"Windows\"]": {
     "cases": 1440,
-    "sha256": "5216f2d98fe64d53595c5979c001caa6680fa30d01c1b3d6a3542f2d704dc11a"
+    "sha256": "c42f0f189a7936b378722234f1c3ca4c25fcd7e31caf3656aa438fed59d9cc93"
   },
   "[\"gpt-6-luna\", \"Darwin\"]": {
     "cases": 1440,
-    "sha256": "41f9600e8bb499ffc200120f39fe2d907181916e873e2e3d0d22c0bc65d4c853"
+    "sha256": "f192ee82ee98210b026d6c7760342a5068addf5a16db0ee617af285069c14d1c"
   },
   "[\"gpt-6-luna\", \"Linux\"]": {
     "cases": 1440,
-    "sha256": "678b92bf64095cbcb9d7b4160284f2273173ab91d8b3f5fea98acfede047cbf5"
+    "sha256": "fcaabc01dce9bf155510f23e6e72d01b63aad03cda10e5e40df19433f0ea8335"
   },
   "[\"gpt-6-luna\", \"Windows\"]": {
     "cases": 1440,
-    "sha256": "3a73311e6fc8414dbe45843a7cc533d2bde3b6d438e0c7faa6ee9eadc36885b3"
+    "sha256": "93ce8b1e3946038d89ecfae50197bb9c2d0a6ad431b55f5bcbcec3229fd94853"
   },
   "[\"vendor/gpt-6.1-sol\", \"Darwin\"]": {
     "cases": 1440,
-    "sha256": "10a4629c35eeca05464c38fa2b922e60d14597b1589f991998bc56c0d81fb19f"
+    "sha256": "5e83acaea934dc7825bdb7303890b41259e6c7eb2d2be315dd5a3780997cc336"
   },
   "[\"vendor/gpt-6.1-sol\", \"Linux\"]": {
     "cases": 1440,
-    "sha256": "9099ec45544af07f627135a749d8363b00695426002c95939e28c73969c82dec"
+    "sha256": "205e0fb533cc65797f49fce81d3631e5b75c95ae33e80cfd84ae668e003f18e2"
   },
   "[\"vendor/gpt-6.1-sol\", \"Windows\"]": {
     "cases": 1440,
-    "sha256": "e3c5a47984ec30ee29a7764099ae6ac4da0d05045fbb4415c3bbe73baf4fb62a"
+    "sha256": "6cf9c0242073818c2c4b6e79b1e202833092da665a7b688eeab931f6ebdd0626"
   },
   "[\"glm-5.3\", \"Darwin\"]": {
     "cases": 1440,
@@ -145,38 +145,50 @@
   },
   "[\"gpt-7-nova\", \"Darwin\"]": {
     "cases": 1440,
-    "sha256": "aa340017dfcfa5bede820799e6e7a93cdf2c40a585a444725882d223f9f17bc3"
+    "sha256": "9736ad7bb54e4da6b5afc3004b6f1b7c21bc0947dba89f6bb31f9cac5daac476"
   },
   "[\"gpt-7-nova\", \"Linux\"]": {
     "cases": 1440,
-    "sha256": "3d78625c909ac47a80131ca27b33789ada1e8a18c2431a3c975cc3110b1928de"
+    "sha256": "22740641228820f237501d1785fc9a4149c7a88c2f01d8dae1a6831bb0933576"
   },
   "[\"gpt-7-nova\", \"Windows\"]": {
     "cases": 1440,
-    "sha256": "81f78df8a8a93df855d7d209e8c7b72720ea531f4faa3b2204a4f490fe74b84e"
+    "sha256": "f566e72f41ac15aca7075f5f56e3314e9974a010274d2acffd14f1994341c40b"
   },
   "[\"gpt-6.2-astra\", \"Darwin\"]": {
     "cases": 1440,
-    "sha256": "78735bf19c141b7d508fac3cf2779702c63f9883acfdf40da439d2f329e08165"
+    "sha256": "659de3e297ed8972ca9bb094953d8e556f91c185a45e80077089fac77d0505a6"
   },
   "[\"gpt-6.2-astra\", \"Linux\"]": {
     "cases": 1440,
-    "sha256": "fc1e4c660c7147ce17c28a987fa30ed09ed4956941b8ca987c33eb3603775d30"
+    "sha256": "c469a207d1e423293e7f36b5c81a577d1ce1e6b1da7f5916a5bca8dba1d5accb"
   },
   "[\"gpt-6.2-astra\", \"Windows\"]": {
     "cases": 1440,
-    "sha256": "b1ad128fa36667612d4451f9791f682c44905ce46186a03fcd903000038cf1e6"
+    "sha256": "c0097f0aacd5f4ed5a52937d4208e022897314a22f167d9635a7b01a9cbc9e82"
   },
   "[\"gpt-6.2-sol\", \"Darwin\"]": {
     "cases": 1440,
-    "sha256": "78735bf19c141b7d508fac3cf2779702c63f9883acfdf40da439d2f329e08165"
+    "sha256": "659de3e297ed8972ca9bb094953d8e556f91c185a45e80077089fac77d0505a6"
   },
   "[\"gpt-6.2-sol\", \"Linux\"]": {
     "cases": 1440,
-    "sha256": "fc1e4c660c7147ce17c28a987fa30ed09ed4956941b8ca987c33eb3603775d30"
+    "sha256": "c469a207d1e423293e7f36b5c81a577d1ce1e6b1da7f5916a5bca8dba1d5accb"
   },
   "[\"gpt-6.2-sol\", \"Windows\"]": {
     "cases": 1440,
-    "sha256": "b1ad128fa36667612d4451f9791f682c44905ce46186a03fcd903000038cf1e6"
+    "sha256": "c0097f0aacd5f4ed5a52937d4208e022897314a22f167d9635a7b01a9cbc9e82"
+  },
+  "[\"gpt-6.3-astra\", \"Darwin\"]": {
+    "cases": 1440,
+    "sha256": "9736ad7bb54e4da6b5afc3004b6f1b7c21bc0947dba89f6bb31f9cac5daac476"
+  },
+  "[\"gpt-6.3-astra\", \"Linux\"]": {
+    "cases": 1440,
+    "sha256": "22740641228820f237501d1785fc9a4149c7a88c2f01d8dae1a6831bb0933576"
+  },
+  "[\"gpt-6.3-astra\", \"Windows\"]": {
+    "cases": 1440,
+    "sha256": "f566e72f41ac15aca7075f5f56e3314e9974a010274d2acffd14f1994341c40b"
   }
 }

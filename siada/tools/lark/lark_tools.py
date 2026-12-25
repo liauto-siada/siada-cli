@@ -1,9 +1,9 @@
 """
 Lark (Feishu) notification tools for agents.
 
-Provides tools that allow agents to send messages via Lark IM
-through the daemon IPC mechanism. Tools are only available when
-the daemon process is running and has an active Lark controller.
+Provides tools that allow agents to send messages via Lark IM through daemon
+IPC. The notification tool is exposed by configuration; sending requires a
+running daemon with an active Lark controller.
 
 Usage::
 
@@ -14,9 +14,11 @@ Usage::
     lark_tools = get_available_lark_tools(proactive=True)  # proactive agent
 """
 
+from importlib.util import find_spec
 from typing import TYPE_CHECKING, List
 
 from agents import function_tool, RunContextWrapper
+from siada.config.conf_store import get_conf_section
 from siada.foundation.code_agent_context import CodeAgentContext, RuntimeSource
 from siada.foundation.ipc_client import DaemonIPCClient
 from siada.foundation.log_category import LogCategory
@@ -24,6 +26,9 @@ from siada.foundation.logging import logger
 
 if TYPE_CHECKING:
     from siada.agent_hub.proactive.daemon import SiadaDaemon
+
+
+_HAS_INTERNAL = find_spec("siada.internal") is not None
 
 
 # ── Tool documentation ────────────────────────────────────────────────
@@ -91,6 +96,8 @@ def _send_via_ipc(
                 return "Error: Failed to send notification. Lark controller may not be active."
 
             if result.get("sent"):
+                if result.get("status") == "queued":
+                    return "Notification queued for delivery to Lark chat."
                 return "Notification sent successfully to Lark chat."
             else:
                 reason = result.get("reason", "unknown")
@@ -220,23 +227,26 @@ def is_lark_active() -> bool:
 
 
 def get_available_lark_tools(proactive: bool = False) -> List:
-    """Return Lark tools if daemon Lark controller is active.
+    """Resolve notification tool exposure before sending the model request.
 
-    Checks daemon lark.status via IPC. If the Lark controller is not
-    active, returns an empty list so the model cannot see these tools.
-
-    Args:
-        proactive: If True, also include proactive-only tools
-                   (send_daily_summary_to_lark).
-
-    Returns:
-        List of function tools, or empty list if Lark is unavailable.
+    Register from local configuration so daemon startup or reconnects do not
+    change the tool list. Daemon IPC checks readiness when sending instead.
     """
     if proactive:
         return get_available_proactive_lark_tools()
 
-    if not is_lark_active():
-        logger.debug("Lark controller not active, skipping Lark tools")
+    config = get_conf_section("lark")
+    if not config.get("enabled", True):
+        return []
+
+    mode = config.get("mode", "relay")
+    if mode == "direct":
+        direct_config = config.get("direct")
+        if not isinstance(direct_config, dict) or not all(
+            direct_config.get(key) for key in ("app_id", "app_secret")
+        ):
+            return []
+    elif mode != "relay" or not _HAS_INTERNAL:
         return []
 
     tools = [send_lark_notification]

@@ -1,5 +1,6 @@
 from agents import ModelSettings
 from siada.models.model_base_config import (
+    coerce_reasoning_effort,
     is_claude_4_6_or_newer,
     is_claude_model,
     is_gemini_model,
@@ -15,22 +16,9 @@ from openai.types.shared import Reasoning
 class ModelSettingsConverter:
     """Converts a ``ModelRunConfig`` into provider-ready ``ModelSettings``.
 
-    ALL reasoning-parameter translation lives here; providers forward the
-    result verbatim (``LiModel._fetch_response`` / the SDK's
-    ``LitellmModel._fetch_response``) without further post-processing:
-
-    * ``extra_args``  -> top-level litellm kwargs (params the provider
-      natively accepts: ``thinking`` / ``output_config`` for anthropic).
-    * ``extra_body``  -> litellm's ``extra_body``, merged verbatim into the
-      HTTP request body. Required for params litellm would silently drop
-      under ``drop_params=True`` (``reasoning_effort``, GLM's ``thinking``
-      dict).
-    * ``ModelSettings.reasoning`` -> top-level ``reasoning_effort`` kwarg
-      for providers that map it natively (Gemini -> thinkingLevel; Claude's
-      default effort).
-
-    Wire formats per family (verified against litellm 1.91.0 and the
-    li-mate test gateway):
+    Native Messages accepts ``thinking`` and ``output_config`` in ``extra_args``.
+    Chat Completions merges provider extensions from ``extra_body``. Gemini
+    translates ``ModelSettings.reasoning`` to its thinking configuration.
 
     - Effort is the ONLY strength control: token budgets are NEVER emitted.
     - Explicit disable (--no-thinking / ``enable_thinking: false``) is the
@@ -46,9 +34,10 @@ class ModelSettingsConverter:
       the Responses-API ``reasoning`` param); disable -> ``effort: "none"``.
     - GLM (all versions): ``extra_body.thinking = {type: "enabled",
       clear_thinking: False}`` (preserved thinking for multi-turn replay) +
-      ``reasoning_effort``, omitted when ``max`` (the gateway default — Zhipu
-      rejects an explicit "max"). GLM 5.3 cannot disable thinking at all —
-      the disable degrades to ``effort: "low"``; GLM 5.2 sends
+      ``reasoning_effort``. GLM 5.4 sends ``max``
+      explicitly. Other GLM routes use their upstream default. GLM 5.3+ falls
+      back to the lowest configured effort when asked to disable thinking.
+      GLM 5.2 sends
       ``{type: "disabled"}`` (currently ignored by the gateway, kept for
       forward compatibility).
     - Others (deepseek/qwen/kimi/gpt-4.x): Qwen gets
@@ -73,12 +62,7 @@ class ModelSettingsConverter:
         reasoning_item: Reasoning | None = None
 
         if is_claude_model(model_name):
-            # Claude's thinking/output_config must ride ``extra_args`` (top-level
-            # litellm kwargs): the "anthropic" provider — used by BOTH the li
-            # gateway and the default provider — does NOT unwrap ``extra_body``,
-            # so a literal "extra_body" key reaches the request body and the
-            # gateway rejects it with "Extra inputs are not permitted". See
-            # tests/provider/test_claude_param_channel.py.
+            # Native Messages accepts these as top-level request parameters.
             if is_claude_4_6_or_newer(model_name):
                 # 4.6+ ALWAYS thinks adaptively; an explicit disable is the
                 # absolute off-switch ({"type": "disabled"} — omission would
@@ -91,10 +75,7 @@ class ModelSettingsConverter:
                         extra_args["output_config"] = {"effort": effort}
             # Pre-4.6: no adaptive, no budgets, effort is 4.6+-only — nothing sent.
             # Default effort=high (ModelSettings.reasoning) when thinking is on
-            # and no effort is set — but NOT when an effort is configured:
-            # providers surface ModelSettings.reasoning as a top-level
-            # reasoning_effort kwarg, which litellm's Anthropic transformation
-            # uses to OVERWRITE the thinking/output_config from extra_args.
+            # and no explicit effort was supplied through output_config.
             thinking_requested = (
                 is_claude_4_6_or_newer(model_name)
                 and model_running_config.enable_thinking is not False
@@ -131,14 +112,21 @@ class ModelSettingsConverter:
         else:
             # OpenAI-protocol chat models (deepseek / qwen / glm / kimi /
             # gpt-4.x ...). An explicit disable is the absolute off-switch.
+            send_glm_max = model_name in (
+                "glm-5.4",
+                "glm-5_4",
+            )
             if model_running_config.enable_thinking is False:
                 if is_glm_model(model_name):
                     if is_glm_5_3_or_newer(model_name):
-                        # GLM-5.3+ cannot disable thinking — the gateway rejects
-                        # {"type": "disabled"} because the model always thinks.
-                        # Degrade to the minimum supported effort.
+                        # Keep thinking enabled and use the lowest supported effort.
                         extra_body["thinking"] = {"type": "enabled", "clear_thinking": False}
-                        extra_body["reasoning_effort"] = "low"
+                        minimum_effort = coerce_reasoning_effort(
+                            model_name, "low",
+                            effort_choices=model_running_config.effort_choices or ["low"],
+                        )
+                        if minimum_effort != "max" or send_glm_max:
+                            extra_body["reasoning_effort"] = minimum_effort
                     else:
                         # GLM-5.2 currently ignores {"type": "disabled"} (keeps
                         # thinking) but accepts it — kept for when the gateway
@@ -160,10 +148,7 @@ class ModelSettingsConverter:
                     # the openai provider's supported-params list and would be
                     # dropped under drop_params=True.
                     extra_body["thinking"] = {"type": "enabled", "clear_thinking": False}
-                    # GLM (all versions) sets strength via reasoning_effort
-                    # (low/high/max); Zhipu rejects an explicit "max" (also the
-                    # gateway default), so omit it and let the gateway default.
-                    if effort is not None and effort != "max":
+                    if effort is not None and (effort != "max" or send_glm_max):
                         extra_body["reasoning_effort"] = effort
                 else:
                     # Qwen: DashScope expects enable_thinking alongside

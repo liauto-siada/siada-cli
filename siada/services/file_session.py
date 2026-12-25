@@ -4,9 +4,10 @@ import asyncio
 import copy
 import hashlib
 import json
-import os
 import time
+from uuid import uuid4
 from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, Callable, Awaitable, Iterator
 from datetime import datetime
@@ -14,6 +15,7 @@ from datetime import datetime
 from agents.memory.session import SessionABC
 from siada.foundation.logging import logger
 from siada.foundation import eval_observer
+from siada.services import session_jsonl
 from siada.services.session_signature import compute_last_item_signature
 from siada.services.session_storage import (
     ContextVersionConflict,
@@ -27,19 +29,30 @@ from siada.services.session_storage import (
 
 if TYPE_CHECKING:
     from agents.items import TResponseInputItem
+    from siada.models.model_run_config import ModelRunConfig
+    from siada.services.goal.models import Goal
+
+
+@dataclass(frozen=True)
+class GoalVerificationBoundary:
+    session_id: str
+    restore_generation: int
+    goal: Goal
+    turn_id: str
+    after_event_id: str | None
+    event_id: str
+
+
+_UI_ONLY_RESPONSE = "_ui_only_response"
 
 
 class FileSession(SessionABC):
     """File-based implementation of session storage.
 
-    This implementation stores conversation history in JSON files.
-    Each session is stored as a separate file in the specified directory.
-    
-    File structure:
-    - sessions_dir/<session_id>/api_history.json: complete UI and telemetry history
-    - sessions_dir/<session_id>/api_messages.json: legacy migration source only
-    - sessions_dir/<session_id>/api_message.json: authoritative versioned context
-    - sessions_dir/<session_id>/metadata.json: session metadata
+    Each session directory has a history view, a versioned context view once
+    prepared, and metadata. Migration switches both views from JSON to JSONL
+    and retains the original snapshots. The older api_messages.json
+    snapshot remains available as a legacy context preparation source.
 
     The default agent entry points use a per-run EffectiveContextSession bridge.
     Unprepared legacy storage is retained only for migration compatibility.
@@ -52,6 +65,9 @@ class FileSession(SessionABC):
         on_items_added: Optional[Callable[[list], Awaitable[None]]] = None,
         project_root: Optional[str] = None,
         model_name: Optional[str] = None,
+        *,
+        default_to_jsonl: bool = False,
+        initial_model_config: ModelRunConfig | None = None,
     ):
         """Initialize the file session.
 
@@ -62,6 +78,7 @@ class FileSession(SessionABC):
             project_root: Project root directory for metadata storage
             model_name: Current model name; used to gate lpai-specific history
                 repair. Updated in place by /model switches.
+            default_to_jsonl: Initialize or migrate storage at an application entry point.
         """
         self.session_id = session_id
         self.sessions_dir = Path(sessions_dir)
@@ -74,9 +91,6 @@ class FileSession(SessionABC):
         self.session_folder.mkdir(parents=True, exist_ok=True)
         
         # File paths
-        self.session_file = self.session_folder / "api_history.json"
-        self.history_file = self.session_file
-        self.context_file = self.session_folder / "api_message.json"
         self.metadata_file = self.session_folder / "metadata.json"
         # Tracks the pending IPC injection for cross-session routing.
         # Written by inject_items(), cleared by clear_inject_info().
@@ -86,8 +100,40 @@ class FileSession(SessionABC):
         # Initialize session file and metadata if not exists
         with self._mutation():
             existing_history = self.session_file.exists()
-            self._init_session_file()
+            if default_to_jsonl:
+                if existing_history or self._uses_jsonl():
+                    self.migrate_to_jsonl_sync()
+                else:
+                    if (
+                        self.context_file.exists()
+                        or (self.session_folder / "api_messages.json").exists()
+                        or self._read_metadata_if_present().get("message_count", 0)
+                    ):
+                        raise SessionStorageError("Missing history for an existing session")
+                    session_jsonl.write_history(
+                        self.session_folder / session_jsonl.HISTORY_JSONL, self.session_id, [],
+                        last_seq=0, has_context_snapshot=True,
+                    )
+                    session_jsonl.write_context(
+                        self.session_folder / session_jsonl.CONTEXT_JSONL, self.session_id,
+                        {
+                            "format_version": 1, "session_id": self.session_id,
+                            "context_version": 0, "items": [], "routed_items": [],
+                        },
+                    )
+                    metadata = self._read_metadata()
+                    metadata["history_format"] = "jsonl"
+                    self._write_metadata(metadata)
+            elif self._uses_jsonl():
+                self._read_jsonl_history()
+            else:
+                self._init_session_file()
             self._init_metadata()
+            if not existing_history and initial_model_config is not None:
+                self._write_model_settings(
+                    self._read_metadata(), initial_model_config.model_name,
+                    initial_model_config.reasoning_effort, initial_model_config.user_reasoning_effort,
+                )
         eval_observer.session_opened(session_id, existing=existing_history, model_name=model_name)
         
         # Save project metadata if project_root is provided
@@ -103,6 +149,91 @@ class FileSession(SessionABC):
         """
         if not self.session_file.exists():
             self._write_session_data([])
+
+    def _uses_jsonl(self) -> bool:
+        return (
+            (self.session_folder / session_jsonl.HISTORY_JSONL).exists()
+            or (self.session_folder / session_jsonl.CONTEXT_JSONL).exists()
+            or self._read_metadata_if_present().get("history_format") == "jsonl"
+        )
+
+    def _read_metadata_if_present(self) -> dict:
+        try:
+            metadata = json.loads(self.metadata_file.read_bytes())
+        except (OSError, ValueError):
+            return {}
+        return metadata if isinstance(metadata, dict) else {}
+
+    @property
+    def session_file(self) -> Path:
+        return self.session_folder / (session_jsonl.HISTORY_JSONL if self._uses_jsonl() else "api_history.json")
+
+    @property
+    def history_file(self) -> Path:
+        return self.session_file
+
+    @property
+    def context_file(self) -> Path:
+        return self.session_folder / (session_jsonl.CONTEXT_JSONL if self._uses_jsonl() else "api_message.json")
+
+    def _read_jsonl_history(self) -> tuple[dict, list[dict]]:
+        header, rows = session_jsonl.read_history(self.session_folder / session_jsonl.HISTORY_JSONL, self.session_id)
+        if header["has_context_snapshot"] != (self.session_folder / session_jsonl.CONTEXT_JSONL).exists():
+            raise SessionStorageError("JSONL history and effective context disagree")
+        return header, rows
+
+    def history_snapshot_id(self) -> str | None:
+        with self._storage_guard():
+            if self._uses_jsonl():
+                return session_jsonl.read_history_header(self.history_file, self.session_id)["snapshot_id"]
+            return None
+
+    def read_history_events(self, *, known_snapshot_id: str | None = None) -> tuple[dict, list[dict]] | None:
+        """Read a consistent event snapshot when it differs from the caller's."""
+        with self._storage_guard():
+            if not self._uses_jsonl():
+                return None
+            if known_snapshot_id is not None:
+                header = session_jsonl.read_history_header(self.history_file, self.session_id)
+                if header["snapshot_id"] == known_snapshot_id:
+                    return None
+            return self._read_jsonl_history()
+
+    def _has_jsonl_context(self) -> bool:
+        expected = session_jsonl.history_has_context(
+            self.session_folder / session_jsonl.HISTORY_JSONL, self.session_id,
+        )
+        if expected != self.context_file.exists():
+            raise SessionStorageError("JSONL history and effective context disagree")
+        return expected
+
+    def migrate_to_jsonl_sync(self) -> None:
+        """Switch both views atomically, keeping the original JSON files."""
+        from siada.services.goal.goal_storage import legacy_verification_events
+
+        with self._mutation():
+            if self._uses_jsonl():
+                self._read_jsonl_history()
+                if self.context_file.exists():
+                    self._read_context_snapshot()
+                return
+
+            records = self._read_history_snapshot(allow_missing_identity=True)
+            context = self._read_context_snapshot() if self.context_file.exists() else None
+            rows = [
+                session_jsonl.message_event(item, seq=index + 1, index=index, source="legacy", observed_at=None)
+                for index, item in enumerate(records)
+            ]
+            rows.extend(legacy_verification_events(self.session_folder, after_seq=len(rows)))
+            session_jsonl.write_history(
+                self.session_folder / session_jsonl.HISTORY_JSONL, self.session_id, rows,
+                last_seq=len(rows), has_context_snapshot=context is not None,
+            )
+            if context is not None:
+                session_jsonl.write_context(self.session_folder / session_jsonl.CONTEXT_JSONL, self.session_id, context)
+            metadata = self._read_metadata()
+            metadata["history_format"] = "jsonl"
+            self._write_metadata(metadata)
 
     def _init_metadata(self) -> None:
         """Initialize metadata file if it doesn't exist."""
@@ -134,14 +265,35 @@ class FileSession(SessionABC):
                 'last_updated': datetime.now().isoformat(),
                 'message_count': 0
             }
+
+    def _write_model_settings(
+        self, metadata: dict, model_name: str, effort: str | None, user_effort: str | None,
+    ) -> None:
+        self._write_metadata({
+            **metadata, "model_name": model_name, "reasoning_effort": effort, "user_reasoning_effort": user_effort,
+        })
+
+    def save_model_settings(
+        self, model_name: str, effort: str | None, user_effort: str | None, *, initialize: bool = False,
+    ) -> None:
+        with self._storage_guard():
+            metadata = self._read_metadata()
+            if not initialize and "reasoning_effort" not in metadata:
+                return
+            if "reasoning_effort" in metadata and (
+                metadata.get("model_name"), metadata["reasoning_effort"], metadata.get("user_reasoning_effort"),
+            ) == (model_name, effort, user_effort):
+                return
+            with self._mutation("metadata.json"):
+                self._write_model_settings(metadata, model_name, effort, user_effort)
     
     def _write_metadata(self, metadata: dict) -> None:
         """Write metadata to file."""
-        # Ownership/source have their own writer; do not overwrite a nested update.
+        # Ownership and activity have their own writer; preserve nested updates.
         if self.metadata_file.exists():
             latest = json.loads(self.metadata_file.read_bytes())
             metadata = dict(metadata)
-            for key in ("active_owner", "session_source"):
+            for key in ("active_owner", "session_source", "last_prompt"):
                 if key in latest:
                     metadata[key] = latest[key]
                 else:
@@ -197,6 +349,10 @@ class FileSession(SessionABC):
         """Check if an item is an injected cross-session message."""
         return isinstance(item, dict) and item.get('_injected') is True
 
+    @staticmethod
+    def _is_ui_only_response(item: Any) -> bool:
+        return isinstance(item, dict) and _UI_ONLY_RESPONSE in item
+
     def _update_metadata(self, items: list) -> None:
         """Update metadata after items are added.
         
@@ -209,82 +365,53 @@ class FileSession(SessionABC):
             1 for item in items if not self._is_injected(item)
         )
         
-        # Extract first user message if not set. Hidden runtime items (the
-        # Git snapshot and reminders, whether standalone or content parts)
-        # are not user-authored and must not become the session title.
-        if not metadata.get('first_user_message'):
-            from siada.support.message_classifier import is_hidden_runtime_content, is_hidden_runtime_text
-            for item in items:
-                if item.get('role') == 'user' and not is_hidden_runtime_content(item.get('content')):
-                    content = item.get('content', '')
-                    if isinstance(content, str):
-                        metadata['first_user_message'] = content[:100]
-                        break
-                    elif isinstance(content, list):
-                        for part in content:
-                            if (isinstance(part, dict) and part.get('type') in ('text', 'input_text')
-                                    and not is_hidden_runtime_text(part.get('text'))):
-                                metadata['first_user_message'] = part.get('text', '')[:100]
-                                break
-                        if metadata.get('first_user_message'):
-                            break
+        # Only native user text can supply the session title.
+        from siada.support.message_classifier import first_session_user_text, strip_desktop_prompt_context
+
+        previous = metadata.get('first_user_message') or ""
+        if not strip_desktop_prompt_context(previous).strip():
+            preview = first_session_user_text(items)
+            if preview:
+                metadata['first_user_message'] = preview[:100]
         
         self._write_metadata(metadata)
 
     @classmethod
     def from_file(cls, session_file: str | Path) -> "FileSession":
-        """Create a FileSession instance from an existing session file.
-
-        Args:
-            session_file: Path to an existing api_history.json file to load from
-
-        Returns:
-            FileSession instance initialized from the existing file
-
-        Raises:
-            FileNotFoundError: If the session file doesn't exist
-            ValueError: If the session file is not api_history.json or missing session_id
-        """
+        """Open an existing session using its committed history format."""
         session_file = Path(session_file)
-        if session_file.parent.is_dir():
-            with session_storage_lock(session_file.parent):
-                recover_transaction(session_file.parent)
-        if not session_file.exists():
+        if not session_file.parent.is_dir():
             raise FileNotFoundError(f"Session file not found: {session_file}")
-        
-        if session_file.name != "api_history.json":
-            raise ValueError(f"Expected api_history.json, got {session_file.name}")
-        
-        # Get session_id from parent folder name
+        if session_file.name not in ("api_history.json", session_jsonl.HISTORY_JSONL):
+            if not session_file.exists():
+                raise FileNotFoundError(f"Session file not found: {session_file}")
+            raise ValueError(f"Expected api_history.json or api_history.jsonl, got {session_file.name}")
+
         session_id = session_file.parent.name
-        
-        # Try to read session_id from file content as verification
-        try:
-            with session_storage_lock(session_file.parent):
-                with open(session_file, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                    file_session_id = data.get('session_id')
-                    if file_session_id and file_session_id != session_id:
-                        raise ValueError(f"Session ID mismatch: folder={session_id}, file={file_session_id}")
-        except (json.JSONDecodeError, IOError):
-            # File might be corrupted, but we can still use folder name
-            pass
-        
-        # Create instance with extracted session_id
+
         instance = cls.__new__(cls)
         instance.session_id = session_id
         instance.session_folder = session_file.parent
         instance.sessions_dir = session_file.parent.parent
-        instance.session_file = session_file
-        instance.history_file = session_file
-        instance.context_file = session_file.parent / "api_message.json"
         instance.metadata_file = session_file.parent / "metadata.json"
         instance.on_items_added = None
         instance.model_name = None
         instance.project_root = None
         instance._inject_info_file = session_file.parent / "inject_info.json"
         with instance._storage_guard():
-            pass
+            if instance._uses_jsonl():
+                instance._read_jsonl_history()
+            elif not session_file.exists():
+                raise FileNotFoundError(f"Session file not found: {session_file}")
+            else:
+                try:
+                    data = json.loads(session_file.read_bytes())
+                except (json.JSONDecodeError, OSError):
+                    data = {}
+                if not isinstance(data, dict):
+                    raise SessionStorageError("Invalid session history")
+                if data.get("session_id") not in (None, "", session_id):
+                    raise ValueError(f"Session ID mismatch: folder={session_id}, file={data['session_id']}")
         eval_observer.session_opened(session_id, existing=True)
         
         return instance
@@ -308,7 +435,8 @@ class FileSession(SessionABC):
         changes history. The later request-chain migration will replace this
         guard with identity-aware runtime/UI admission.
         """
-        invalidate_prepared_context(self.session_folder, self.session_id)
+        if not self._uses_jsonl():
+            invalidate_prepared_context(self.session_folder, self.session_id)
 
     @staticmethod
     def _limit_items(items: list, limit: int | None) -> list:
@@ -338,11 +466,42 @@ class FileSession(SessionABC):
 
     def _read_context_snapshot(self) -> dict:
         """Read only versioned context; never reconstruct from UI history."""
+        if self._uses_jsonl():
+            self._has_jsonl_context()
+            return self._validate_context_snapshot(session_jsonl.read_context(self.context_file, self.session_id))
         try:
             data = json.loads(self.context_file.read_bytes())
         except (OSError, ValueError) as error:
             raise SessionStorageError("Effective context is unavailable; explicit migration is required") from error
         return self._validate_context_snapshot(data)
+
+    def _write_context_snapshot(self, data: dict) -> None:
+        path = self.context_file
+        if path.suffix == ".json":
+            write_json(path, data)
+            return
+        if path.exists():
+            session_jsonl.write_context(path, self.session_id, data)
+            return
+        header, rows = self._read_jsonl_history()
+        session_jsonl.write_context(path, self.session_id, data)
+        session_jsonl.write_history(
+            self.history_file, self.session_id, rows, last_seq=header["last_seq"], has_context_snapshot=True,
+        )
+
+    def _read_history_snapshot(self, *, allow_missing_identity: bool = False) -> list[dict]:
+        if self._uses_jsonl():
+            _, rows = self._read_jsonl_history()
+            return session_jsonl.history_items(rows)
+        data = json.loads(self.history_file.read_bytes())
+        if (
+            not isinstance(data, dict)
+            or data.get("session_id", self.session_id if allow_missing_identity else None) != self.session_id
+            or not isinstance(data.get("items"), list)
+            or not all(isinstance(item, dict) for item in data["items"])
+        ):
+            raise ValueError("invalid history format or identity")
+        return data["items"]
 
     def _validate_context_snapshot(self, data: dict) -> dict:
         """Validate detached checkpoint data with the live storage contract."""
@@ -377,15 +536,13 @@ class FileSession(SessionABC):
         """Capture both durable views under one lock after SDK persistence."""
         with self._storage_guard():
             context = self._read_context_snapshot()
+            records = None
             try:
-                history = json.loads(self.history_file.read_bytes())
-                if (
-                    not isinstance(history, dict)
-                    or history.get("session_id") != self.session_id
-                    or not isinstance(history.get("items"), list)
-                    or not all(isinstance(item, dict) for item in history["items"])
-                ):
-                    raise ValueError("invalid history format or identity")
+                if self._uses_jsonl():
+                    _, records = self._read_jsonl_history()
+                    history = session_jsonl.history_items(records)
+                else:
+                    history = self._read_history_snapshot()
             except (OSError, ValueError) as error:
                 raise SessionStorageError("Cannot capture damaged checkpoint history") from error
             from siada.services.session_runtime_state import load_state
@@ -395,14 +552,20 @@ class FileSession(SessionABC):
             if runtime_state is not None:
                 goal = goal_storage.load_goal(self.session_folder)
                 runtime_state["goal"] = goal.model_dump() if goal is not None else None
-            return {"history_items": history["items"], "context_snapshot": context,
-                    "runtime_state": runtime_state}
+            snapshot = {"history_items": history, "context_snapshot": context, "runtime_state": runtime_state}
+            if records is not None:
+                snapshot["history_records"] = records
+            return snapshot
 
     def restore_checkpoint_sync(
         self, history_items: list[dict], context_snapshot: dict, *,
         expected_version: int, before_commit: Callable[[], None],
         rollback_project: Callable[[], None] | None = None,
         structured_state: dict | None = None,
+        history_records: list[dict] | None = None,
+        action: str = "restore",
+        request_id: str | None = None,
+        checkpoint_id: str | None = None,
     ) -> int:
         """Restore both views with a version fence and compensated file writes.
 
@@ -433,8 +596,13 @@ class FileSession(SessionABC):
                     current["routed_items"] = saved["routed_items"]
                     current["context_version"] += 1
                     current["restore_generation"] = current.get("restore_generation", 0) + 1
-                    write_json(self.context_file, current)
-                    self._write_session_data(history_items)
+                    self._write_context_snapshot(current)
+                    if self._uses_jsonl():
+                        records = self._retain_operation(copy.deepcopy(history_records or []), request_id)
+                        self._write_session_data(history_items, replacement_records=records)
+                        self._history_change(action, request_id=request_id, checkpoint_id=checkpoint_id)
+                    else:
+                        self._write_session_data(history_items)
                     self._update_metadata(history_items)
                     self._sync_inject_info_with_last_unlocked(history_items)
                     if structured_state is not None:
@@ -466,8 +634,8 @@ class FileSession(SessionABC):
         snapshot = await self.get_context_snapshot()
         items = self._limit_items(snapshot["items"], limit)
         logger.info(
-            "[effective-context][read] session=%s mode=prepared source=api_message.json version=%d items=%d",
-            self.session_id, snapshot["context_version"], len(items),
+            "[effective-context][read] session=%s mode=prepared source=%s version=%d items=%d",
+            self.session_id, self.context_file.name, snapshot["context_version"], len(items),
         )
         return items
 
@@ -475,28 +643,57 @@ class FileSession(SessionABC):
     def has_prepared_context(self) -> bool:
         """Detect the versioned format without treating corruption as absence."""
         with self._storage_guard():
+            if self._uses_jsonl():
+                return self._has_jsonl_context()
             return self.context_file.exists()
 
     async def get_runtime_items(self) -> list[TResponseInputItem]:
         """Select versioned context, retaining legacy reads only before migration."""
         def prepared_snapshot():
             with self._storage_guard():
-                if self.context_file.exists():
+                present = self._has_jsonl_context() if self._uses_jsonl() else self.context_file.exists()
+                if present:
                     return self._read_context_snapshot()
                 return None
 
         snapshot = await asyncio.to_thread(prepared_snapshot)
         if snapshot is not None:
             logger.info(
-                "[effective-context][read] session=%s mode=prepared source=api_message.json version=%d items=%d",
-                self.session_id, snapshot["context_version"], len(snapshot["items"]),
+                "[effective-context][read] session=%s mode=prepared source=%s version=%d items=%d",
+                self.session_id, self.context_file.name, snapshot["context_version"], len(snapshot["items"]),
             )
             return snapshot["items"]
         return await self.get_effective_messages()
 
+    def _read_admission_history(self) -> list[dict]:
+        try:
+            return self._read_history_snapshot()
+        except (OSError, ValueError) as error:
+            raise SessionStorageError("Cannot admit messages into damaged UI history") from error
+
+    def stage_assistant_messages_sync(
+        self, items: list[dict], *, request_identity: str, expected_restore_generation: int,
+    ) -> None:
+        """Make completed assistant messages replayable while their tools run."""
+        with self._mutation(self.history_file.name, "signature.json", "metadata.json", "inject_info.json"):
+            context = self._read_context_snapshot()
+            if context.get("restore_generation", 0) != expected_restore_generation:
+                raise ContextVersionConflict("Effective context was restored during the SDK run")
+            history = self._read_admission_history()
+            existing = [item for item in history if item.get(_UI_ONLY_RESPONSE) == request_identity]
+            staged = [dict(item, **{_UI_ONLY_RESPONSE: request_identity}) for item in items]
+            added = [item for item in staged if item not in existing]
+            if added:
+                history.extend(added)
+                self._write_session_data(history)
+                self._update_metadata(history)
+                self._sync_inject_info_with_last_unlocked(history)
+
     def append_context_items_sync(
         self, items: list[dict], *, message_ids: list[str], expected_version: int | None = None,
         expected_restore_generation: int | None = None,
+        submission_id: str | None = None,
+        ui_response_identity: str | None = None,
     ) -> list[dict]:
         """Admit identified native messages into both views in one transaction.
 
@@ -510,7 +707,10 @@ class FileSession(SessionABC):
             not isinstance(items, list)
             or not isinstance(message_ids, list)
             or len(items) != len(message_ids)
-            or any(not isinstance(item, dict) or self._is_injected(item) for item in items)
+            or any(
+                not isinstance(item, dict) or self._is_injected(item) or _UI_ONLY_RESPONSE in item
+                for item in items
+            )
             or any(not isinstance(identity, str) or not identity for identity in message_ids)
         ):
             raise ValueError("Admission requires native messages and matching nonempty identities")
@@ -539,40 +739,49 @@ class FileSession(SessionABC):
                     receipts[identity] = digest
                     added.append(item)
                     added_ids.append(identity)
-            if not added:
+            if not added and ui_response_identity is None:
                 return []
-            try:
-                history = json.loads(self.history_file.read_bytes())
-                if (
-                    not isinstance(history, dict)
-                    or history.get("session_id") != self.session_id
-                    or not isinstance(history.get("items"), list)
-                    or not all(isinstance(item, dict) for item in history["items"])
-                ):
-                    raise ValueError("invalid history format or identity")
-            except (OSError, ValueError) as error:
-                raise SessionStorageError("Cannot admit messages into damaged UI history") from error
-            current["items"].extend(self._filter_invalid_tool_calls(added, self.model_name))
-            current["context_version"] += 1
-            write_json(self.context_file, current)
-            history["items"].extend(added)
-            self._write_session_data(history["items"])
-            self._update_metadata(history["items"])
-            self._sync_inject_info_with_last_unlocked(history["items"])
-        eval_observer.notify(
-            "messages", items=added, message_ids=added_ids,
-            message_seq_start=len(history["items"]) - len(added),
-        )
+            history = self._read_admission_history()
+            history_size = len(history)
+            if ui_response_identity is not None:
+                admitted = [
+                    dict(item, **{_UI_ONLY_RESPONSE: ui_response_identity})
+                    for item in items if item.get("role") == "assistant"
+                ]
+                history = [
+                    item for item in history
+                    if item.get(_UI_ONLY_RESPONSE) != ui_response_identity or item not in admitted
+                ]
+            if added:
+                current["items"].extend(self._filter_invalid_tool_calls(added, self.model_name))
+                current["context_version"] += 1
+                self._write_context_snapshot(current)
+            elif len(history) == history_size:
+                return []
+            history.extend(added)
+            submission = (
+                (len(history) - 1, submission_id)
+                if submission_id and len(items) == 1 and added and added[0].get("role") == "user" else None
+            )
+            self._write_session_data(history, submission=submission)
+            self._update_metadata(history)
+            self._sync_inject_info_with_last_unlocked(history)
+        if added:
+            eval_observer.notify(
+                "messages", items=added, message_ids=added_ids,
+                message_seq_start=len(history) - len(added),
+            )
         return added
 
     async def append_context_items(
         self, items: list[dict], *, message_ids: list[str], expected_version: int | None = None,
         expected_restore_generation: int | None = None,
+        submission_id: str | None = None,
     ) -> list[dict]:
         """Notify history consumers only for messages newly committed to both views."""
         added = await asyncio.to_thread(
             self.append_context_items_sync, items, message_ids=message_ids, expected_version=expected_version,
-            expected_restore_generation=expected_restore_generation,
+            expected_restore_generation=expected_restore_generation, submission_id=submission_id,
         )
         if added and self.on_items_added:
             try:
@@ -581,20 +790,335 @@ class FileSession(SessionABC):
                 logger.debug("Error in on_items_added hook: %s", error)
         return added
 
-    def replace_context_items_sync(self, items: list, *, expected_version: int) -> int:
+    def _append_history_event_with_snapshot(
+        self, header: dict, rows: list[dict], event_type: str, payload: dict, *,
+        event_id: str | None = None, turn_id: str | None = None, timestamp: str | None = None,
+        frontend: dict | None = None, request_id: str | None = None,
+    ) -> tuple[dict, str]:
+        seq = header["last_seq"] + 1
+        event = {
+            "type": event_type, "event_id": event_id or uuid4().hex, "seq": seq,
+            "timestamp": timestamp or session_jsonl.timestamp(), "source": "backend", "payload": payload,
+        }
+        if turn_id is not None:
+            event["turn_id"] = turn_id
+        if request_id is not None:
+            event["request_id"] = request_id
+        if frontend is not None:
+            event.update(frontend)
+        rows.append(event)
+        after_snapshot = session_jsonl.write_history(
+            self.history_file, self.session_id, rows, last_seq=seq,
+            has_context_snapshot=header["has_context_snapshot"],
+        )
+        return event, after_snapshot
+
+    def _append_history_event(
+        self, header: dict, rows: list[dict], event_type: str, payload: dict, *,
+        event_id: str | None = None, turn_id: str | None = None, timestamp: str | None = None,
+        frontend: dict | None = None, request_id: str | None = None,
+    ) -> dict:
+        event, _ = self._append_history_event_with_snapshot(
+            header, rows, event_type, payload,
+            event_id=event_id, turn_id=turn_id, timestamp=timestamp,
+            frontend=frontend, request_id=request_id,
+        )
+        return event
+
+    def _history_binding(self, connection_nonce: str) -> str:
+        generation = self._read_metadata().get("history_generation", 0)
+        return hashlib.sha256(f"{connection_nonce}:{self.session_id}:{generation}".encode()).hexdigest()
+
+    def frontend_history_binding(self, connection_nonce: str) -> dict | None:
+        with self._storage_guard():
+            if self._uses_jsonl():
+                return {"sessionId": self.session_id, "binding": self._history_binding(connection_nonce)}
+            return None
+
+    def record_frontend_operation_result(
+        self, operation: dict, connection_nonce: str, *, received_at: str,
+    ) -> tuple[dict | None, bool, str | None, str | None]:
+        """Persist a frontend operation and atomically report dedup and snapshot transition."""
+        from siada.services.history_operation import operation_payload, valid_identifier
+
+        if operation.get("sessionId") != self.session_id:
+            return None, False, None, None
+        event_type = operation.get("type")
+        request_id = operation.get("requestId")
+        payload = operation_payload(event_type, operation.get("payload"))
+        if payload is None or not valid_identifier(request_id):
+            return None, False, None, None
+        with self._storage_guard():
+            if not self._uses_jsonl() or operation.get("binding") != self._history_binding(connection_nonce):
+                return None, False, None, None
+            header, rows = self._read_jsonl_history()
+            before_snapshot = header["snapshot_id"]
+            for row in reversed(rows):
+                if row["type"] == event_type and row.get("request_id") == request_id:
+                    return row, False, before_snapshot, before_snapshot
+            with self._mutation(session_jsonl.HISTORY_JSONL):
+                event, after_snapshot = self._append_history_event_with_snapshot(
+                    header, rows, event_type, payload, request_id=request_id,
+                    frontend={
+                        "source": "frontend",
+                        "timestamp": session_jsonl.legacy_timestamp(operation.get("timestamp")),
+                        "received_at": received_at,
+                    },
+                )
+            return event, True, before_snapshot, after_snapshot
+
+    def record_frontend_operation(
+        self, operation: dict, connection_nonce: str, *, received_at: str,
+    ) -> dict | None:
+        event, _, _, _ = self.record_frontend_operation_result(
+            operation, connection_nonce, received_at=received_at,
+        )
+        return event
+
+    def record_transcript_item_result(
+        self,
+        kind: str,
+        content: str,
+        *,
+        hook_event: str | None = None,
+        hook_status: str | None = None,
+        command: str | None = None,
+        command_id: str | None = None,
+        error: bool | None = None,
+        request_id: str | None = None,
+        turn_id: str | None = None,
+    ) -> tuple[dict | None, str | None, str | None]:
+        """Persist a display-only main-transcript item and atomically report snapshot transition."""
+        from siada.services.history_operation import transcript_item_payload
+
+        payload = transcript_item_payload(
+            kind,
+            content,
+            hook_event=hook_event,
+            hook_status=hook_status,
+            command=command,
+            command_id=command_id,
+            error=error,
+        )
+        if payload is None:
+            return None, None, None
+        resolved_turn_id = turn_id if turn_id is not None else session_jsonl.current_turn_id(self)
+        resolved_request_id = request_id if request_id is not None else session_jsonl.current_request_id(self)
+        with self._storage_guard():
+            if not self._uses_jsonl():
+                return None, None, None
+            header, rows = self._read_jsonl_history()
+            before_snapshot = header["snapshot_id"]
+            with self._mutation(session_jsonl.HISTORY_JSONL):
+                event, after_snapshot = self._append_history_event_with_snapshot(
+                    header,
+                    rows,
+                    "ui.transcript_item",
+                    payload,
+                    turn_id=resolved_turn_id,
+                    request_id=resolved_request_id,
+                )
+            return event, before_snapshot, after_snapshot
+
+    def record_transcript_item(
+        self,
+        kind: str,
+        content: str,
+        *,
+        hook_event: str | None = None,
+        hook_status: str | None = None,
+        command: str | None = None,
+        command_id: str | None = None,
+        error: bool | None = None,
+        request_id: str | None = None,
+        turn_id: str | None = None,
+    ) -> dict | None:
+        """Persist a display-only main-transcript item in api_history.jsonl."""
+        event, _, _ = self.record_transcript_item_result(
+            kind,
+            content,
+            hook_event=hook_event,
+            hook_status=hook_status,
+            command=command,
+            command_id=command_id,
+            error=error,
+            request_id=request_id,
+            turn_id=turn_id,
+        )
+        return event
+
+    def record_turn_interrupted(
+        self,
+        *,
+        reason: str = "user_interrupt",
+        silent: bool = False,
+        message: str = "Execution interrupted",
+        turn_id: str | None = None,
+        request_id: str | None = None,
+    ) -> dict | None:
+        """Persist a backend-confirmed turn interruption in api_history.jsonl."""
+        resolved_turn_id = turn_id if turn_id is not None else session_jsonl.current_turn_id(self)
+        resolved_request_id = request_id if request_id is not None else session_jsonl.current_request_id(self)
+        payload = {
+            "reason": reason,
+            "silent": bool(silent),
+            "message": message,
+        }
+        with self._storage_guard():
+            if not self._uses_jsonl():
+                return None
+            header, rows = self._read_jsonl_history()
+            if resolved_turn_id is not None:
+                for row in reversed(rows):
+                    if row["type"] == "turn.interrupted" and row.get("turn_id") == resolved_turn_id:
+                        return row
+            with self._mutation(session_jsonl.HISTORY_JSONL):
+                return self._append_history_event(
+                    header,
+                    rows,
+                    "turn.interrupted",
+                    payload,
+                    turn_id=resolved_turn_id,
+                    request_id=resolved_request_id,
+                )
+
+    def _history_change(
+        self, action: str, *, request_id: str | None = None, checkpoint_id: str | None = None,
+    ) -> None:
+        metadata = self._read_metadata()
+        metadata["history_generation"] = metadata.get("history_generation", 0) + 1
+        self._write_metadata(metadata)
+        header, rows = self._read_jsonl_history()
+        payload = {"action": action}
+        if checkpoint_id is not None:
+            payload["checkpoint_id"] = checkpoint_id
+        self._append_history_event(header, rows, "session.history_changed", payload, request_id=request_id)
+
+    def _retain_operation(self, records: list[dict], request_id: str | None) -> list[dict]:
+        if request_id is None:
+            return records
+        _, rows = self._read_jsonl_history()
+        known = {row["event_id"] for row in records}
+        retained = [
+            row for row in rows if row["source"] == "frontend" and row.get("request_id") == request_id
+            and row["event_id"] not in known
+        ]
+        return sorted([*records, *retained], key=lambda event: event["seq"])
+
+    def capture_goal_verification(self, goal: Goal, turn_id: str) -> GoalVerificationBoundary | None:
+        """Capture the last committed message of the turn and the Goal revision."""
+        from siada.services.goal.goal_storage import load_goal
+
+        with self._storage_guard():
+            saved = load_goal(self.session_folder)
+            if saved is None or saved.id != goal.id or saved.status != "active" or saved.turns != goal.turns:
+                return None
+            _, rows = self._read_jsonl_history()
+            anchor = max(
+                (row for row in rows if row["type"] == "message" and row.get("turn_id") == turn_id),
+                key=lambda row: row["item_index"], default=None,
+            )
+            return GoalVerificationBoundary(
+                session_id=self.session_id,
+                restore_generation=self._read_context_snapshot().get("restore_generation", 0),
+                goal=saved,
+                turn_id=turn_id,
+                after_event_id=anchor["event_id"] if anchor is not None else None,
+                event_id=uuid4().hex,
+            )
+
+    def commit_goal_verification(
+        self, boundary: GoalVerificationBoundary, goal: Goal, result: dict,
+    ) -> dict | None:
+        """Commit the verdict and new Goal state, or return the prior event on retry."""
+        from siada.services.goal.goal_storage import GOAL_FILE_NAME, load_goal
+
+        with self._storage_guard():
+            if self.session_id != boundary.session_id or not self._uses_jsonl():
+                return None
+            if self._read_context_snapshot().get("restore_generation", 0) != boundary.restore_generation:
+                return None
+            saved = load_goal(self.session_folder)
+            if saved is None or saved.id != boundary.goal.id or goal.id != saved.id:
+                return None
+            header, rows = self._read_jsonl_history()
+            for row in reversed(rows):
+                if row["event_id"] == boundary.event_id:
+                    return row
+            if saved != boundary.goal:
+                return None
+            payload = session_jsonl.goal_result_payload(goal.id, goal.objective, result, boundary.after_event_id)
+            with self._mutation(session_jsonl.HISTORY_JSONL, GOAL_FILE_NAME):
+                write_json(self.session_folder / GOAL_FILE_NAME, goal.model_dump(mode="json"))
+                return self._append_history_event(
+                    header, rows, "goal.verification.finished", payload,
+                    event_id=boundary.event_id, turn_id=boundary.turn_id, timestamp=result["timestamp"],
+                )
+
+    def start_compaction(self, compaction_id: str, snapshot: dict, *, trigger: str, strategy: str) -> None:
+        """Record an attempt before it computes a replacement outside the lock."""
+        with self._mutation(session_jsonl.HISTORY_JSONL):
+            header, rows = self._read_jsonl_history()
+            current = self._read_context_snapshot()
+            if current["context_version"] != snapshot["context_version"]:
+                raise ContextVersionConflict("Effective context changed before compaction")
+            self._append_history_event(header, rows, "context.compaction.started", {
+                "compaction_id": compaction_id, "trigger": trigger, "strategy": strategy,
+                "context_version_before": current["context_version"],
+                "restore_generation": current.get("restore_generation", 0),
+                "items_before": len(current["items"]),
+            })
+
+    def _finish_compaction(self, compaction_id: str, current: dict, outcome: dict) -> bool:
+        """Publish a single result if the attempt still belongs to this history."""
+        header, rows = self._read_jsonl_history()
+        start = None
+        for row in reversed(rows):
+            if row["payload"].get("compaction_id") != compaction_id:
+                continue
+            if row["type"] == "context.compaction.finished":
+                return False
+            if row["type"] == "context.compaction.started":
+                start = row["payload"]
+                break
+        if start is None or start["restore_generation"] != current.get("restore_generation", 0):
+            return False
+        self._append_history_event(header, rows, "context.compaction.finished", {
+            "compaction_id": compaction_id, **outcome,
+        })
+        return True
+
+    def finish_compaction(self, compaction_id: str, *, status: str, reason_code: str) -> None:
+        """Record a terminal outcome without changing the effective context."""
+        with self._mutation(session_jsonl.HISTORY_JSONL):
+            self._finish_compaction(compaction_id, self._read_context_snapshot(), {
+                "status": status, "reason_code": reason_code,
+            })
+
+    def replace_context_items_sync(
+        self, items: list, *, expected_version: int,
+        compaction_id: str | None = None, compaction_strategy: str | None = None,
+    ) -> int:
         """Compare-and-swap runtime context, preserving UI and routing records."""
         items = copy.deepcopy(items)
         if not isinstance(items, list) or any(
             not isinstance(item, dict) or self._is_injected(item) for item in items
         ):
             raise ValueError("Context replacement requires native message dictionaries")
-        with self._mutation("api_message.json"):
+        with self._storage_guard(), self._mutation(
+            self.context_file.name, *((self.history_file.name,) if compaction_id is not None else ()),
+        ):
             current = self._read_context_snapshot()
             if type(expected_version) is not int or current["context_version"] != expected_version:
                 raise ContextVersionConflict("Effective context changed; retry from a fresh snapshot")
             current["items"] = items
             current["context_version"] += 1
-            write_json(self.context_file, current)
+            self._write_context_snapshot(current)
+            if compaction_id is not None and not self._finish_compaction(compaction_id, current, {
+                "status": "committed", "strategy": compaction_strategy,
+                "context_version_after": current["context_version"], "items_after": len(items),
+            }):
+                raise ContextVersionConflict("Compaction attempt is no longer active")
             return current["context_version"]
 
     async def replace_context_items(self, items: list, *, expected_version: int) -> int:
@@ -613,17 +1137,17 @@ class FileSession(SessionABC):
         instead of guessing which tail the snapshot already covers. This may
         restore previously compacted content; normal request filters still run.
         """
-        with self._mutation("api_message.json"):
+        with self._storage_guard(), self._mutation(*(
+            (self.context_file.name, self.history_file.name) if self._uses_jsonl() else (self.context_file.name,)
+        )):
             if self.context_file.exists():
                 return self._read_context_snapshot()
             try:
-                history = json.loads(self.history_file.read_bytes())
-                if not isinstance(history, dict) or history.get("session_id", self.session_id) != self.session_id:
-                    raise ValueError("invalid history identity")
-                records = history["items"]
-                if not isinstance(records, list) or not all(isinstance(item, dict) for item in records):
-                    raise ValueError("invalid history items")
-                native = [item for item in records if not self._is_injected(item)]
+                records = self._read_history_snapshot(allow_missing_identity=True)
+                native = [
+                    item for item in records
+                    if not self._is_injected(item) and not self._is_ui_only_response(item)
+                ]
                 fallback_reason = None
                 legacy_file = self.session_folder / "api_messages.json"
                 if legacy_file.exists():
@@ -686,7 +1210,7 @@ class FileSession(SessionABC):
             }
             if fallback_reason is not None:
                 data["migration_fallback_reason"] = fallback_reason
-            write_json(self.context_file, data)
+            self._write_context_snapshot(data)
         if fallback_reason is not None:
             logger.warning(
                 "[effective-context][migration] session=%s action=rebuild_from_history "
@@ -702,6 +1226,8 @@ class FileSession(SessionABC):
 
     def _read_session_data(self) -> list[TResponseInputItem]:
         """Read session data from file."""
+        if self._uses_jsonl():
+            return self._read_history_snapshot()
         if not self.session_file.exists():
             return []
         
@@ -713,8 +1239,54 @@ class FileSession(SessionABC):
             # Return empty list if file is corrupted or unreadable
             return []
 
-    def _write_session_data(self, items: list[TResponseInputItem]) -> None:
+    def _write_session_data(
+        self, items: list[TResponseInputItem], *, prepended: int = 0,
+        replacement_records: list[dict] | None = None,
+        submission: tuple[int, str] | None = None,
+    ) -> None:
         """Write session data to file and update signature snapshot."""
+        if self._uses_jsonl():
+            header, rows = self._read_jsonl_history()
+            last_seq = header["last_seq"]
+            if replacement_records is not None:
+                try:
+                    session_jsonl.validate_history_rows(replacement_records, last_seq)
+                except ValueError as error:
+                    raise SessionStorageError("Invalid checkpoint history records") from error
+                rows = replacement_records
+            observed_at = session_jsonl.timestamp()
+            previous = {row["item_index"] + prepended: row for row in rows if row["type"] == "message"}
+            retained = [row for row in rows if row["type"] != "message"]
+            turn_id = session_jsonl.current_turn_id(self)
+            request_id = session_jsonl.current_request_id(self)
+            for index, item in enumerate(items):
+                row = previous.get(index)
+                if row is not None and (prepended or row["payload"] == item):
+                    retained.append({**row, "item_index": index, "payload": item})
+                else:
+                    last_seq += 1
+                    event = session_jsonl.message_event(
+                        item, seq=last_seq, index=index, source="backend", observed_at=observed_at,
+                    )
+                    if turn_id is not None and index >= prepended and replacement_records is None:
+                        event["turn_id"] = turn_id
+                        if request_id is not None:
+                            event["request_id"] = request_id
+                    if submission is not None and index == submission[0]:
+                        event["submission_id"] = submission[1]
+                    retained.append(event)
+            retained.sort(key=lambda row: row["seq"])
+            session_jsonl.write_history(
+                self.history_file, self.session_id, retained, last_seq=last_seq,
+                has_context_snapshot=header["has_context_snapshot"],
+            )
+        else:
+            self._write_legacy_history(items)
+
+        native_items = [item for item in items if not self._is_injected(item)]
+        self._write_signature_file(compute_last_item_signature(native_items), len(native_items))
+
+    def _write_legacy_history(self, items: list[TResponseInputItem]) -> None:
         session_data = {
             'session_id': self.session_id,
             'items': items
@@ -734,11 +1306,6 @@ class FileSession(SessionABC):
                 temp_file.unlink()
             raise
         
-        # Persist signature snapshot to file after successful write
-        native_items = [i for i in items if not self._is_injected(i)]
-        sig = compute_last_item_signature(native_items)
-        self._write_signature_file(sig, len(native_items))
-
     def _write_signature_file(self, signature: str, native_count: int) -> None:
         """Persist signature and native item count to a sidecar file."""
         sig_file = self.session_folder / "signature.json"
@@ -800,10 +1367,10 @@ class FileSession(SessionABC):
                 _t_start = time.perf_counter()
                 items = self._read_session_data()
                 _t_read = time.perf_counter()
-                # Filter out injected messages from other sessions
+                # Legacy history can also contain display-only records.
                 native_items = [
                     item for item in items
-                    if not self._is_injected(item)
+                    if not self._is_injected(item) and not self._is_ui_only_response(item)
                 ]
                 _t_filter = time.perf_counter()
                 logger.debug(
@@ -844,20 +1411,20 @@ class FileSession(SessionABC):
             try:
                 with open(api_messages_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
-            except (OSError, json.JSONDecodeError) as e:
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError) as e:
                 logger.warning(
                     "read api_messages.json failed (session=%s): %s",
                     self.session_id, e,
                 )
                 return None, -1
 
-            messages = data.get("api_messages")
+            messages = data.get("api_messages") if isinstance(data, dict) else None
             if not isinstance(messages, list):
                 return None, -1
 
             try:
                 last_index = int(data.get("last_index", -1))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 last_index = -1
             return messages, last_index
 
@@ -932,10 +1499,11 @@ class FileSession(SessionABC):
         return items
 
     async def get_all_items(self, limit: int | None = None) -> list[TResponseInputItem]:
-        """Retrieve the full conversation history including injected messages.
+        """Retrieve runtime items and the cross-session records used for routing.
 
-        Unlike get_items(), this method returns all messages including those
-        injected from other sessions via inject_items().
+        Prepared sessions return effective context followed by routing records.
+        Legacy sessions return history in storage order. Use get_history_items()
+        to read the full history in either format.
 
         Args:
             limit: Maximum number of items to retrieve. If None, retrieves all items.
@@ -949,7 +1517,7 @@ class FileSession(SessionABC):
                 if self.context_file.exists():
                     snapshot = self._read_context_snapshot()
                     return self._limit_items(snapshot["items"] + snapshot["routed_items"], limit)
-                items = self._read_session_data()
+                items = [item for item in self._read_session_data() if not self._is_ui_only_response(item)]
                 return self._limit_items(items, limit)
 
         return await asyncio.to_thread(_get_all_items_sync)
@@ -988,7 +1556,7 @@ class FileSession(SessionABC):
     ) -> None:
         """Inject external messages from another session into this session's history.
 
-        Injected messages are tagged with metadata and stored inline in api_history.json.
+        Injected messages are tagged with metadata and stored in history.
         They are invisible to the agent system (filtered out by get_items()) but can be
         retrieved via get_all_items().
 
@@ -1019,8 +1587,7 @@ class FileSession(SessionABC):
                 if position == "prepend":
                     seq = len(tagged_items)
                 else:
-                    seq = (len(context["items"]) + len(context["routed_items"])
-                           if context is not None else len(current_items)) + len(tagged_items)
+                    seq = len(current_items) + len(tagged_items)
 
                 item['_injected'] = True
                 item['_source_session_id'] = source_session_id
@@ -1031,19 +1598,20 @@ class FileSession(SessionABC):
             if position == "prepend":
                 merged = tagged_items + current_items
                 # Re-calculate _injected_seq for all injected items based on final positions
-                seq_counter = 0
                 for i, it in enumerate(merged):
                     if self._is_injected(it):
                         it['_injected_seq'] = i
             else:
                 merged = current_items + tagged_items
 
-            self._write_session_data(merged)
+            if position == "prepend" and self._uses_jsonl():
+                self._write_session_data(merged, prepended=len(tagged_items))
+            else:
+                self._write_session_data(merged)
             if context is not None:
-                context["routed_items"] = (tagged_items + context["routed_items"] if position == "prepend"
-                                           else context["routed_items"] + tagged_items)
+                context["routed_items"] = [item for item in merged if self._is_injected(item)]
                 context["context_version"] += 1
-                write_json(self.context_file, context)
+                self._write_context_snapshot(context)
             self._update_metadata(merged)
 
             # Persist inject_info so cross-session routing survives restarts.
@@ -1056,34 +1624,8 @@ class FileSession(SessionABC):
                 )
 
     def _write_inject_info(self, source_session_id: str, content: object) -> None:
-        """Persist IPC injection metadata to inject_info.json atomically.
-
-        Uses tmp-file + os.replace for crash safety; falls back to default=str
-        when content contains non JSON-serializable objects. Caller is expected
-        to already hold the shared storage lock.
-        """
-        tmp = self._inject_info_file.with_suffix(".json.tmp")
-        try:
-            data = {"source_session_id": source_session_id, "content": content}
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, default=str)
-                f.flush()
-                try:
-                    os.fsync(f.fileno())
-                except OSError:
-                    # fsync may fail on some filesystems; best-effort only
-                    pass
-            os.replace(tmp, self._inject_info_file)
-        except Exception as e:
-            logger.warning(
-                "write inject_info failed (session=%s): %s",
-                self.session_id, e,
-            )
-            try:
-                if tmp.exists():
-                    tmp.unlink()
-            except Exception:
-                pass
+        """Persist the routing marker as part of the caller's storage transaction."""
+        write_json(self._inject_info_file, {"source_session_id": source_session_id, "content": content})
 
     def get_inject_info(self) -> Optional[tuple[str, Any]]:
         """Read pending IPC injection metadata from inject_info.json.
@@ -1105,8 +1647,8 @@ class FileSession(SessionABC):
         try:
             with open(self._inject_info_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            source_session_id = data.get("source_session_id", "")
-            if not source_session_id:
+            source_session_id = data.get("source_session_id") if isinstance(data, dict) else None
+            if not isinstance(source_session_id, str) or not source_session_id:
                 return None
             return source_session_id, data.get("content")
         except Exception as e:
@@ -1117,15 +1659,8 @@ class FileSession(SessionABC):
             return None
 
     def _clear_inject_info_unlocked(self) -> None:
-        """Internal helper; the caller must hold the shared storage lock."""
-        try:
-            if self._inject_info_file.exists():
-                self._inject_info_file.unlink()
-        except Exception as e:
-            logger.debug(
-                "clear inject_info failed (session=%s): %s",
-                self.session_id, e,
-            )
+        """Remove the marker as part of the caller's storage transaction."""
+        self._inject_info_file.unlink(missing_ok=True)
 
     def _sync_inject_info_with_last_unlocked(self, items: list) -> None:
         """Re-sync inject_info.json with the current last item of ``items``.
@@ -1175,9 +1710,7 @@ class FileSession(SessionABC):
 
         with self._mutation():
             if self.context_file.exists():
-                import uuid
-
-                batch = uuid.uuid4().hex
+                batch = uuid4().hex
                 self.append_context_items_sync(items, message_ids=[f"append:{batch}:{index}" for index in range(len(items))])
                 return
             _t_start = time.perf_counter()
@@ -1273,8 +1806,11 @@ class FileSession(SessionABC):
                     context["routed_items"] = []
                     context["context_version"] += 1
                     context["restore_generation"] = context.get("restore_generation", 0) + 1
-                    write_json(self.context_file, context)
-                if self.context_file.exists():
+                    self._write_context_snapshot(context)
+                if self._uses_jsonl():
+                    self._write_session_data([], replacement_records=[])
+                    self._history_change("clear")
+                elif self.context_file.exists():
                     self._write_session_data([])
                 else:
                     self.session_file.unlink(missing_ok=True)
@@ -1311,7 +1847,11 @@ class FileSession(SessionABC):
                 ]
 
                 if not injected_items:
-                    self._write_session_data(items)
+                    if self._uses_jsonl():
+                        self._write_session_data(items, replacement_records=[])
+                        self._history_change("reset")
+                    else:
+                        self._write_session_data(items)
                     self._invalidate_prepared_context()
                     self._update_metadata(items)
                     # No injected items preserved — tail cannot be injected.
@@ -1325,7 +1865,11 @@ class FileSession(SessionABC):
                     insert_pos = max(0, min(seq, len(merged)))
                     merged.insert(insert_pos, inj)
 
-                self._write_session_data(merged)
+                if self._uses_jsonl():
+                    self._write_session_data(merged, replacement_records=[])
+                    self._history_change("reset")
+                else:
+                    self._write_session_data(merged)
                 self._invalidate_prepared_context()
                 self._update_metadata(merged)
                 # Re-sync with the new tail — if an injected item ended up

@@ -1,0 +1,1373 @@
+diff --git a/Sources/NotchNotes/AppDelegate.swift b/Sources/NotchNotes/AppDelegate.swift
+index a4dc6f7..edd674b 100644
+--- a/Sources/NotchNotes/AppDelegate.swift
++++ b/Sources/NotchNotes/AppDelegate.swift
+@@ -119,6 +118,0 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+-        appMenu.addItem(.separator())
+-
+-        let quitItem = NSMenuItem(title: strings.quitNotchNotes, action: #selector(quit), keyEquivalent: "q")
+-        quitItem.target = self
+-        appMenu.addItem(quitItem)
+-
+@@ -140,26 +133,0 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+-        let launchItem = NSMenuItem(
+-            title: resolvedStrings.launchAtLogin,
+-            action: #selector(toggleLaunchAtLogin),
+-            keyEquivalent: ""
+-        )
+-        launchItem.target = self
+-        launchItem.state = (activeSettingsStore?.isLaunchAtLoginEnabled == true) ? .on : .off
+-        menu.addItem(launchItem)
+-        launchAtLoginMenuItem = launchItem
+-
+-        let installCLIItem = NSMenuItem(
+-            title: resolvedStrings.installCLICommand,
+-            action: #selector(installCLICommandFromMenu),
+-            keyEquivalent: ""
+-        )
+-        installCLIItem.target = self
+-        menu.addItem(installCLIItem)
+-
+-        let copySkillPromptItem = NSMenuItem(
+-            title: resolvedStrings.copyAgentSkillPrompt,
+-            action: #selector(copyAgentSkillPromptFromMenu),
+-            keyEquivalent: ""
+-        )
+-        copySkillPromptItem.target = self
+-        menu.addItem(copySkillPromptItem)
+-
+@@ -271,10 +238,0 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+-        menu.addItem(.separator())
+-
+-        let quitItem = NSMenuItem(
+-            title: resolvedStrings.quitNotchNotes,
+-            action: #selector(quit),
+-            keyEquivalent: "q"
+-        )
+-        quitItem.target = self
+-        menu.addItem(quitItem)
+-
+@@ -676,39 +633,0 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+-    @objc func copyAgentSkillPromptFromMenu() {
+-        copyAgentSkillPrompt(to: .general)
+-        guard settingsStoreOverrideForTesting == nil else { return }
+-        let alert = NSAlert()
+-        alert.alertStyle = .informational
+-        alert.messageText = strings.agentSkillPromptCopiedTitle
+-        alert.informativeText = strings.agentSkillPromptCopiedMessage
+-        alert.addButton(withTitle: strings.ok)
+-        NSApp.activate(ignoringOtherApps: true)
+-        alert.runModal()
+-    }
+-
+-    @objc func installCLICommandFromMenu() {
+-        let title: String
+-        let message: String
+-        let style: NSAlert.Style
+-        do {
+-            let result = try CLIInstaller.install()
+-            style = .informational
+-            title = strings.cliInstalledTitle
+-            message = strings.cliInstallSuccessMessage(for: result)
+-        } catch {
+-            style = .warning
+-            title = strings.couldNotInstallCLITitle
+-            message = strings.cliInstallErrorMessage(for: error)
+-        }
+-        guard settingsStoreOverrideForTesting == nil else { return }
+-        let alert = NSAlert()
+-        alert.alertStyle = style
+-        alert.messageText = title
+-        alert.informativeText = message
+-        alert.addButton(withTitle: strings.ok)
+-        NSApp.activate(ignoringOtherApps: true)
+-        alert.runModal()
+-    }
+-
+-    @objc private func quit() {
+-        NSApp.terminate(nil)
+-    }
+diff --git a/Sources/NotchNotes/AppLocalization.swift b/Sources/NotchNotes/AppLocalization.swift
+index 44e0f56..47fd690 100644
+--- a/Sources/NotchNotes/AppLocalization.swift
++++ b/Sources/NotchNotes/AppLocalization.swift
+@@ -45,15 +44,0 @@ struct AppStrings: Sendable {
+-    func openTriggerHeader(_ modeTitle: String) -> String {
+-        isChinese ? "打开方式 · \(modeTitle)" : "Open NotchNotes · \(modeTitle)"
+-    }
+-
+-    func triggerModeTitle(_ mode: TriggerMode) -> String {
+-        switch mode {
+-        case .hover:
+-            return isChinese ? "悬停" : "Hover"
+-        case .click:
+-            return isChinese ? "点击" : "Click"
+-        case .menuBar:
+-            return isChinese ? "仅菜单栏" : "Menu Bar Only"
+-        }
+-    }
+-
+diff --git a/Sources/NotchNotes/AppSettingsStore.swift b/Sources/NotchNotes/AppSettingsStore.swift
+index d20a176..220bcc9 100644
+--- a/Sources/NotchNotes/AppSettingsStore.swift
++++ b/Sources/NotchNotes/AppSettingsStore.swift
+@@ -6,27 +5,0 @@ import Foundation
+-enum TriggerMode: String, CaseIterable, Identifiable {
+-    case hover
+-    case click
+-    case menuBar
+-
+-    var id: String { rawValue }
+-
+-    var title: String {
+-        title(for: .english)
+-    }
+-
+-    func title(for language: AppLanguage) -> String {
+-        AppStrings(language: language).triggerModeTitle(self)
+-    }
+-
+-    var systemImage: String {
+-        switch self {
+-        case .hover:
+-            return "cursorarrow.motionlines"
+-        case .click:
+-            return "cursorarrow.click.2"
+-        case .menuBar:
+-            return "menubar.rectangle"
+-        }
+-    }
+-}
+-
+@@ -139,5 +111,0 @@ final class AppSettingsStore: ObservableObject {
+-    @Published var triggerMode: TriggerMode {
+-        didSet {
+-            defaults.set(triggerMode.rawValue, forKey: Self.triggerModeKey)
+-        }
+-    }
+@@ -196 +163,0 @@ final class AppSettingsStore: ObservableObject {
+-    private static let triggerModeKey = "notchNotes.triggerMode"
+@@ -274,2 +240,0 @@ final class AppSettingsStore: ObservableObject {
+-        let rawMode = defaults.string(forKey: Self.triggerModeKey)
+-        triggerMode = rawMode.flatMap(TriggerMode.init(rawValue:)) ?? .hover
+diff --git a/Sources/NotchNotes/EditorInteractionState.swift b/Sources/NotchNotes/EditorInteractionState.swift
+index 090a3ce..524c855 100644
+--- a/Sources/NotchNotes/EditorInteractionState.swift
++++ b/Sources/NotchNotes/EditorInteractionState.swift
+@@ -57,0 +58 @@ final class EditorInteractionState: ObservableObject {
++    @Published private(set) var laidOutContentHeight: CGFloat = 40
+@@ -102,0 +104 @@ final class EditorInteractionState: ObservableObject {
++            updateLaidOutContentHeight(in: textView)
+@@ -109,0 +112,16 @@ final class EditorInteractionState: ObservableObject {
++    private func updateLaidOutContentHeight(in textView: NSTextView) {
++        guard let layout = textView.textLayoutManager else { return }
++        var lastLineBottom: CGFloat = 0
++        layout.enumerateTextLayoutFragments(
++            from: layout.documentRange.location,
++            options: [.ensuresLayout, .ensuresExtraLineFragment]
++        ) { fragment in
++            lastLineBottom = max(lastLineBottom, fragment.layoutFragmentFrame.maxY)
++            return lastLineBottom < 720
++        }
++        let height = ceil(lastLineBottom + textView.textContainerInset.height * 2 + 4)
++        if height.isFinite, height != laidOutContentHeight {
++            laidOutContentHeight = height
++        }
++    }
++
+@@ -1090,0 +1109 @@ struct EditorFocusBinder: NSViewRepresentable {
++    var documentText = ""
+diff --git a/Sources/NotchNotes/IPCServer.swift b/Sources/NotchNotes/IPCServer.swift
+index b236558..5c2e4d6 100644
+--- a/Sources/NotchNotes/IPCServer.swift
++++ b/Sources/NotchNotes/IPCServer.swift
+@@ -13,0 +14,2 @@ final class NotchNotesIPCServer {
++    private let dictation = SiadaNoteDictation.shared
++    var onDockNote: ((SiadaDockNoteOrigin) -> Bool)?
+@@ -128,0 +131,4 @@ final class NotchNotesIPCServer {
++            case .siadaDictation:
++                guard let id = request.dictationSession, let phase = request.dictationPhase else { return .failure("Invalid dictation request.") }
++                return IPCResponse(ok: dictation.handle(id: id, phase: phase, text: request.text,
++                                                        tab: store.activeTabID))
+@@ -271 +277,5 @@ final class NotchNotesIPCServer {
+-                let isExpanded = onPanelAction(command)
++                let isExpanded = if command == .open, let origin = request.dockNote, let onDockNote {
++                    onDockNote(origin)
++                } else {
++                    onPanelAction(command)
++                }
+diff --git a/Sources/NotchNotes/NotchPanelController.swift b/Sources/NotchNotes/NotchPanelController.swift
+index 86e56a8..306a1c1 100644
+--- a/Sources/NotchNotes/NotchPanelController.swift
++++ b/Sources/NotchNotes/NotchPanelController.swift
+@@ -7 +6,0 @@ final class NotchPanel: NSPanel, NSWindowDelegate {
+-    var onTriggerClick: ((NSEvent) -> Bool)?
+@@ -64,0 +64,5 @@ final class NotchPanel: NSPanel, NSWindowDelegate {
++    var onSave: ((Bool) -> Bool)?
++    var onKeyChange: ((Bool) -> Void)?
++
++    func windowDidBecomeKey(_ notification: Notification) { onKeyChange?(true) }
++    func windowDidResignKey(_ notification: Notification) { onKeyChange?(false) }
+@@ -71,2 +75 @@ final class NotchPanel: NSPanel, NSWindowDelegate {
+-        if event.type == .leftMouseDown, onTriggerClick?(event) == true { return }
+-        if event.type == .keyDown, event.keyCode == 53 {
++        if event.type == .keyDown {
+@@ -74 +77,4 @@ final class NotchPanel: NSPanel, NSWindowDelegate {
+-            if !isComposingText, onEscape?() == true {
++            if event.keyCode == 53, !isComposingText, onEscape?() == true { return }
++            if SiadaNotchSaveShortcut.matches(
++                keyCode: event.keyCode, modifiers: event.modifierFlags, isComposing: isComposingText
++            ), onSave?(event.isARepeat) == true {
+@@ -104,101 +109,0 @@ class TransparentHitHostingView<Content: View>: FirstMouseHostingView<Content> {
+-@MainActor
+-final class CompactFileDropHostingView<Content: View>: TransparentHitHostingView<Content> {
+-    var onFileDragTargeted: ((Bool) -> Void)?
+-    var onFilesDropped: (([URL]) -> Bool)?
+-
+-    private var isFileDragTargeted = false
+-
+-    required init(rootView: Content) {
+-        super.init(rootView: rootView)
+-        registerForDraggedTypes([.fileURL])
+-    }
+-
+-    @available(*, unavailable)
+-    required init?(coder: NSCoder) {
+-        fatalError("init(coder:) has not been implemented")
+-    }
+-
+-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+-        guard supportsFileURLs(sender.draggingPasteboard) else { return [] }
+-        setFileDragTargeted(true)
+-        return .copy
+-    }
+-
+-    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+-        supportsFileURLs(sender.draggingPasteboard) ? .copy : []
+-    }
+-
+-    override func draggingExited(_ sender: NSDraggingInfo?) {
+-        setFileDragTargeted(false)
+-    }
+-
+-    override func draggingEnded(_ sender: NSDraggingInfo) {
+-        setFileDragTargeted(false)
+-    }
+-
+-    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+-        supportsFileURLs(sender.draggingPasteboard)
+-    }
+-
+-    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+-        defer { setFileDragTargeted(false) }
+-        let urls = FileDropPasteboardReader.fileURLs(from: sender.draggingPasteboard)
+-        guard !urls.isEmpty else { return false }
+-        return onFilesDropped?(urls) ?? false
+-    }
+-
+-    private func supportsFileURLs(_ pasteboard: NSPasteboard) -> Bool {
+-        pasteboard.availableType(from: [.fileURL]) != nil
+-    }
+-
+-    private func setFileDragTargeted(_ isTargeted: Bool) {
+-        guard isFileDragTargeted != isTargeted else { return }
+-        isFileDragTargeted = isTargeted
+-        onFileDragTargeted?(isTargeted)
+-    }
+-}
+-
+-@MainActor
+-struct FileDragTrackingState {
+-    private(set) var mouseDownLocation: NSPoint?
+-    private(set) var mouseDownPasteboardChangeCount: Int?
+-    private(set) var didReachActivationDistance = false
+-
+-    mutating func mouseDown(at location: NSPoint, pasteboardChangeCount: Int) {
+-        mouseDownLocation = location
+-        mouseDownPasteboardChangeCount = pasteboardChangeCount
+-        didReachActivationDistance = false
+-    }
+-
+-    mutating func mouseDragged(to location: NSPoint) {
+-        guard let mouseDownLocation else { return }
+-        if FileDragGesturePolicy.shouldBegin(from: mouseDownLocation, to: location) {
+-            didReachActivationDistance = true
+-        }
+-    }
+-
+-    mutating func mouseUp() {
+-        mouseDownLocation = nil
+-        mouseDownPasteboardChangeCount = nil
+-        didReachActivationDistance = false
+-    }
+-
+-    func shouldTreatAsFileDrag(
+-        at point: NSPoint,
+-        isLeftMouseButtonDown: Bool,
+-        pasteboard: NSPasteboard,
+-        fileDropFrame: NSRect
+-    ) -> Bool {
+-        guard isLeftMouseButtonDown,
+-              didReachActivationDistance,
+-              let mouseDownPasteboardChangeCount,
+-              pasteboard.changeCount != mouseDownPasteboardChangeCount,
+-              FileDropPasteboardReader.containsFileURLs(pasteboard),
+-              NotchGeometry.containsPoint(point, in: fileDropFrame, inclusiveMaxEdge: true) else {
+-            return false
+-        }
+-
+-        return true
+-    }
+-}
+-
+@@ -216 +120,0 @@ final class NotchPanelController: NSObject {
+-    private let hotPanel: NotchPanel
+@@ -220,13 +123,0 @@ final class NotchPanelController: NSObject {
+-    private var suppressHoverUntilExit = false
+-    // Only mouse events participate in deduplication. A Space notification can
+-    // be delivered after the user has already clicked in the destination Space.
+-    private var lastTriggerEvent: TimeInterval = -.infinity
+-    // A click swallowed by the Space transition can be seen by Quartz before
+-    // AppKit delivers it to a window. Keep one opening intent through landing.
+-    private struct OpeningClick {
+-        let time: TimeInterval
+-        var needsLanding = true
+-        var confirmedAtNotch = false
+-        var lastDisplacedAt: TimeInterval?
+-    }
+-    private var pendingOpeningClick: OpeningClick?
+@@ -235,5 +125,0 @@ final class NotchPanelController: NSObject {
+-    private var lastTriggerProbe: TimeInterval = -.infinity
+-    private var previousPointer: NSPoint?
+-    private var lastOutsideDown: TimeInterval = -.infinity
+-    private var lastPolledDown: TimeInterval = -.infinity
+-    private var previousDownCount = CGEventSource.counterForEventType(.combinedSessionState, eventType: .leftMouseDown)
+@@ -243,2 +129 @@ final class NotchPanelController: NSObject {
+-    private var hotHostingView: CompactFileDropHostingView<CompactNotchView>?
+-    private var mousePollingTimer: Timer?
++    private var fullScreenPollingTimer: Timer?
+@@ -250,5 +134,0 @@ final class NotchPanelController: NSObject {
+-    private var activeHotDisplayID: CGDirectDisplayID?
+-    private var isRevealedForFileDrag = false
+-    private var fileDragTrackingState = FileDragTrackingState()
+-    private var activeMenuTrackingCount = 0
+-    private var collapseTask: DispatchWorkItem?
+@@ -270,2 +149,0 @@ final class NotchPanelController: NSObject {
+-    /// A drawer the user opened on purpose (menu bar icon, click trigger, menu
+-    /// command, or a click inside a preview), as opposed to a passive hover preview.
+@@ -288,4 +165,0 @@ final class NotchPanelController: NSObject {
+-    var currentHotFrame: NSRect {
+-        hotPanel.frame
+-    }
+-
+@@ -327 +200,0 @@ final class NotchPanelController: NSObject {
+-        hotPanel = NotchPanel(previous: nil)
+@@ -345 +217,0 @@ final class NotchPanelController: NSObject {
+-        configurePanel(hotPanel)
+@@ -351 +223 @@ final class NotchPanelController: NSObject {
+-            startMousePolling()
++            startFullScreenPolling()
+@@ -366,0 +239,3 @@ final class NotchPanelController: NSObject {
++            ipcServer?.onDockNote = { [weak self] origin in
++                self?.openDockNote(origin) ?? false
++            }
+@@ -370,0 +246,18 @@ final class NotchPanelController: NSObject {
++    private func openDockNote(_ origin: SiadaDockNoteOrigin) -> Bool {
++        let displayID = CGDirectDisplayID(truncatingIfNeeded: origin.displayID)
++        guard let screen = NSScreen.screens.first(where: { $0.displayID == displayID }) ?? resolveScreen()
++        else { return false }
++        if isExpanded && (drawerState.dockEdge != origin.edge || activeExpandedDisplayID != screen.displayID) {
++            collapse(animated: false)
++        }
++        drawerState.dockEdge = origin.edge
++        let animate = origin.flash && !isExpanded && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
++        drawerState.delayDockEntrance = animate
++        if animate {
++            SiadaDockFlash.show(from: origin, on: screen)
++        }
++        expand(animated: animate, on: screen)
++        drawerState.delayDockEntrance = false
++        return isExpanded
++    }
++
+@@ -378,2 +270,0 @@ final class NotchPanelController: NSObject {
+-        activeHotDisplayID = screen?.displayID
+-        isRevealedForFileDrag = false
+@@ -382,7 +272,0 @@ final class NotchPanelController: NSObject {
+-        hotPanel.placeAtNotch(hotFrame(for: layout, on: screen))
+-        hotPanel.allowsKeyActivation = false
+-        if startsEventMonitoring && settingsStore.triggerMode != .menuBar {
+-            hotPanel.orderFrontRegardless()
+-        } else {
+-            hotPanel.orderOut(nil)
+-        }
+@@ -399 +283 @@ final class NotchPanelController: NSObject {
+-    func expand(animated: Bool, activate: Bool = true, on explicitScreen: NSScreen? = nil) {
++    func expand(animated: Bool, on explicitScreen: NSScreen? = nil) {
+@@ -405,9 +289,4 @@ final class NotchPanelController: NSObject {
+-            finishFileDragRevealIfNeeded()
+-            if activate {
+-                if editorInteractionState.hasKeyboardFocus(requireActiveKeyWindow: startsEventMonitoring) {
+-                    drawerPanel.allowsKeyActivation = true
+-                    if startsEventMonitoring {
+-                        drawerPanel.makeKeyAndOrderFront(nil)
+-                    }
+-                } else {
+-                    activateEditor()
++            if editorInteractionState.hasKeyboardFocus(requireActiveKeyWindow: startsEventMonitoring) {
++                drawerPanel.allowsKeyActivation = true
++                if startsEventMonitoring {
++                    drawerPanel.makeKeyAndOrderFront(nil)
+@@ -414,0 +294,2 @@ final class NotchPanelController: NSObject {
++            } else {
++                activateEditor()
+@@ -422 +302,0 @@ final class NotchPanelController: NSObject {
+-        cancelCollapse()
+@@ -424 +303,0 @@ final class NotchPanelController: NSObject {
+-        isRevealedForFileDrag = false
+@@ -429,13 +308 @@ final class NotchPanelController: NSObject {
+-        if activate {
+-            activateEditor()
+-        } else {
+-            // Hover previews must remain passive. SwiftUI/AppKit descendants may
+-            // ask their window for first-responder status while they are rebuilt;
+-            // refusing key/main status here keeps that internal work from taking
+-            // keyboard focus away from the app the user is typing in.
+-            drawerPanel.allowsKeyActivation = false
+-            if startsEventMonitoring {
+-                drawerPanel.orderFrontRegardless()
+-            }
+-        }
+-        hotPanel.orderOut(nil)
++        activateEditor()
+@@ -443 +309,0 @@ final class NotchPanelController: NSObject {
+-        guard activate else { return }
+@@ -454 +319,0 @@ final class NotchPanelController: NSObject {
+-    /// A passive hover preview is promoted to an activated drawer instead of closing.
+@@ -467 +331,0 @@ final class NotchPanelController: NSObject {
+-        pendingOpeningClick = nil
+@@ -470 +333,0 @@ final class NotchPanelController: NSObject {
+-        cancelCollapse()
+@@ -473 +335,0 @@ final class NotchPanelController: NSObject {
+-        suppressHoverUntilExit = true
+@@ -487 +348,0 @@ final class NotchPanelController: NSObject {
+-        isRevealedForFileDrag = false
+@@ -495,3 +355,0 @@ final class NotchPanelController: NSObject {
+-            let screen = self.resolveScreen()
+-            let layout = self.layout(for: screen)
+-            self.activeHotDisplayID = screen?.displayID
+@@ -499,5 +356,0 @@ final class NotchPanelController: NSObject {
+-            self.rebuildHotContent(layout: layout)
+-            self.hotPanel.placeAtNotch(self.hotFrame(for: layout, on: screen))
+-            if self.startsEventMonitoring && self.settingsStore.triggerMode != .menuBar {
+-                self.hotPanel.orderFrontRegardless()
+-            }
+@@ -511 +364 @@ final class NotchPanelController: NSObject {
+-            expand(animated: true, activate: true)
++            expand(animated: true)
+@@ -518 +371 @@ final class NotchPanelController: NSObject {
+-                expand(animated: true, activate: true)
++                expand(animated: true)
+@@ -546 +399 @@ final class NotchPanelController: NSObject {
+-        expand(animated: true, activate: true)
++        expand(animated: true)
+@@ -550 +402,0 @@ final class NotchPanelController: NSObject {
+-        panel.appearance = NSAppearance(named: .darkAqua)
+@@ -557 +409 @@ final class NotchPanelController: NSObject {
+-        panel.collectionBehavior.insert(panel === hotPanel ? .canJoinAllSpaces : .moveToActiveSpace)
++        panel.collectionBehavior.insert(.moveToActiveSpace)
+@@ -566 +417,0 @@ final class NotchPanelController: NSObject {
+-        rebuildHotContent(layout: layout)
+@@ -592,28 +442,0 @@ final class NotchPanelController: NSObject {
+-    private func rebuildHotContent(layout: NotchLayout) {
+-        let hotView = CompactNotchView(layout: layout, settingsStore: settingsStore)
+-        if let hotHostingView {
+-            hotHostingView.rootView = hotView
+-            configureCompactFileDropCallbacks(hotHostingView)
+-        } else {
+-            let host = CompactFileDropHostingView(rootView: hotView)
+-            configureCompactFileDropCallbacks(host)
+-            host.translatesAutoresizingMaskIntoConstraints = true
+-            host.autoresizingMask = [.width, .height]
+-            host.wantsLayer = true
+-            host.layer?.masksToBounds = true
+-            hotPanel.contentView = host
+-            hotHostingView = host
+-        }
+-    }
+-
+-    private func configureCompactFileDropCallbacks(
+-        _ host: CompactFileDropHostingView<CompactNotchView>
+-    ) {
+-        host.onFileDragTargeted = { [weak self] isTargeted in
+-            self?.handleFileDragTargeted(isTargeted)
+-        }
+-        host.onFilesDropped = { [weak self] urls in
+-            self?.receiveDroppedFiles(urls) ?? false
+-        }
+-    }
+-
+@@ -627,3 +450,8 @@ final class NotchPanelController: NSObject {
+-        let animation: Animation = expanded
+-            ? .spring(response: 0.28, dampingFraction: 0.86)
+-            : .easeOut(duration: 0.16)
++        let animation: Animation
++        if expanded && drawerState.delayDockEntrance {
++            animation = .easeOut(duration: 0.18).delay(SiadaDockFlash.handoffDelay)
++        } else if expanded {
++            animation = .spring(response: 0.28, dampingFraction: 0.86)
++        } else {
++            animation = .easeOut(duration: 0.16)
++        }
+@@ -637 +465 @@ final class NotchPanelController: NSObject {
+-    private func startMousePolling() {
++    private func startFullScreenPolling() {
+@@ -641 +469 @@ final class NotchPanelController: NSObject {
+-            selector: #selector(mousePollingTick),
++            selector: #selector(fullScreenPollingTick),
+@@ -646 +474 @@ final class NotchPanelController: NSObject {
+-        mousePollingTimer = timer
++        fullScreenPollingTimer = timer
+@@ -671 +498,0 @@ final class NotchPanelController: NSObject {
+-            leftButtonDown: CGEventSource.buttonState(.combinedSessionState, button: .left),
+@@ -677,2 +503,0 @@ final class NotchPanelController: NSObject {
+-        leftButtonDown: Bool = false,
+-        now: TimeInterval = ProcessInfo.processInfo.systemUptime,
+@@ -682,6 +507 @@ final class NotchPanelController: NSObject {
+-        if drawerStillOnActiveSpace && pendingOpeningClick?.needsLanding != true {
+-            return
+-        }
+-        let reopen = pendingOpeningClick.map {
+-            now >= $0.time && now - ($0.lastDisplacedAt ?? $0.time) <= 0.85 && (leftButtonDown || $0.needsLanding)
+-        } == true && settingsStore.triggerMode == .click
++        guard !drawerStillOnActiveSpace else { return }
+@@ -689 +508,0 @@ final class NotchPanelController: NSObject {
+-        if reopen { expand(animated: true) }
+@@ -693 +511,0 @@ final class NotchPanelController: NSObject {
+-        pendingOpeningClick = nil
+@@ -699,5 +516,0 @@ final class NotchPanelController: NSObject {
+-        cancelCollapse()
+-        endFileDragTracking()
+-        // A Space transition retires the old drawer. The destination should
+-        // evaluate its first pointer sample even if no exit event was observed.
+-        suppressHoverUntilExit = false
+@@ -708,6 +520,0 @@ final class NotchPanelController: NSObject {
+-        let screen = resolveScreen()
+-        activeHotDisplayID = screen?.displayID
+-        let hotLayout = layout(for: screen)
+-        rebuildHotContent(layout: hotLayout)
+-        hotPanel.placeAtNotch(hotFrame(for: hotLayout, on: screen))
+-        if startsEventMonitoring && settingsStore.triggerMode != .menuBar { hotPanel.orderFrontRegardless() }
+@@ -729 +536,3 @@ final class NotchPanelController: NSObject {
+-        old.onTriggerClick = { _ in true }
++        old.onSave = nil
++        old.onKeyChange = nil
++        drawerState.isKey = false
+@@ -734,21 +542,0 @@ final class NotchPanelController: NSObject {
+-    private func isInTrigger(_ point: NSPoint) -> Bool {
+-        let screen = isExpanded ? activeExpandedScreen() : resolveScreen(for: point)
+-        return NotchGeometry.containsPoint(point, in: activationFrame(on: screen))
+-    }
+-
+-    @discardableResult
+-    func handleTriggerClick(at point: NSPoint, timestamp: TimeInterval) -> Bool {
+-        guard !isModalPanelActive, settingsStore.triggerMode != .menuBar, isInTrigger(point), !isPointInStatusItem(point) else { return false }
+-        guard timestamp > lastTriggerEvent, abs(timestamp - lastPolledDown) > 0.03 else { return true }
+-        lastTriggerEvent = timestamp
+-        if startsEventMonitoring { retireDisplacedDrawer() }
+-        suppressHoverUntilExit = false
+-        if settingsStore.triggerMode == .click {
+-            toggle(animated: true, on: resolveScreen(for: point))
+-            pendingOpeningClick = isExpanded ? OpeningClick(time: timestamp) : nil
+-        } else {
+-            expand(animated: true, on: resolveScreen(for: point))
+-        }
+-        return true
+-    }
+-
+@@ -756,24 +543,0 @@ final class NotchPanelController: NSObject {
+-        hotPanel.onMouseEvent = { [weak self] event in
+-            guard let self else { return }
+-            switch event.type {
+-            case .leftMouseDown:
+-                let clickLocation = self.screenLocation(for: event)
+-                self.beginFileDragTracking(at: clickLocation)
+-                guard self.settingsStore.triggerMode != .menuBar else { return }
+-                self.handleTriggerClick(at: clickLocation, timestamp: event.timestamp)
+-            case .leftMouseDragged:
+-                self.noteFileDragMouseDragged(at: self.screenLocation(for: event))
+-            case .leftMouseUp:
+-                self.recoverTriggerPress(at: self.screenLocation(for: event), release: event.timestamp)
+-                self.endFileDragTracking()
+-            default:
+-                break
+-            }
+-        }
+-
+-        drawerPanel.onTriggerClick = { [weak self] event in
+-            guard let self else { return false }
+-            // Consume a queued mouse-down from the outgoing drawer without activating it.
+-            guard event.window === self.drawerPanel, !self.replaceDrawerBeforeOpening else { return true }
+-            return self.handleTriggerClick(at: self.screenLocation(for: event), timestamp: event.timestamp)
+-        }
+@@ -783,3 +546,0 @@ final class NotchPanelController: NSObject {
+-                self.lastOutsideDown = event.timestamp
+-                self.pendingOpeningClick = nil
+-                self.beginFileDragTracking(at: self.screenLocation(for: event))
+@@ -788,2 +548,0 @@ final class NotchPanelController: NSObject {
+-            } else if event.type == .leftMouseDragged {
+-                self.noteFileDragMouseDragged(at: self.screenLocation(for: event))
+@@ -791,2 +549,0 @@ final class NotchPanelController: NSObject {
+-                self.recoverTriggerPress(at: self.screenLocation(for: event), release: event.timestamp)
+-                self.endFileDragTracking()
+@@ -794 +550,0 @@ final class NotchPanelController: NSObject {
+-                self.resetFileDropState()
+@@ -799,4 +554,0 @@ final class NotchPanelController: NSObject {
+-        hotPanel.onEscape = { [weak self] in
+-            self?.collapse(animated: true, returnFocus: true)
+-            return true
+-        }
+@@ -805,0 +558,9 @@ final class NotchPanelController: NSObject {
++        drawerPanel.onKeyChange = { [weak self] isKey in
++            self?.drawerState.isKey = isKey
++        }
++        drawerState.onClose = { [weak self] returnFocus in self?.collapse(animated: true, returnFocus: returnFocus) }
++        drawerPanel.onSave = { [weak self] isRepeat in
++            guard let self, self.isExpanded else { return false }
++            if !isRepeat { self.drawerState.saveRequests.send() }
++            return true
++        }
+@@ -814,13 +575,5 @@ final class NotchPanelController: NSObject {
+-            self.beginFileDragTracking(at: location)
+-            if !self.isInTrigger(location) {
+-                self.lastOutsideDown = event.timestamp
+-                self.pendingOpeningClick = nil
+-                // Show Desktop translates previously visible windows even after
+-                // they are ordered out. Keep the editor, retire its old window.
+-                if self.drawerPanel.isVisible && !self.isPointInExpandedStayRegion(location)
+-                    && !self.isPointInStatusItem(location) {
+-                    self.renewDrawerAfterOutsideClick = true
+-                }
+-            }
+-            if self.settingsStore.triggerMode == .click {
+-                self.handleTriggerClick(at: location, timestamp: event.timestamp)
++            // Show Desktop translates previously visible windows even after
++            // they are ordered out. Keep the editor, retire its old window.
++            if self.drawerPanel.isVisible && !self.isPointInExpandedStayRegion(location)
++                && !self.isPointInStatusItem(location) {
++                self.renewDrawerAfterOutsideClick = true
+@@ -832 +584,0 @@ final class NotchPanelController: NSObject {
+-            self.noteFileDragMouseDragged(at: self.screenLocation(for: event))
+@@ -839,5 +590,0 @@ final class NotchPanelController: NSObject {
+-            let isCurrentClickSequence = event.timestamp >= self.lastTriggerEvent
+-            if isCurrentClickSequence {
+-                self.recoverTriggerPress(at: location, release: event.timestamp)
+-            }
+-            self.endFileDragTracking()
+@@ -846,3 +593 @@ final class NotchPanelController: NSObject {
+-            self.resetFileDropState()
+-            self.finishFileDragRevealIfNeeded()
+-            guard isCurrentClickSequence, !self.isModalPanelActive, !self.isPointInStatusItem(location) else { return }
++            guard !self.isModalPanelActive, !self.isPointInStatusItem(location) else { return }
+@@ -852,3 +597,5 @@ final class NotchPanelController: NSObject {
+-                self.collapse(animated: true)
+-            } else {
+-                self.handleMouseLocation(location)
++                if self.isDrawerActivated {
++                    self.cancelPendingActivation()
++                } else {
++                    self.collapse(animated: true)
++                }
+@@ -866,6 +612,0 @@ final class NotchPanelController: NSObject {
+-        NotificationCenter.default.addObserver(
+-            self,
+-            selector: #selector(menuTrackingDidEnd),
+-            name: NSMenu.didEndTrackingNotification,
+-            object: nil
+-        )
+@@ -875,23 +615,0 @@ final class NotchPanelController: NSObject {
+-        settingsStore.$triggerMode
+-            .dropFirst()
+-            .sink { [weak self] mode in
+-                guard let self else { return }
+-                self.cancelCollapse()
+-                self.endFileDragTracking()
+-                self.pendingOpeningClick = nil
+-                if mode == .menuBar {
+-                    self.hotPanel.orderOut(nil)
+-                    self.finishFileDragRevealIfNeeded()
+-                } else if !self.isExpanded {
+-                    let screen = self.resolveScreen()
+-                    let layout = self.layout(for: screen)
+-                    self.activeHotDisplayID = screen?.displayID
+-                    self.rebuildHotContent(layout: layout)
+-                    self.hotPanel.placeAtNotch(self.hotFrame(for: layout, on: screen))
+-                    if self.startsEventMonitoring {
+-                        self.hotPanel.orderFrontRegardless()
+-                    }
+-                }
+-            }
+-            .store(in: &settingsCancellables)
+-
+@@ -987,2 +704,0 @@ final class NotchPanelController: NSObject {
+-            activeHotDisplayID = screen?.displayID
+-            hotPanel.placeAtNotch(hotFrame(for: layout, on: screen))
+@@ -1011 +726,0 @@ final class NotchPanelController: NSObject {
+-        cancelCollapse()
+@@ -1015,2 +729,0 @@ final class NotchPanelController: NSObject {
+-        } else {
+-            activeHotDisplayID = screen?.displayID
+@@ -1018 +730,0 @@ final class NotchPanelController: NSObject {
+-        hotPanel.placeAtNotch(hotFrame(for: layout, on: screen))
+@@ -1076,35 +788 @@ final class NotchPanelController: NSObject {
+-    private func confirmOpeningPresentation(at now: TimeInterval) {
+-        guard let click = pendingOpeningClick, !click.confirmedAtNotch,
+-              drawerPanel.isVisible,
+-              let rect = presentedDrawerBounds() else { return }
+-        // A normal click that was already presented at the notch belongs to
+-        // the source page, even if the user immediately starts switching.
+-        let arrived = abs(rect.midX - drawerPanel.frame.midX) <= 1 && drawerPanel.isOnActiveSpace
+-        // Quartz can put the new window at its destination several frames
+-        // before AppKit announces the landing. Keep that click across the
+-        // notification, but remember an off-screen presentation immediately.
+-        recordOpeningPresentation(atNotch: arrived, timestamp: click.time, sampledAt: now)
+-    }
+-
+-    func recordOpeningPresentation(atNotch: Bool, timestamp: TimeInterval, sampledAt: TimeInterval) {
+-        guard let click = pendingOpeningClick, click.time == timestamp, !click.confirmedAtNotch else { return }
+-        if !atNotch {
+-            pendingOpeningClick?.lastDisplacedAt = sampledAt
+-            pendingOpeningClick?.needsLanding = true
+-        } else if sampledAt - (click.lastDisplacedAt ?? click.time) >= 0.12 {
+-            pendingOpeningClick?.confirmedAtNotch = true
+-            pendingOpeningClick?.needsLanding = false
+-        }
+-    }
+-
+-    private func retireDisplacedDrawer() {
+-        guard drawerPanel.isVisible, let display = activeExpandedScreen()?.displayID,
+-              let rect = presentedDrawerBounds(),
+-              abs(rect.minY - CGDisplayBounds(display).minY + currentLayout().expandedTopOffset) > 2 else { return }
+-        // Show Desktop can translate a live panel while NSWindow.frame still
+-        // reports the notch position. Reuse its editor in a new physical window.
+-        retireDrawer()
+-    }
+-
+-    @objc private func mousePollingTick(_ timer: Timer) {
+-        let point = pointerLocationProvider()
++    @objc private func fullScreenPollingTick(_ timer: Timer) {
+@@ -1112 +789,0 @@ final class NotchPanelController: NSObject {
+-        confirmOpeningPresentation(at: now)
+@@ -1114,36 +790,0 @@ final class NotchPanelController: NSObject {
+-        if settingsStore.triggerMode == .hover, isInTrigger(point), now - lastTriggerProbe >= 0.1 {
+-            lastTriggerProbe = now
+-            retireDisplacedDrawer()
+-        }
+-        let count = CGEventSource.counterForEventType(.combinedSessionState, eventType: .leftMouseDown)
+-        defer {
+-            previousDownCount = count
+-            previousPointer = point
+-        }
+-        if count != previousDownCount {
+-            recoverTriggerPress(at: point)
+-        }
+-        handleMouseLocation(point)
+-    }
+-
+-    private func recoverTriggerPress(at point: NSPoint, release: TimeInterval? = nil) {
+-        guard settingsStore.triggerMode == .click, isInTrigger(point) else { return }
+-        let source = CGEventSourceStateID.combinedSessionState
+-        let now = ProcessInfo.processInfo.systemUptime
+-        let age = CGEventSource.secondsSinceLastEventType(source, eventType: .leftMouseDown)
+-        let timestamp = now - age
+-        guard age < 0.35, timestamp > max(lastOutsideDown, lastTriggerEvent) + 0.03,
+-              CGEventSource.secondsSinceLastEventType(source, eventType: .leftMouseDragged) >= age else { return }
+-        if let release {
+-            // This up was delivered at the notch, with no drag since this down.
+-            guard release + 0.03 >= timestamp else { return }
+-        } else {
+-            let moveAge = CGEventSource.secondsSinceLastEventType(source, eventType: .mouseMoved)
+-            let upAge = CGEventSource.secondsSinceLastEventType(source, eventType: .leftMouseUp)
+-            // WindowServer can send a mouseMoved while the button is down at
+-            // the same position during landing. Only motion after release can
+-            // place an unrelated completed click under the current pointer.
+-            guard previousPointer == point || moveAge >= min(upAge, age)
+-                    || CGEventSource.buttonState(source, button: .left) else { return }
+-        }
+-        if handleTriggerClick(at: point, timestamp: timestamp) { lastPolledDown = timestamp }
+@@ -1153,2 +793,0 @@ final class NotchPanelController: NSObject {
+-        activeMenuTrackingCount += 1
+-        cancelCollapse()
+@@ -1161,98 +799,0 @@ final class NotchPanelController: NSObject {
+-        if isExpanded {
+-            handleMouseLocation(NSEvent.mouseLocation)
+-        }
+-    }
+-
+-    @objc private func menuTrackingDidEnd(_ notification: Notification) {
+-        activeMenuTrackingCount = max(0, activeMenuTrackingCount - 1)
+-        guard activeMenuTrackingCount == 0, isExpanded else { return }
+-        handleMouseLocation(NSEvent.mouseLocation)
+-    }
+-
+-    func handleMouseLocation(_ point: NSPoint, pressedMouseButtons: Int = NSEvent.pressedMouseButtons) {
+-        guard isExpanded || settingsStore.triggerMode != .menuBar else { return }
+-
+-        if suppressHoverUntilExit {
+-            if isInTrigger(point) { return }
+-            suppressHoverUntilExit = false
+-        }
+-        if !isExpanded {
+-            let pointerScreen = resolveScreen(for: point)
+-            if settingsStore.displaySelection == .followPointer {
+-                syncHotPanel(to: pointerScreen)
+-            }
+-            let pointerLayout = layout(for: pointerScreen)
+-
+-            if isFileDrag(at: point, on: pointerScreen, layout: pointerLayout) {
+-                activeExpandedDisplayID = pointerScreen?.displayID
+-                hotPanel.placeAtNotch(fileDropFrame(for: pointerLayout, on: pointerScreen))
+-                hotPanel.orderFrontRegardless()
+-                handleFileDragTargeted(true)
+-                return
+-            }
+-
+-            if settingsStore.triggerMode == .hover,
+-               pressedMouseButtons & 1 == 0,
+-               NotchGeometry.containsPoint(point, in: hotFrame(for: pointerLayout, on: pointerScreen)) {
+-                expand(animated: true, activate: false, on: pointerScreen)
+-            }
+-            return
+-        }
+-
+-        if activeMenuTrackingCount > 0 || isModalPanelActive {
+-            cancelCollapse()
+-            return
+-        }
+-
+-        if editorInteractionState.isDraggingSelection {
+-            cancelCollapse()
+-            return
+-        }
+-
+-        if workspaceState.isDraggingShelfItem {
+-            cancelCollapse()
+-            return
+-        }
+-
+-        if workspaceState.isPreviewingShelfItem {
+-            cancelCollapse()
+-            return
+-        }
+-
+-        // Only passive hover previews follow the pointer. An activated drawer
+-        // stays until it is dismissed; keying this off editor focus instead
+-        // let it collapse in the ~0.35s before activateEditor() lands focus.
+-        if settingsStore.triggerMode != .hover || isDrawerActivated {
+-            cancelCollapse()
+-            return
+-        }
+-
+-        if isPointInExpandedStayRegion(point) {
+-            cancelCollapse()
+-        } else {
+-            scheduleCollapse()
+-        }
+-    }
+-
+-    private func scheduleCollapse() {
+-        guard collapseTask == nil else { return }
+-        guard activeMenuTrackingCount == 0, !isModalPanelActive else { return }
+-
+-        let task = DispatchWorkItem { [weak self] in
+-            guard let self else { return }
+-            self.collapseTask = nil
+-            guard self.activeMenuTrackingCount == 0, !self.isModalPanelActive else { return }
+-            guard !self.isDrawerActivated else { return }
+-            guard !self.editorInteractionState.isDraggingSelection else { return }
+-            guard !self.workspaceState.isDraggingShelfItem else { return }
+-            guard !self.isPointInExpandedStayRegion(self.pointerLocationProvider()) else { return }
+-            self.collapse(animated: true)
+-        }
+-
+-        collapseTask = task
+-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: task)
+-    }
+-
+-    private func cancelCollapse() {
+-        collapseTask?.cancel()
+-        collapseTask = nil
+@@ -1265,5 +805,0 @@ final class NotchPanelController: NSObject {
+-    private func activationFrame(on screen: NSScreen? = nil) -> NSRect {
+-        let resolvedScreen = screen ?? (isExpanded ? activeExpandedScreen() : resolveScreen())
+-        return hotFrame(for: layout(for: resolvedScreen), on: resolvedScreen)
+-    }
+-
+@@ -1276,2 +812 @@ final class NotchPanelController: NSObject {
+-        if NotchGeometry.containsPoint(point, in: drawerPanel.frame.insetBy(dx: -margin, dy: -margin))
+-            || NotchGeometry.containsPoint(point, in: activationFrame(on: activeExpandedScreen())) {
++        if NotchGeometry.containsPoint(point, in: drawerPanel.frame.insetBy(dx: -margin, dy: -margin)) {
+@@ -1287,91 +821,0 @@ final class NotchPanelController: NSObject {
+-    private func receiveDroppedFiles(_ urls: [URL]) -> Bool {
+-        guard fileShelfStore.acceptDrop(urls) else {
+-            resetFileDropState()
+-            return false
+-        }
+-
+-        resetFileDropState()
+-
+-        // Do not replace the NSWindow that owns the active dragging destination
+-        // until AppKit has finished the drop callback and closed its tracking loop.
+-        DispatchQueue.main.async { [weak self] in
+-            guard let self else { return }
+-            if self.isExpanded {
+-                self.finishFileDragRevealIfNeeded()
+-            } else {
+-                self.expand(animated: true, activate: false)
+-            }
+-        }
+-        return true
+-    }
+-
+-    private func handleFileDragTargeted(_ isTargeted: Bool) {
+-        guard settingsStore.triggerMode != .menuBar else { return }
+-
+-        withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
+-            workspaceState.isShelfDropTargeted = isTargeted
+-        }
+-
+-        if isTargeted {
+-            revealDrawerForFileDrag()
+-        } else {
+-            DispatchQueue.main.async { [weak self] in
+-                self?.finishFileDragRevealIfNeeded()
+-            }
+-        }
+-    }
+-
+-    private func resetFileDropState() {
+-        workspaceState.isShelfDropTargeted = false
+-        guard !isExpanded else { return }
+-        let screen = resolveScreen()
+-        let layout = layout(for: screen)
+-        activeHotDisplayID = screen?.displayID
+-        hotPanel.placeAtNotch(hotFrame(for: layout, on: screen))
+-    }
+-
+-    private func revealDrawerForFileDrag() {
+-        guard !isExpanded else { return }
+-        prepareDrawerIfNeeded()
+-        presentationGeneration += 1
+-
+-        let screen = activeExpandedScreen() ?? resolveScreen()
+-        activeExpandedDisplayID = screen?.displayID
+-        let layout = layout(for: screen)
+-        cancelCollapse()
+-        isExpanded = true
+-        isRevealedForFileDrag = true
+-        rebuildContent(layout: layout)
+-        drawerPanel.placeAtNotch(drawerFrame(for: layout, on: screen))
+-        hostingView?.layoutSubtreeIfNeeded()
+-        hostingView?.displayIfNeeded()
+-        drawerPanel.orderFrontRegardless()
+-        hotPanel.orderFrontRegardless()
+-        setDrawerExpanded(true, animated: true)
+-    }
+-
+-    private func finishFileDragRevealIfNeeded() {
+-        guard isRevealedForFileDrag else { return }
+-        isRevealedForFileDrag = false
+-        hotPanel.orderOut(nil)
+-        drawerPanel.orderFrontRegardless()
+-    }
+-
+-    private func beginFileDragTracking(
+-        at location: NSPoint,
+-        pasteboardChangeCount: Int? = nil
+-    ) {
+-        fileDragTrackingState.mouseDown(
+-            at: location,
+-            pasteboardChangeCount: pasteboardChangeCount ?? NSPasteboard(name: .drag).changeCount
+-        )
+-    }
+-
+-    private func noteFileDragMouseDragged(at location: NSPoint) {
+-        fileDragTrackingState.mouseDragged(to: location)
+-    }
+-
+-    private func endFileDragTracking() {
+-        fileDragTrackingState.mouseUp()
+-    }
+-
+@@ -1434,23 +877,0 @@ final class NotchPanelController: NSObject {
+-    private func syncHotPanel(to screen: NSScreen?) {
+-        guard !isExpanded else { return }
+-        let targetID = screen?.displayID
+-        let targetLayout = layout(for: screen)
+-        let targetFrame = hotFrame(for: targetLayout, on: screen)
+-        guard activeHotDisplayID != targetID || hotPanel.frame != targetFrame else { return }
+-
+-        activeHotDisplayID = targetID
+-        rebuildHotContent(layout: targetLayout)
+-        hotPanel.placeAtNotch(targetFrame)
+-        if startsEventMonitoring && settingsStore.triggerMode != .menuBar {
+-            hotPanel.orderFrontRegardless()
+-        }
+-    }
+-
+-    private func hotFrame(for layout: NotchLayout, on screen: NSScreen? = nil) -> NSRect {
+-        NotchGeometry.activationFrame(for: layout, in: screenFrame(for: screen))
+-    }
+-
+-    private func fileDropFrame(for layout: NotchLayout, on screen: NSScreen? = nil) -> NSRect {
+-        NotchGeometry.fileDropFrame(for: layout, in: screenFrame(for: screen))
+-    }
+-
+@@ -1458,0 +880,3 @@ final class NotchPanelController: NSObject {
++        if let edge = drawerState.dockEdge {
++            return edge.drawerFrame(size: layout.expandedSize, in: screen?.visibleFrame ?? frame)
++        }
+@@ -1471,8 +894,0 @@ final class NotchPanelController: NSObject {
+-    private func isFileDrag(at point: NSPoint, on screen: NSScreen?, layout: NotchLayout) -> Bool {
+-        fileDragTrackingState.shouldTreatAsFileDrag(
+-            at: point,
+-            isLeftMouseButtonDown: NSEvent.pressedMouseButtons & 1 == 1,
+-            pasteboard: NSPasteboard(name: .drag),
+-            fileDropFrame: fileDropFrame(for: layout, on: screen)
+-        )
+-    }
+diff --git a/Sources/NotchNotes/NotebookView.swift b/Sources/NotchNotes/NotebookView.swift
+index 1aaef36..e5cb2c1 100644
+--- a/Sources/NotchNotes/NotebookView.swift
++++ b/Sources/NotchNotes/NotebookView.swift
+@@ -1,0 +2 @@ import AppKit
++import Combine
+@@ -54,0 +56,5 @@ final class DrawerState: ObservableObject {
++    @Published var isKey = false
++    @Published var dockEdge: SiadaDockEdge?
++    var delayDockEntrance = false
++    let saveRequests = PassthroughSubject<Void, Never>()
++    var onClose: ((Bool) -> Void)?
+@@ -73,13 +78,0 @@ struct NotebookView: View {
+-        .dropDestination(for: URL.self) { urls, _ in
+-            guard !workspaceState.isDraggingShelfItem else {
+-                workspaceState.isShelfDropTargeted = false
+-                return false
+-            }
+-            return receiveDroppedFiles(urls)
+-        } isTargeted: { isTargeted in
+-            withAnimation(shelfAnimation) {
+-                workspaceState.isShelfDropTargeted = isTargeted
+-                    && !workspaceState.isDraggingShelfItem
+-            }
+-        }
+-        .environment(\.colorScheme, .dark)
+@@ -92,2 +85,5 @@ struct NotebookView: View {
+-                .frame(width: layout.expandedSize.width, height: layout.expandedSize.height)
+-                .opacity(expandedContentOpacity)
++                .frame(width: layout.expandedSize.width, height: layout.expandedSize.height,
++                       alignment: drawerState.dockEdge?.cardAlignment ?? .top)
++                .offset(drawerState.dockEdge?.entranceOffset(progress: drawerState.revealProgress) ?? .zero)
++                .opacity(drawerState.dockEdge == nil ? expandedContentOpacity : drawerState.revealProgress)
++                .accessibilityHidden(!drawerState.isExpanded)
+@@ -96,4 +91,0 @@ struct NotebookView: View {
+-        .background(Color(red: 0.02, green: 0.02, blue: 0.025).opacity(0.98))
+-        .mask(revealShape)
+-        .overlay { revealShape.stroke(.white.opacity(0.09), lineWidth: 1) }
+-        .contentShape(Rectangle())
+@@ -104,49 +96,11 @@ struct NotebookView: View {
+-        ZStack(alignment: .topTrailing) {
+-            VStack(spacing: editorSpacing) {
+-                TabPagerControl(
+-                    store: store,
+-                    editorInteractionState: editorInteractionState,
+-                    availableWidth: tabControlWidth,
+-                    language: settingsStore.language
+-                )
+-                .frame(
+-                    width: tabControlWidth,
+-                    height: toolbarHeight,
+-                    alignment: .center
+-                )
+-
+-                VStack(spacing: shelfSpacing) {
+-                    MarkdownEditorPanel(
+-                        store: store,
+-                        settingsStore: settingsStore,
+-                        imageStore: imageStore,
+-                        workspaceState: workspaceState,
+-                        editorInteractionState: editorInteractionState,
+-                        slashSession: slashSession,
+-                        size: noteEditorSize,
+-                        drawerSize: layout.expandedSize
+-                    )
+-                    .frame(width: noteEditorSize.width, height: noteEditorSize.height)
+-                    .background(Color(red: 0.06, green: 0.06, blue: 0.07))
+-
+-                    if isFileShelfVisible {
+-                        FileShelfView(
+-                            store: fileShelfStore,
+-                            workspaceState: workspaceState,
+-                            size: fileShelfSize,
+-                            language: settingsStore.language
+-                        )
+-                        .frame(width: fileShelfSize.width, height: fileShelfSize.height)
+-                        .transition(
+-                            .move(edge: .bottom)
+-                                .combined(with: .opacity)
+-                                .combined(with: .scale(scale: 0.97, anchor: .bottom))
+-                        )
+-                    }
+-                }
+-                .animation(shelfAnimation, value: isFileShelfVisible)
+-            }
+-        }
+-        .padding(.top, toolbarTopPadding)
+-        .padding(.horizontal, contentHorizontalPadding)
+-        .padding(.bottom, contentBottomPadding)
++        let edge = drawerState.dockEdge
++        let top = edge == nil ? layout.compactSize.height + 7 : 8
++        return SiadaQuickNoteCard(
++            store: store, drawerState: drawerState, slashSession: slashSession,
++            imageStore: imageStore, editorInteractionState: editorInteractionState,
++            language: settingsStore.language, width: min(400, layout.expandedSize.width - 24),
++            maximumHeight: layout.expandedSize.height - top - 12
++        )
++        .padding(.top, edge == .bottom ? 0 : top)
++        .padding(.bottom, edge == .bottom ? top : 0)
++        .padding(.horizontal, 10)
+@@ -267,2 +220,0 @@ private struct SettingsMenu: View {
+-    @State private var cliAlertTitle = ""
+-    @State private var cliAlertMessage: String?
+@@ -279,17 +230,0 @@ private struct SettingsMenu: View {
+-            Text(strings.openTriggerHeader(settingsStore.triggerMode.title(for: language)))
+-
+-            ForEach(TriggerMode.allCases) { mode in
+-                Button {
+-                    settingsStore.triggerMode = mode
+-                } label: {
+-                    Label(
+-                        mode.title(for: language),
+-                        systemImage: settingsStore.triggerMode == mode
+-                            ? "checkmark"
+-                            : mode.systemImage
+-                    )
+-                }
+-            }
+-
+-            Divider()
+-
+@@ -420,32 +354,0 @@ private struct SettingsMenu: View {
+-            Divider()
+-
+-            Button {
+-                settingsStore.toggleLaunchAtLogin()
+-            } label: {
+-                Label(
+-                    strings.launchAtLogin,
+-                    systemImage: settingsStore.isLaunchAtLoginEnabled
+-                        ? "checkmark"
+-                        : "power.circle"
+-                )
+-            }
+-
+-            Button {
+-                installCLICommand()
+-            } label: {
+-                Label(strings.installCLICommand, systemImage: "terminal")
+-            }
+-
+-            Button {
+-                copyAgentSkillPrompt()
+-            } label: {
+-                Label(strings.copyAgentSkillPrompt, systemImage: "sparkles")
+-            }
+-
+-            Divider()
+-
+-            Button {
+-                NSApp.terminate(nil)
+-            } label: {
+-                Label(strings.quitNotchNotes, systemImage: "power")
+-            }
+@@ -469,66 +371,0 @@ private struct SettingsMenu: View {
+-        .background {
+-            Color.clear
+-                .alert(
+-                    strings.couldNotUpdateLaunchAtLoginTitle,
+-                    isPresented: Binding(
+-                        get: { settingsStore.launchAtLoginErrorMessage != nil },
+-                        set: { isPresented in
+-                            if !isPresented {
+-                                settingsStore.dismissLaunchAtLoginError()
+-                            }
+-                        }
+-                    )
+-                ) {
+-                    if settingsStore.launchAtLoginNeedsApproval {
+-                        Button(strings.openSystemSettings) {
+-                            settingsStore.openLaunchAtLoginApprovalSettings()
+-                        }
+-                    }
+-                    Button(strings.ok) {
+-                        settingsStore.dismissLaunchAtLoginError()
+-                    }
+-                } message: {
+-                    Text(settingsStore.launchAtLoginErrorMessage ?? "")
+-                }
+-        }
+-        .background {
+-            Color.clear
+-                .alert(
+-                    cliAlertTitle,
+-                    isPresented: Binding(
+-                        get: { cliAlertMessage != nil },
+-                        set: { isPresented in
+-                            if !isPresented {
+-                                cliAlertMessage = nil
+-                            }
+-                        }
+-                    )
+-                ) {
+-                    Button(strings.ok) {
+-                        cliAlertMessage = nil
+-                    }
+-                } message: {
+-                    Text(cliAlertMessage ?? "")
+-                }
+-        }
+-    }
+-
+-    private func installCLICommand() {
+-        let strings = settingsStore.strings
+-        do {
+-            let result = try CLIInstaller.install()
+-            cliAlertTitle = strings.cliInstalledTitle
+-            cliAlertMessage = strings.cliInstallSuccessMessage(for: result)
+-        } catch {
+-            cliAlertTitle = strings.couldNotInstallCLITitle
+-            cliAlertMessage = strings.cliInstallErrorMessage(for: error)
+-        }
+-    }
+-
+-    private func copyAgentSkillPrompt() {
+-        let strings = settingsStore.strings
+-        let prompt = AgentSkillSetup.installPrompt(isChinese: settingsStore.language == .chinese)
+-        NSPasteboard.general.clearContents()
+-        NSPasteboard.general.setString(prompt, forType: .string)
+-        cliAlertTitle = strings.agentSkillPromptCopiedTitle
+-        cliAlertMessage = strings.agentSkillPromptCopiedMessage
+@@ -1050,38 +886,0 @@ private struct NoteTabCapsuleView: View {
+-struct CompactNotchView: View {
+-    let layout: NotchLayout
+-    @ObservedObject var settingsStore: AppSettingsStore
+-    @State private var isHoveringActivationArea = false
+-
+-    var body: some View {
+-        GeometryReader { proxy in
+-            VStack(spacing: 0) {
+-                ZStack(alignment: .bottom) {
+-                    Color.clear
+-
+-                    if settingsStore.triggerMode == .click,
+-                       isHoveringActivationArea {
+-                        Capsule()
+-                            .fill(.white.opacity(0.72))
+-                            .frame(width: 48, height: 2)
+-                            .shadow(color: .white.opacity(0.32), radius: 4)
+-                            .padding(.bottom, 1)
+-                            .transition(.opacity.combined(with: .scale(scale: 0.82)))
+-                    }
+-                }
+-                .frame(width: activationSize.width, height: activationSize.height)
+-                .contentShape(Rectangle())
+-                .onHover { isHoveringActivationArea = $0 }
+-                .pointingHandCursor()
+-
+-                Spacer(minLength: 0)
+-            }
+-            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
+-        }
+-        .animation(.easeOut(duration: 0.12), value: isHoveringActivationArea)
+-    }
+-
+-    private var activationSize: NSSize {
+-        NSSize(width: layout.notchSize.width, height: layout.notchSize.height)
+-    }
+-}
+-
+@@ -1119 +918 @@ struct MarkdownNoteEditor: View {
+-                EditorFocusBinder(state: editorInteractionState)
++                EditorFocusBinder(state: editorInteractionState, documentText: store.text)
+@@ -1122,8 +920,0 @@ struct MarkdownNoteEditor: View {
+-            if store.text.isEmpty {
+-                Text(AppStrings(language: language).startTypingPlaceholder)
+-                    .font(.system(size: 15))
+-                    .foregroundStyle(.white.opacity(0.24))
+-                    .padding(.horizontal, 13)
+-                    .padding(.vertical, 12)
+-                    .allowsHitTesting(false)
+-            }
+@@ -1160,4 +951,4 @@ struct MarkdownNoteEditor: View {
+-            bodyText: NSColor(white: 0.92, alpha: 1),
+-            mutedText: NSColor(white: 0.58, alpha: 1),
+-            disabledText: NSColor(white: 0.38, alpha: 1),
+-            headingMarker: NSColor(white: 0.44, alpha: 1),
++            bodyText: .labelColor,
++            mutedText: .secondaryLabelColor,
++            disabledText: .tertiaryLabelColor,
++            headingMarker: .secondaryLabelColor,
+@@ -1168 +959 @@ struct MarkdownNoteEditor: View {
+-            latexLightModeText: .white,
++            latexLightModeText: .black,
+@@ -1170 +961 @@ struct MarkdownNoteEditor: View {
+-            strikethroughColor: NSColor(white: 0.62, alpha: 1)
++            strikethroughColor: .secondaryLabelColor
+diff --git a/Sources/NotchNotes/main.swift b/Sources/NotchNotes/main.swift
+index 5356ca4..b90f9dc 100644
+--- a/Sources/NotchNotes/main.swift
++++ b/Sources/NotchNotes/main.swift
+@@ -2,0 +3 @@ import AppKit
++guard let owner = SiadaNotchHost.observeExit() else { exit(EXIT_FAILURE) }
+@@ -8 +9 @@ app.setActivationPolicy(.accessory)
+-app.run()
++withExtendedLifetime(owner) { app.run() }
+diff --git a/Sources/NotchNotesCore/CLIRunner.swift b/Sources/NotchNotesCore/CLIRunner.swift
+index 2b757c7..43d0f1b 100644
+--- a/Sources/NotchNotesCore/CLIRunner.swift
++++ b/Sources/NotchNotesCore/CLIRunner.swift
+@@ -614,0 +615 @@ public enum NotchNotesCLIRunner {
++            case .siadaDictation: return .failure("Dictation requires a focused editor.")
+@@ -818,0 +820 @@ public enum NotchNotesCLIRunner {
++        case .siadaDictation: return ""
+diff --git a/Sources/NotchNotesCore/IPCProtocol.swift b/Sources/NotchNotesCore/IPCProtocol.swift
+index 317c9ef..8427fc8 100644
+--- a/Sources/NotchNotesCore/IPCProtocol.swift
++++ b/Sources/NotchNotesCore/IPCProtocol.swift
+@@ -16,0 +17,12 @@ public enum ShelfOperation: String, Codable, Equatable, Sendable {
++public enum SiadaDockEdge: String, Codable, Sendable {
++    case left, right, bottom
++}
++
++public struct SiadaDockNoteOrigin: Codable, Equatable, Sendable {
++    public let edge: SiadaDockEdge
++    public let displayID: Int
++    public let x: Double
++    public let y: Double
++    public let flash: Bool
++}
++
+@@ -26,0 +39 @@ public enum IPCAction: String, Codable, Equatable, Sendable {
++    case siadaDictation
+@@ -39,0 +53,3 @@ public struct IPCRequest: Codable, Equatable, Sendable {
++    public var dictationSession: UUID?
++    public var dictationPhase: String?
++    public var dockNote: SiadaDockNoteOrigin?
+diff --git a/Vendor/swift-markdown-engine/Sources/MarkdownEngine/Renderer/MarkdownTextLayoutFragment.swift b/Vendor/swift-markdown-engine/Sources/MarkdownEngine/Renderer/MarkdownTextLayoutFragment.swift
+index a613fb0..88e6936 100644
+--- a/Vendor/swift-markdown-engine/Sources/MarkdownEngine/Renderer/MarkdownTextLayoutFragment.swift
++++ b/Vendor/swift-markdown-engine/Sources/MarkdownEngine/Renderer/MarkdownTextLayoutFragment.swift
+@@ -318,2 +318 @@ final class MarkdownTextLayoutFragment: NSTextLayoutFragment {
+-            let values = tv.selectedRanges as? [NSValue] ?? []
+-            return values.map { $0.rangeValue }.filter { $0.length > 0 }
++            return tv.selectedRanges.map { $0.rangeValue }.filter { $0.length > 0 }

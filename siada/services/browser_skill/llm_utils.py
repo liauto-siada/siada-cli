@@ -37,17 +37,10 @@ async def call_fast_llm(prompt: str, *, agent_name: str) -> str:
 
     learning = agent_name in ("browser_skill_reflector", "browser_skill_curator")
 
-    # NB: ``asyncio.timeout`` at the call sites cannot reliably interrupt
-    # litellm — its retry layer swallows the cancellation and the single-shot
-    # socket timeout defaults to LLM_API_POST_TIMEOUT (1200 s), so a slow
-    # gateway would hang this coroutine far beyond the caller's budget and
-    # the worker's lease. Pass an explicit short timeout so the failure
-    # surfaces at the socket layer instead: litellm aborts the connection
-    # and raises Timeout, which we swallow into "" as usual.
     try:
         response = await fast_completion(
             prompt, agent_name=agent_name, timeout=50,
-            extra_body={"reasoning_effort": "low"},
+            reasoning_effort="low",
             **({"num_retries": 0} if learning else {}),
         )
     except Exception as e:  # noqa: BLE001 — never let a matching/distill call crash the caller

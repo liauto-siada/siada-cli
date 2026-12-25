@@ -119,6 +119,48 @@ async def test_compaction_preserves_whole_parallel_group_with_partial_or_reorder
     assert history == original
 
 
+@pytest.mark.asyncio
+async def test_claude_compaction_drops_prefix_bound_reasoning_from_retained_tail(strategy, monkeypatch):
+    from siada.provider.token_counting import TokenCountingInfo
+
+    config = SimpleNamespace(
+        model_name="anthropic/oceanbase-claude-fable-5-2",
+        context_window=10_000,
+        provider="synthetic",
+    )
+    signed_reasoning = {
+        "type": "reasoning",
+        "id": "rs-claude",
+        "content": [{"type": "reasoning_text", "text": "Earlier reasoning"}],
+        "encrypted_content": "synthetic-signature",
+        "provider_data": {
+            "model": config.model_name,
+            "thinking_blocks": [{
+                "type": "thinking", "thinking": "Earlier reasoning",
+                "signature": "synthetic-signature",
+            }],
+        },
+        "cost": 100,
+    }
+    latest = user("Latest request")
+    answer = {"role": "assistant", "content": "I will inspect it", "cost": 100}
+    latest_tool = tool("latest")
+    history = [user("Old scope"), *tool("older"), *tool("old"), latest, signed_reasoning, answer, *latest_tool]
+    original = copy.deepcopy(history)
+    monkeypatch.setattr(
+        strategy, "call_llm_to_compact", AsyncMock(return_value="<context>Older work</context>"),
+    )
+
+    result = await strategy.compact(
+        config, history, counting_info=TokenCountingInfo(config.model_name, "chat"),
+    )
+
+    assert result.compacted
+    assert not any(item.get("type") == "reasoning" for item in result.messages)
+    assert all(item in result.messages for item in [latest, answer, *latest_tool])
+    assert history == original
+
+
 @pytest.mark.parametrize("completed", [1, 3])
 def test_required_parallel_group_over_hard_budget_is_not_partially_retained(strategy, completed):
     group = [

@@ -96,11 +96,6 @@ def test_models_json_entries_keep_unspecified_and_explicit_fields(monkeypatch):
     monkeypatch.setenv("BASE_URL", "http://127.0.0.1:9/v1")
     monkeypatch.setenv("API_KEY", "test-key")
     monkeypatch.setattr(model_base_config, "_user_model_settings", None)
-    monkeypatch.setattr("siada.config.model_config.load_user_model_config", lambda: None)
-    monkeypatch.setattr(model_setup, "get_api_key_provider_models", lambda *args: [])
-    import siada.entrypoint as entrypoint
-    # get_config records the resolved provider globally; restore it after.
-    monkeypatch.setattr(entrypoint, "_CURRENT_PROVIDER", getattr(entrypoint, "_CURRENT_PROVIDER", ""))
     original_setter = model_base_config.set_user_model_settings
 
     def capture(models):

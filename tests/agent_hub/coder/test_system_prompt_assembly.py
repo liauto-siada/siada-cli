@@ -79,9 +79,9 @@ def test_dispatch_passes_the_selected_profile_and_context(monkeypatch, context, 
     (None, None), ("claude-sonnet-5", None), ("gpt-5.4", None),
     ("gpt-6-astra", "\n"), ("gpt-6-sol", "\n"), ("gpt-6-luna", "\n"),
     ("gpt-6.1-sol", "\n"), ("gpt-6.1-terra", "\n"), ("astra", "\n"),
-    ("gpt-7-nova", "\n\n"), ("vendor/gpt-8-nova", "\n\n"),
-    ("glm-5.3", None), ("gpt-7-glm-5.3", None),
-    ("vendor-gpt-7-glm-6.1", None), ("vendor/gpt-8-glm-5.3", None),
+    ("gpt-7-nova", "\n"), ("vendor/gpt-8-nova", "\n"),
+    ("glm-5.3", None), ("gpt-7-glm-5.3", "\n"),
+    ("vendor-gpt-7-glm-6.1", "\n"), ("vendor/gpt-8-glm-5.3", "\n"),
     ("kimi-k3", None), ("deepseek-v4-flash", None),
 ])
 @pytest.mark.parametrize("subagent_enabled", [True, False])

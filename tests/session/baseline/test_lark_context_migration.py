@@ -52,8 +52,9 @@ def make_message(chat_type):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("chat_type", ["p2p", "group"])
 @pytest.mark.parametrize("storage_mode", ["empty", "history_only", "legacy_snapshot", "prepared"])
+@pytest.mark.parametrize("jsonl", [False, True], ids=["json", "jsonl"])
 async def test_lark_prepares_owned_context_before_initialization_and_streaming(
-    baseline, monkeypatch, chat_type, storage_mode,
+    baseline, monkeypatch, chat_type, storage_mode, jsonl,
 ):
     session = baseline.session()
     store = session.openai_session
@@ -75,6 +76,8 @@ async def test_lark_prepares_owned_context_before_initialization_and_streaming(
         await store.migrate_legacy_context(allow_history_only=True)
         await store.replace_context_items(summary, expected_version=0)
         expected = summary
+    if jsonl:
+        store.migrate_to_jsonl_sync()
     legacy_path = store.session_folder / "api_messages.json"
     legacy_bytes = legacy_path.read_bytes() if legacy_path.exists() else None
     executor, ctrl = make_executor(session, monkeypatch)

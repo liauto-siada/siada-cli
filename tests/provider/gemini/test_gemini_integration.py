@@ -4,6 +4,7 @@ import asyncio
 import copy
 import json
 import uuid
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -23,7 +24,7 @@ from siada.provider.gemini import GeminiModel
 from siada.provider.gemini.replay import decode_replay, encode_replay
 from siada.provider.token_counting import token_counting_info_from_model
 from siada.services.file_session import FileSession
-from siada.services.model_wrapper import ModelWrapper
+from siada.services.model_wrapper import ModelProviderWrapper, ModelWrapper
 from siada.session.session_manager import RunningSessionManager
 from siada.support.provider_metadata import without_provider_metadata
 
@@ -86,10 +87,12 @@ async def test_native_stream_tool_arguments_reach_lark(endpoint, client):
 
 
 @pytest.mark.asyncio
-async def test_default_provider_scopes_credentials_and_borrows_connections(endpoint, monkeypatch):
+@pytest.mark.parametrize("stream", [False, True])
+async def test_default_provider_scopes_credentials_and_borrows_connections(endpoint, monkeypatch, stream):
     monkeypatch.setenv("GEMINI_BASE_URL", endpoint.url)
     monkeypatch.setenv("GEMINI_API_KEY", "synthetic-global-key")
-    endpoint.responses = [(200, native_response([{"text": "done"}]))] * 3
+    response = native_response([{"text": "done"}])
+    endpoint.responses = [(200, sse(response) if stream else response)] * 2 + [(200, response)]
     provider = DefaultProvider()
     first = provider.get_model("gemini-3.5-flash")
     second = provider.get_model("google/gemini-3.5-flash")
@@ -97,8 +100,14 @@ async def test_default_provider_scopes_credentials_and_borrows_connections(endpo
     assert provider.get_token_counting_info("gemini-3.5-flash") == token_counting_info_from_model(first)
 
     async def call(key):
-        with provider.request_scope(base_url=endpoint.url, api_key=key):
-            await provider.get_model("gemini-3.5-flash").get_response(**request_args(key))
+        wrapper = ModelProviderWrapper(
+            provider, request_scope=partial(provider.request_scope, base_url=endpoint.url, api_key=key),
+        )
+        model = wrapper.get_model("gemini-3.5-flash")
+        if stream:
+            assert [event async for event in model.stream_response(**request_args(key))]
+        else:
+            await model.get_response(**request_args(key))
 
     try:
         await asyncio.gather(call("synthetic-first-key"), call("synthetic-second-key"))
@@ -117,6 +126,119 @@ async def test_default_provider_scopes_credentials_and_borrows_connections(endpo
         await provider.aclose()
     assert first._transport._closed
     assert first._transport._clients == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("caller_headers", [None, {"X-Caller": "yes"}])
+async def test_default_provider_sends_configured_extra_headers_to_gemini(
+    endpoint, monkeypatch, stream, caller_headers,
+):
+    from siada.provider.request_config import (
+        configure_default_provider_request_config,
+        reset_default_provider_request_config,
+    )
+
+    configure_default_provider_request_config(
+        extra_headers={"X-Sticky-Key": 1},
+        base_url=None,
+    )
+    monkeypatch.setenv("BASE_URL", "https://chat.invalid/v1")
+    monkeypatch.setenv("GEMINI_BASE_URL", endpoint.url)
+    monkeypatch.setenv("GEMINI_API_KEY", "synthetic-global-key")
+    response = native_response([{"text": "done"}])
+    endpoint.responses = [(200, sse(response) if stream else response)]
+    provider = DefaultProvider()
+    settings = ModelSettings(extra_headers=caller_headers) if caller_headers else None
+    try:
+        model = provider.get_model("gemini-3.5-flash")
+        if stream:
+            assert [event async for event in model.stream_response(**request_args(settings=settings))]
+        else:
+            await model.get_response(**request_args(settings=settings))
+    finally:
+        await provider.aclose()
+        reset_default_provider_request_config()
+
+    assert len(endpoint.requests) == 1
+    headers = {key.lower(): value for key, value in endpoint.requests[0][2].items()}
+    assert headers["x-sticky-key"] == "1"
+    if caller_headers:
+        assert headers["x-caller"] == "yes"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("status", [401, 403])
+@pytest.mark.parametrize("request_id", [None, "synthetic-request"])
+async def test_li_provider_native_wire_auth_refresh_and_headers(endpoint, monkeypatch, stream, status, request_id):
+    import siada.internal.provider.li.gemini_transport as transport_module
+    import siada.internal.provider.li.siada_client as client_module
+    from siada.internal.provider.li.li_provider import LiProvider
+    from siada.foundation.context import SESSION_ID, agent_name_scope, context_var_scope
+
+    auth = AsyncMock(side_effect=[("synthetic-user", "expired"), ("synthetic-user", "fresh"), ("synthetic-user", "fresh")])
+    invalidated = Mock()
+    monkeypatch.setattr(transport_module, "ensure_valid_auth", auth)
+    monkeypatch.setattr(transport_module, "invalidate_access_token", invalidated)
+    monkeypatch.setattr(transport_module, "get_base_url_by_model", lambda _: (endpoint.url + "/proxy/v1beta", "gemini"))
+    monkeypatch.setattr(transport_module, "_resolve_external_proxy_override", lambda *args: None)
+    monkeypatch.setattr(client_module, "get_stored_user_id", lambda: "synthetic-user")
+    monkeypatch.setattr(client_module, "get_stored_access_token", lambda: "stored-token")
+    monkeypatch.setattr(client_module, "_get_version", lambda: "0.0.0")
+    monkeypatch.setattr(client_module, "_generate_session_fingerprint", lambda: "a" * 32)
+    response = native_response([{"text": "done", "thoughtSignature": "dGV4dA=="}])
+    endpoint.responses = [(status, {"error": {"code": status, "message": "synthetic denied"}}), (200, sse(response) if stream else response)]
+    provider = LiProvider()
+    model = provider.get_model("gemini-3.5-flash")
+    settings = ModelSettings(extra_headers={
+        "X-Siada-Token": "caller-token", "Authorization": "caller-secret",
+        "client-type": "caller-client", "siada-trace-id": "caller-trace",
+        "X-Sticky-Key": "synthetic-sticky", "X-Custom": "keep",
+        **({"uuid": request_id} if request_id else {}),
+    })
+    original_settings = copy.deepcopy(settings)
+    try:
+        with agent_name_scope("synthetic-agent"), context_var_scope(SESSION_ID, "synthetic-session"):
+            if stream:
+                events = [event async for event in model.stream_response(**request_args(settings=settings))]
+                assert events[-1].response.output[0].content[0].text == "done"
+            else:
+                assert (await model.get_response(**request_args(settings=settings))).output[0].content[0].text == "done"
+        assert invalidated.call_count == 1
+        assert auth.call_count == 3
+        assert len(model._transport._clients) == 1
+        assert len(endpoint.requests) == 2
+        assert endpoint.requests[0][0].startswith("/proxy/v1beta/models/gemini-3.5-flash:")
+        headers = {key.lower(): value for key, value in endpoint.requests[1][2].items()}
+        assert headers["client-type"] == "siada-cli"
+        assert headers["siada-trace-id"] == headers["uuid"]
+        if request_id:
+            assert headers["uuid"] == request_id
+        else:
+            assert str(uuid.UUID(headers["uuid"])) == headers["uuid"]
+        assert headers["x-siada-source"] == "siada-cli"
+        assert headers["client-version"] == "0.0.0"
+        assert headers["x-siada-debug"] == "true"
+        assert headers["x-siada-dedup"] == "a" * 32
+        assert headers["x-siada-task-id"] == "synthetic-session"
+        assert headers["x-siada-event-type"] == "synthetic-agent"
+        assert headers["x-sticky-key"] == "synthetic-sticky"
+        assert headers["x-custom"] == "keep"
+        assert headers["x-siada-token"] == "fresh"
+        assert headers["x-siada-user-id"] == "synthetic-user"
+        assert "authorization" not in headers
+        first_headers = {key.lower(): value for key, value in endpoint.requests[0][2].items()}
+        assert first_headers["x-siada-token"] == "expired"
+        for header in (
+            "uuid", "siada-trace-id", "client-type", "client-version", "x-sticky-key", "x-custom",
+            "x-siada-source", "x-siada-debug", "x-siada-dedup", "x-siada-task-id", "x-siada-event-type", "x-siada-user-id",
+        ):
+            assert first_headers[header] == headers[header]
+        assert endpoint.requests[0][1] == endpoint.requests[1][1]
+        assert settings == original_settings
+    finally:
+        await provider.aclose()
 
 
 @pytest.mark.asyncio

@@ -8,7 +8,11 @@ This service acts as a centralized interface for model-related operations.
 from typing import List, Optional, Dict, Any
 from dataclasses import asdict
 
-from siada.models.model_base_config import ModelBaseConfig, get_model_config, get_model_settings
+from siada.models.model_base_config import (
+    ModelBaseConfig,
+    get_model_config,
+    get_model_settings,
+)
 from siada.models.model_run_config import ModelRunConfig
 
 
@@ -42,6 +46,11 @@ class ModelInfoService:
             List[str]: List of model names
         """
         return [model.model_name for model in get_model_settings()]
+
+    @staticmethod
+    def get_selectable_model_names() -> List[str]:
+        """List models from the active local catalogue."""
+        return ModelInfoService.get_model_names()
 
     @staticmethod
     def get_model_notes() -> Dict[str, str]:

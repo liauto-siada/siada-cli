@@ -85,7 +85,7 @@ const tasks: TaskItem[] = Array.from({ length: 40 }, (_, i) => ({
 }));
 
 describe('shared slash picker layout', () => {
-  it('previews response output speed while retaining the token_speed toggle key', async () => {
+  it('previews turn output speed while retaining the token_speed toggle key', async () => {
     setUiLanguage('en');
     const toggle = vi.fn();
     const test = harness(<StatusBarDialog visibleItems={['token_speed']} onToggle={toggle} onClose={() => {}} />);

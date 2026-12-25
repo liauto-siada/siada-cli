@@ -16,6 +16,7 @@ callers:
 Only the create + restore tail below is shared.
 """
 
+from copy import copy
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -35,6 +36,8 @@ def restore_into_fresh_session(
     from siada.session.session_manager import RunningSessionManager
     from siada.support.resume_service import ResumeService
 
+    siada_config = copy(siada_config)
+    siada_config.llm_config = copy(siada_config.llm_config)
     running_session = RunningSessionManager.create_session(
         siada_config=siada_config,
         session_id=session_id,
@@ -43,6 +46,6 @@ def restore_into_fresh_session(
     # restore_to_running_session only reads session_data / running_session and
     # calls stateless helpers — it never consults self.session_manager.
     ResumeService(target_workspace).restore_to_running_session(
-        session_data, running_session
+        session_data, running_session, migrate_jsonl=True,
     )
     return running_session

@@ -167,8 +167,7 @@ def test_startup_respects_choices(catalogue, cli_effort):
         enable_thinking=None, thinking=None, parallel_tool_calls=None,
     ))
     with patch.object(ModelRunConfig, "get_default_config",
-                      side_effect=lambda: ModelRunConfig("bailian-kimi-k3")), \
-            patch("siada.entrypoint.set_current_provider"):
+                      side_effect=lambda: ModelRunConfig("bailian-kimi-k3")):
         if cli_effort == "high":
             with pytest.raises(ValueError, match="Valid values for bailian-kimi-k3: max"):
                 model_setup.get_config(args, MagicMock(), conf)

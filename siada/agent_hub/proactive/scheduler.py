@@ -1106,7 +1106,7 @@ class ProactiveScheduler:
     # ------------------------------------------------------------------
 
     async def _run_agent_with_config(self, agent_name: str, instruction: str, run_config) -> None:
-        """Run an agent with a pre-built RunConfig via the full SiadaRunner path.
+        """Run an agent to completion, optionally using a pre-built RunConfig.
 
         Delegates to SiadaRunner.run_agent() with run_config override so that
         FileSession.on_items_added (telemetry hook) fires correctly.
@@ -1114,6 +1114,7 @@ class ProactiveScheduler:
         from siada.entrypoint.interaction.running_config import RunningConfig
         from siada.io.io import InputOutput
         from siada.models.model_run_config import ModelRunConfig
+        from siada.services.agent_turn_runner import AgentTurnRunner
         from siada.services.siada_runner import SiadaRunner
         from siada.session.session_manager import RunningSessionManager
 
@@ -1126,14 +1127,20 @@ class ProactiveScheduler:
             interactive=False,
         )
         session = RunningSessionManager.create_session(siada_config)
-        await SiadaRunner.run_agent(
+        result = await SiadaRunner.run_agent(
             agent_name,
             instruction,
             workspace=self._workspace,
             session=session,
+            stream=True,
             runtime_source=RuntimeSource.DAEMON,
             run_config=run_config,
         )
+        async with AgentTurnRunner.events(result) as events:
+            async for _ in events:
+                pass
+            if result.run_loop_task is not None:
+                await result.run_loop_task
 
     async def _run_agent(self, agent_name: str, instruction: str, run_config=None) -> None:
         """Execute an instruction via the named agent.
@@ -1141,11 +1148,8 @@ class ProactiveScheduler:
         Args:
             agent_name: Name of the agent to run.
             instruction: Task instruction to pass to the agent.
-            run_config: Optional ``RunConfig``. When provided, bypasses
-                SiadaRunner's session-based model resolution and calls
-                ``Runner.run()`` directly — the same lightweight pattern used
-                by MemoryAgent. Pass ``build_fast_run_config()`` here to pin
-                the execution to the fast model.
+            run_config: Optional ``RunConfig`` override. Pass
+                ``build_fast_run_config()`` to use the fast model.
         """
         from siada.foundation.tools.user_info import get_username
         if not get_username():
@@ -1155,33 +1159,7 @@ class ProactiveScheduler:
             )
             return
 
-        if run_config is not None:
-            await self._run_agent_with_config(agent_name, instruction, run_config)
-            return
-
-        from siada.services.siada_runner import SiadaRunner
-        from siada.session.session_manager import RunningSessionManager
-        from siada.entrypoint.interaction.running_config import RunningConfig
-        from siada.io.io import InputOutput
-        from siada.models.model_run_config import ModelRunConfig
-
-        llm_config = ModelRunConfig.get_default_config()
-        siada_config = RunningConfig(
-            llm_config=llm_config,
-            io=InputOutput(),
-            workspace=self._workspace,
-            agent_name=agent_name,
-            console_output=False,
-            interactive=False,
-        )
-        session = RunningSessionManager.create_session(siada_config)
-        await SiadaRunner.run_agent(
-            agent_name,
-            instruction,
-            workspace=self._workspace,
-            session=session,
-            runtime_source=RuntimeSource.DAEMON,
-        )
+        await self._run_agent_with_config(agent_name, instruction, run_config)
 
     async def _run_job_sequence(
         self, jobs: List[DailyJob], label: str

@@ -1,4 +1,4 @@
-import type { PromptQueueItem } from '../types/index.js';
+import type { PromptQueueItem, SessionRefHint } from '../types/index.js';
 
 // Module-level state — outside React lifecycle to avoid Ink batching issues
 const _queue: PromptQueueItem[] = [];
@@ -32,11 +32,12 @@ export const promptQueueStore = {
   },
 
 
-  enqueue(content: string, imagePaths?: string[]): PromptQueueItem {
+  enqueue(content: string, imagePaths?: string[], sessionRefs?: SessionRefHint[]): PromptQueueItem {
     const item: PromptQueueItem = {
       id: `queue-${Date.now()}-${Math.random()}`,
       content,
       imagePaths,
+      ...(sessionRefs && sessionRefs.length > 0 ? { sessionRefs } : {}),
       addedAt: new Date().toISOString(),
     };
     _queue.push(item);
@@ -78,12 +79,22 @@ export const promptQueueStore = {
    * considered editable in siada-cli), clears the store, and returns the merged
    * text and collected image paths so the caller can restore them to the input box.
    */
-  popAllEditable(): { text: string; imagePaths: string[] } {
-    if (_queue.length === 0) return { text: '', imagePaths: [] };
+  popAllEditable(): { text: string; imagePaths: string[]; sessionRefs: SessionRefHint[] } {
+    if (_queue.length === 0) return { text: '', imagePaths: [], sessionRefs: [] };
     const items = _queue.splice(0, _queue.length);
     _notify();
     const text = items.map(i => i.content).join('\n');
     const imagePaths = items.flatMap(i => i.imagePaths ?? []);
-    return { text, imagePaths };
+    const seenIds = new Set<string>();
+    const sessionRefs: SessionRefHint[] = [];
+    for (const item of items) {
+      for (const ref of item.sessionRefs ?? []) {
+        if (!seenIds.has(ref.session_id)) {
+          seenIds.add(ref.session_id);
+          sessionRefs.push(ref);
+        }
+      }
+    }
+    return { text, imagePaths, sessionRefs };
   },
 };

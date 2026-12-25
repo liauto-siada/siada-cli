@@ -9,7 +9,6 @@ from siada.foundation.log_context import logged_request
 import re
 import asyncio
 import time
-import siada.io.components.mdstream
 from typing import AsyncIterator, List, Optional, Dict, Any, Tuple
 
 from agents import (
@@ -32,6 +31,7 @@ from siada.tools.coder.file_edit_presentation import (
     render_file_edit_display,
 )
 from siada.tools.tool_call_format.formatter_factory import ToolCallFormatterFactory
+from siada.tools.tool_call_format.formatters import format_curr_time
 from siada.models.model_base_config import supports_image_input
 from siada.services.agent_runtime import AgentRuntime
 # BrowserOperateResult is lazy-imported inside _display_browser_operate_result()
@@ -92,29 +92,14 @@ from .stream_repetition import (
 )
 
 
-# Standard tag identifier
-REASONING_TAG = "thinking-content-" + "7bbeb8e1441453ad999a0bbba8a46d4b"
-
-SPLIT_TAG = "\n--------------\n"
-# Output formatting
-
-REASONING_START = "THINKING" # ► ▶ **THINKING**
-
+# ACP content markers
+REASONING_START = "THINKING"
 REASONING_END = "▶ **ANSWER**"
-
-TOOL_CALL_START = "▶ **TOOL USE**"
-
-# Structured message markers for siada-cli-ui integration
-# Format: __SIADA_MSG_START__:type:id
-# Format: __SIADA_MSG_END__:type:id
-MESSAGE_START_MARKER = "__SIADA_MSG_START__"
-MESSAGE_END_MARKER = "__SIADA_MSG_END__"
 
 
 class ConversationTurn(RunTurn, AgentRuntime):
     """Handles regular AI conversation turns"""
 
-    mdstream: siada.io.components.mdstream.MarkdownRender = None
     _MAX_STREAM_RECOVERIES = 2
     _STREAM_RECOVERY_INPUT = (
         "<system-reminder>\n"
@@ -142,9 +127,12 @@ class ConversationTurn(RunTurn, AgentRuntime):
             return result
 
     async def _consume_stream_with_recovery(self, user_input: str | list) -> RunResultStreaming:
-        """Adapt shared turn execution to terminal stream presentation."""
+        """Adapt shared turn execution to the conversation stream consumer."""
         from siada.services.siada_runner import SiadaRunner
         from siada.services.agent_turn_runner import AgentTurnRunner
+        from siada.services.response_throughput import ThroughputTurn
+
+        throughput_turn = ThroughputTurn()
 
         def ready(result):
             self.current_result = result
@@ -175,6 +163,7 @@ class ConversationTurn(RunTurn, AgentRuntime):
             start=lambda next_input: SiadaRunner.run_agent(
                 agent_name=self.config.agent_name, user_input=next_input,
                 workspace=self.config.workspace, session=self.session, stream=True,
+                throughput_turn=throughput_turn,
             ),
             consume=self.output_stream_content,
             ready=ready,
@@ -250,12 +239,10 @@ class ConversationTurn(RunTurn, AgentRuntime):
         return text
 
     tool_calls: Dict[str, Dict[str, Any]] = None
-    tool_call_mdstreams: Dict[str, siada.io.components.mdstream.MarkdownRender] = None
     response_content: str = None
     current_active_call_id: Optional[str] = None
     got_content_part: bool = False
     got_reasoning_part: bool = False
-    got_tool_result_part: bool = False
     got_function_call_part: bool = False
 
     def __init__(
@@ -264,11 +251,6 @@ class ConversationTurn(RunTurn, AgentRuntime):
     ):
         super().__init__(config, session, slash_commands)
         self.render_stream = render_stream
-        self.mdargs = dict(
-            style=self.config.running_color_settings.split_line_color,
-            code_theme=self.config.running_color_settings.code_theme,
-            inline_code_lexer="text",
-        ) if render_stream else {}
         # Instance variable to store current running result for cancellation
         self.current_result: Optional[RunResultStreaming] = None
         # Message tracking
@@ -297,13 +279,7 @@ class ConversationTurn(RunTurn, AgentRuntime):
         if self._stream_start_id is None:
             self._stream_start_id = self._current_message_id
         
-        if not self.config.io.acp_enabled:
-            # Non-ACP mode: print text marker
-            marker = f"{MESSAGE_START_MARKER}:{msg_type}:{self._current_message_id}"
-            # self.config.io.console.print(marker)
-            logger.debug(f"Emitted message start: {marker}")
-        else:
-            # ACP mode: send lifecycle event
+        if self.config.io.acp_enabled:
             self._send_lifecycle_event({
                 "type": "message_start",
                 "message_type": msg_type,
@@ -321,13 +297,7 @@ class ConversationTurn(RunTurn, AgentRuntime):
         if not self._current_message_id:
             return
         
-        if not self.config.io.acp_enabled:
-            # Non-ACP mode: print text marker
-            marker = f"{MESSAGE_END_MARKER}:{msg_type}:{self._current_message_id}"
-            # self.config.io.console.print(marker)
-            logger.debug(f"Emitted message end: {marker}")
-        else:
-            # ACP mode: send lifecycle event
+        if self.config.io.acp_enabled:
             self._send_lifecycle_event({
                 "type": "message_end",
                 "message_type": msg_type,
@@ -503,6 +473,10 @@ class ConversationTurn(RunTurn, AgentRuntime):
             RESPONSE_CREATED, REASONING_DELTA, TEXT_DELTA, classify_stream_event,
         )
 
+        from siada.io.acp.transport.stdio import StdioTransport
+
+        adapter = getattr(self.config.io, "acp_adapter", None)
+        transport = getattr(adapter, "transport", None)
         stream = result.stream_events()
         stream_failed = False
         try:
@@ -519,7 +493,14 @@ class ConversationTurn(RunTurn, AgentRuntime):
                         )
                     elif te.kind in {REASONING_DELTA, TEXT_DELTA}:
                         self._feed_repetition_guard(te.delta)
-                yield event
+                if isinstance(transport, StdioTransport):
+                    # The synchronous renderer can emit several related frames.
+                    # Admit them in order before requesting the next SDK event.
+                    with transport.capture_stream_output() as frames:
+                        yield event
+                    await transport.flush_stream_output(frames)
+                else:
+                    yield event
         except BaseException:
             stream_failed = True
             self._cancel_failed_stream(result)
@@ -536,9 +517,7 @@ class ConversationTurn(RunTurn, AgentRuntime):
         """Consume the same guarded stream, optionally rendering its events."""
         from siada.entrypoint.runtime.turn_event import (
             RESPONSE_CREATED,
-            REASONING_PART_ADDED,
             REASONING_DELTA,
-            CONTENT_PART_ADDED,
             TEXT_DELTA,
             CONTENT_PART_DONE,
             TOOL_CALL_START,
@@ -572,35 +551,20 @@ class ConversationTurn(RunTurn, AgentRuntime):
                         and self._current_message_id is not None
                     ):
                         self._emit_message_end("thinking")
-                        if self.mdstream is not None:
-                            self.mdstream.close()
-                            self.mdstream = None
                         self._stream_start_id = None
                     # Response started
                     self.response_content = ""
                     self.tool_calls = {}
-                    self.tool_call_mdstreams = {}
                     self.got_content_part = False
                     self.got_reasoning_part = False
                     self.current_active_call_id = None
-                    self.got_tool_result_part = False
                     self.got_function_call_part = False
-
-                elif te.kind == REASONING_PART_ADDED:
-                    if self.mdstream is None:
-                        self.mdstream = (
-                            self.get_response_mdstream()
-                            if self.config.io.pretty
-                            else None
-                        )
-                    continue
 
                 elif te.kind == REASONING_DELTA:
                     if not self.got_reasoning_part and te.delta:
                         self.got_reasoning_part = True
                         # Emit message start marker for thinking
                         self._emit_message_start("thinking")
-                        # self.print_split_line()
                         delta_text = f"\n{REASONING_START}: {te.delta}"
                         self.response_content += delta_text
                     else:
@@ -610,15 +574,6 @@ class ConversationTurn(RunTurn, AgentRuntime):
                         delta_text, self.response_content
                     )
 
-                elif te.kind == CONTENT_PART_ADDED:
-                    if self.mdstream is None:
-                        self.mdstream = (
-                            self.get_response_mdstream()
-                            if self.config.io.pretty
-                            else None
-                        )
-                    continue
-
                 elif te.kind == TEXT_DELTA:
                     if not self.got_content_part and te.delta:
                         self.got_content_part = True
@@ -627,8 +582,6 @@ class ConversationTurn(RunTurn, AgentRuntime):
                             self._emit_message_end("thinking")
                         # Start answer message
                         self._emit_message_start("answer")
-                        # if not self.got_reasoning_part:
-                        #     self.print_split_line()
                         delta_text = f"\n\n{REASONING_END}\n\n{te.delta}"
                         self.response_content += delta_text
                     else:
@@ -645,7 +598,6 @@ class ConversationTurn(RunTurn, AgentRuntime):
                         self._live_incremental_response(
                             "\n", self.response_content, final=True, stream_end=True
                         )
-                        self.mdstream = None
                         # End answer message
                         if self.got_content_part:
                             self._emit_message_end("answer")
@@ -653,21 +605,7 @@ class ConversationTurn(RunTurn, AgentRuntime):
                         self._stream_start_id = None
 
                 elif te.kind == TOOL_CALL_START:
-                    # Flush answer content before tool call only if not already flushed.
-                    # ResponseContentPartDoneEvent fires before this event and sets
-                    # mdstream=None; if it already flushed, skip to avoid double output.
-                    if not self.got_function_call_part:
-                        self.got_function_call_part = True
-                        if self.mdstream is not None:
-                            # flush the response content
-                            self._live_incremental_response(
-                                "\n", self.response_content, final=True
-                            )
-                            self.mdstream = None
-                            # End answer message if it was started
-                            if self.got_content_part:
-                                self._emit_message_end("answer")
-
+                    self.got_function_call_part = True
                     call_id = te.call_id
                     tool_name = te.name
                     if te.is_apply_patch:
@@ -687,108 +625,13 @@ class ConversationTurn(RunTurn, AgentRuntime):
                     self.tool_calls[call_id] = {
                         "name": tool_name,
                         "arguments": "",
-                        "arguments_render": "",
                     }
-
-                    tool_call_formatter = (
-                        ToolCallFormatterFactory.get_formatter(tool_name)
-                    )
-
-                    if (
-                        self.config.io.pretty
-                        and tool_call_formatter.supports_streaming()
-                    ):
-                        self.tool_call_mdstreams[call_id] = (
-                            self.get_response_mdstream()
-                        )
-
-                    # process the previous tool call stream, stop the live
-                    if (
-                        self.current_active_call_id
-                        and self.current_active_call_id
-                        in self.tool_call_mdstreams
-                    ):
-                        self.tool_call_mdstreams[
-                            self.current_active_call_id
-                        ].update(
-                            tool_call_formatter.format_input(
-                                self.current_active_call_id,
-                                self.tool_calls[self.current_active_call_id][
-                                    "name"
-                                ],
-                                self.tool_calls[self.current_active_call_id][
-                                    "arguments"
-                                ],
-                            )[0],
-                            final=True,
-                        )
-                        if (
-                            self.current_active_call_id
-                            in self.tool_call_mdstreams
-                        ):
-                            del self.tool_call_mdstreams[
-                                self.current_active_call_id
-                            ]
-
                     self.current_active_call_id = call_id
-                    # self.print_split_line()
-                    
-                    # Start tool_call message
                     self._emit_message_start("tool_call")
-                    
-                    # Stage 1: Print tool name (use append=False to avoid accumulating the header)
-                    # self.config.io.print_tool_call_all_stages(
-                    #     f"Siada wants to use the tool: {tool_name}.\n",
-                    #     final=False,
-                    #     append=True
-                    # )
-                    
-                    # Original method (commented out for reference)
-                    # self.config.io.print_tool_call(
-                    #     f"{TOOL_CALL_START}\n\nSiada wants to use the tool: {tool_name}\n"
-                    # )
 
                 elif te.kind == TOOL_ARGS_DELTA:
-                    delta = te.delta
                     if self.current_active_call_id:
-                        self.tool_calls[self.current_active_call_id][
-                            "arguments"
-                        ] += delta
-
-                    tool_call_formatter = ToolCallFormatterFactory.get_formatter(
-                        self.tool_calls[self.current_active_call_id]["name"]
-                    )
-
-                    # if supports streaming, update the tool call mdstream
-                    # if tool_call_formatter.supports_streaming():
-                    #     content, is_complete = tool_call_formatter.format_input(
-                    #         self.current_active_call_id,
-                    #         self.tool_calls[self.current_active_call_id]["name"],
-                    #         self.tool_calls[self.current_active_call_id][
-                    #             "arguments"
-                    #         ],
-                    #     )
-
-                    #     # compute the content_delta
-                    #     arguments_delta = content[
-                    #         len(
-                    #             self.tool_calls[self.current_active_call_id][
-                    #                 "arguments_render"
-                    #             ]
-                    #         ) :
-                    #     ]
-                    #     self.tool_calls[self.current_active_call_id][
-                    #         "arguments_render"
-                    #     ] = content
-
-                    #     if self.current_active_call_id in self.tool_call_mdstreams:
-                    #         self.tool_call_mdstreams[
-                    #             self.current_active_call_id
-                    #         ].update(content, final=False)
-                    #     else:
-                    #         self.config.io.console.print(
-                    #             arguments_delta, sep="", end=""
-                    #         )
+                        self.tool_calls[self.current_active_call_id]["arguments"] += te.delta
 
                 elif te.kind == TOOL_CALL_DONE:
                     call_id = te.call_id
@@ -802,6 +645,10 @@ class ConversationTurn(RunTurn, AgentRuntime):
                     elif call_id in self.tool_calls:
                         tool_name = self.tool_calls[call_id]["name"]
                         full_arguments = self.tool_calls[call_id]["arguments"]
+
+                        if tool_name == "curr_time":
+                            self._emit_message_end("tool_call")
+                            continue
 
                         if tool_name == "edit_file":
                             full_arguments = te.arguments
@@ -824,53 +671,12 @@ class ConversationTurn(RunTurn, AgentRuntime):
                         content, _ = tool_call_formatter.format_input(
                             call_id, tool_name, full_arguments
                         )
-                        style = tool_call_formatter.get_style()
-                        
-                        # Stage 2: Print tool description/parameters
                         self.config.io.advance_tool_call_stage()
-                        self.config.io.print_tool_call_all_stages(
-                            content,
-                            final=True
-                        )
-                        
-                        # End tool_call message
+                        self.config.io.print_tool_call_all_stages(content, final=True)
                         self._emit_message_end("tool_call")
-                        
-                        # Original streaming/non-streaming handling (commented out)
-                        # if not streaming, only create the mdstream and update the final content
-                        # if tool_call_formatter.supports_streaming():
-                        #     # process the last tool call stream, stop the live
-                        #     if call_id in self.tool_call_mdstreams:
-                        #         self.tool_call_mdstreams[call_id].update(
-                        #             content,
-                        #             final=True,
-                        #         )
-                        #     if call_id in self.tool_call_mdstreams:
-                        #         del self.tool_call_mdstreams[call_id]
-                        # else:
-                        #     if style == "markdown" and self.config.io.pretty:
-                        #         self.tool_call_mdstreams[call_id] = (
-                        #             self.get_response_mdstream()
-                        #         )
-                        #         self.tool_call_mdstreams[call_id].update(
-                        #             content, final=True
-                        #         )
-                        #         if call_id in self.tool_call_mdstreams:
-                        #             del self.tool_call_mdstreams[call_id]
-                        #     else:
-                        #         self.config.io.print_tool_call(content)
 
                 elif te.kind == RESPONSE_COMPLETED:
-                    # Stage 3: Close the Live+Panel display without adding token info
-                    usage = te.usage
-                    
-                    # Close the Live+Panel display (don't add token info to panel)
-                    # if hasattr(self.config.io, '_tool_call_stages') and self.config.io._tool_call_stages:
-                    #     # Just close the panel without adding token info
-                    #     self.config.io.print_tool_call_all_stages("", final=True, append=False)
-                    
-                    # Print context usage using original method (outside the panel)
-                    self._print_context_usage(usage=usage)
+                    self._print_context_usage(usage=te.usage)
 
                 elif te.kind == TOOL_OUTPUT:
                     if te.call_id:
@@ -911,13 +717,16 @@ class ConversationTurn(RunTurn, AgentRuntime):
                                     self.config.io.advance_tool_call_stage()
                                     self.config.io.print_tool_call_all_stages(content, final=True)
                                 continue
-                            # self.print_split_line()
-                            
                             # Start tool_result message
                             self._emit_message_start("tool_result")
                             
                             output = te.output
-                            if isinstance(output, list) and tool_name == "browser_operate":
+                            if tool_name == "curr_time":
+                                self.config.io.advance_tool_call_stage()
+                                self.config.io.print_tool_call_all_stages(
+                                    format_curr_time(output), final=True,
+                                )
+                            elif isinstance(output, list) and tool_name == "browser_operate":
                                 # Special handling for browser_operate to show concise UI display
                                 self._display_browser_operate_result(output)
                             else:
@@ -943,26 +752,6 @@ class ConversationTurn(RunTurn, AgentRuntime):
                         "chunk_index": 0, "is_final": True,
                         "stream_end": True, "timestamp": time.time(),
                     })
-            # Clean up MarkdownStream if it exists on stream error
-            if hasattr(self, "mdstream") and self.mdstream is not None:
-                try:
-                    self.mdstream.close()  # Direct close, no need to render on error
-                    self.mdstream = None
-                except Exception:
-                    pass  # Ignore cleanup errors
-
-            # Clean up tool call streams on error
-            if hasattr(self, "tool_call_mdstreams") and self.tool_call_mdstreams:
-                try:
-                    for stream in self.tool_call_mdstreams.values():
-                        if stream:
-                            try:
-                                stream.close()  # Direct close, no need to render on error
-                            except Exception:
-                                pass  # Ignore individual stream cleanup errors
-                    self.tool_call_mdstreams.clear()
-                except Exception:
-                    pass  # Ignore cleanup errors
 
     def _live_incremental_response(
         self,
@@ -971,53 +760,28 @@ class ConversationTurn(RunTurn, AgentRuntime):
         final: bool = False,
         stream_end: bool = False,
     ):
-        if self.config.io.acp_enabled and self.config.io.acp_adapter:
-            if delta_text:
-                self._send_lifecycle_event({
-                    "type": "content_delta",
-                    "delta": delta_text,
-                    "is_final": final,
-                    "stream_end": stream_end,
-                    "stream_start_id": self._stream_start_id or "", 
-                    "timestamp": time.time()
-                })
-                            
-            if final:
-                # Send complete response via ACP with stream_end flag.
-                # Thinking content was already streamed via content_delta lifecycle events;
-                # only send the answer portion to avoid rendering it twice.
-                processed_content, _ = self._process_thinking_tags(response_content)
-                answer_content = processed_content or response_content
-                if REASONING_END in answer_content:
-                    answer_content = answer_content.split(REASONING_END, 1)[1].lstrip()
-                self.config.io.assistant_output(
-                    answer_content,
-                    stream_end=stream_end,
-                    stream_start_id=self._stream_start_id
-                )
-            # For non-final chunks, do nothing more (accumulate in response_content)
+        if not (self.config.io.acp_enabled and self.config.io.acp_adapter):
             return
-        
-        # Text mode: streaming output
-        if self.mdstream:
-            # Process thinking tags
-            processed_content, should_render = self._process_thinking_tags(
-                response_content
+        if delta_text:
+            self._send_lifecycle_event({
+                "type": "content_delta",
+                "delta": delta_text,
+                "is_final": final,
+                "stream_end": stream_end,
+                "stream_start_id": self._stream_start_id or "",
+                "timestamp": time.time()
+            })
+        if final:
+            # The lifecycle deltas already carried the reasoning.
+            processed_content, _ = self._process_thinking_tags(response_content)
+            answer_content = processed_content or response_content
+            if REASONING_END in answer_content:
+                answer_content = answer_content.split(REASONING_END, 1)[1].lstrip()
+            self.config.io.assistant_output(
+                answer_content,
+                stream_end=stream_end,
+                stream_start_id=self._stream_start_id
             )
-
-            if should_render or final:
-                content_to_update = processed_content if processed_content else ""
-                # When final is True, ensure content ends with newline
-                if final and content_to_update and not content_to_update.endswith('\n'):
-                    content_to_update += '\n'
-                self.mdstream.update(content_to_update, final)
-            # If should_render is False, pause mdstream.update temporarily
-        else:
-            if not self.config.io.pretty:
-                # For non-pretty mode, also need to process thinking tags
-                processed_delta, should_render = self._process_thinking_tags(delta_text)
-                if should_render or final:
-                    self.config.io.console.print(processed_delta, sep="", end="")
 
     # ── Image-support guard ───────────────────────────────────────────
 
@@ -1160,6 +924,10 @@ class ConversationTurn(RunTurn, AgentRuntime):
                             wrap_user_input,
                         )
 
+                        if "＠" in user_input:
+                            from siada.services.composer_mentions import expand_journal_mentions
+
+                            user_input = await asyncio.to_thread(expand_journal_mentions, user_input)
                         user_input = wrap_user_input(user_input)
 
                     # If there are pending image paths from the IO layer, build
@@ -1170,6 +938,22 @@ class ConversationTurn(RunTurn, AgentRuntime):
                         user_input = self._resolve_image_input(
                             user_input, pending_images
                         )
+
+                    # Always consume and clear pending session reference hints,
+                    # then attach a `<system-reminder>` content part whenever
+                    # the message contains `#[session-<id>]` tokens.
+                    pending_session_refs = getattr(io, "_pending_session_refs", None)
+                    if io is not None:
+                        io._pending_session_refs = None
+                    from siada.services.session_reference import (
+                        merge_session_references_into_input,
+                    )
+
+                    user_input = merge_session_references_into_input(
+                        user_input,
+                        workspace=getattr(self.config, "workspace", None),
+                        session_refs=pending_session_refs,
+                    )
 
                     # Run agent for conversation
                     _stream_start = time.perf_counter()
@@ -1346,30 +1130,7 @@ class ConversationTurn(RunTurn, AgentRuntime):
             self.output_data = output
             return output
 
-        except KeyboardInterrupt as e:
-            # Restore cursor in TTY mode only — in ACP mode stdout carries
-            # JSON-RPC and ANSI escape codes would corrupt the protocol stream.
-            if getattr(self, "render_stream", True) and not self.config.acp_mode:
-                from rich.console import Console
-
-                Console().show_cursor(True)
-            
-            # Send ACP message to stop all animations after interrupt
-            # if self.config.acp_mode:
-            #     from siada.io.acp.message_builder import ACPMessageBuilder
-            #     builder = ACPMessageBuilder()
-            #     stop_animation_msg = builder.build_session_update(
-            #         reason="input_ready",
-            #         content="",
-            #         metadata={"animation_control": "stop"}
-            #     )
-            #     self.config.io.acp_adapter._send_if_acp(lambda: stop_animation_msg)
-            # else:
-            # self.config.io.print_warning("Conversation interrupted by user.")
-            
-            self.end_time = self._get_timestamp()
-            raise e
-        except asyncio.CancelledError:
+        except (KeyboardInterrupt, asyncio.CancelledError):
             self.end_time = self._get_timestamp()
             raise
         except Exception as e:
@@ -1377,7 +1138,8 @@ class ConversationTurn(RunTurn, AgentRuntime):
             return self.handle_error(e)
         finally:
             self.current_result = None
-            if getattr(self, "render_stream", True) and self.config.acp_mode:
+            adapter = getattr(self.config.io, "acp_adapter", None)
+            if getattr(self, "render_stream", True) and self.config.acp_mode and adapter is not None:
                 from siada.io.acp.message_builder import ACPMessageBuilder
                 builder = ACPMessageBuilder()
                 stop_animation_msg = builder.build_session_update(
@@ -1388,26 +1150,7 @@ class ConversationTurn(RunTurn, AgentRuntime):
                 # Use _send_if_acp_robust instead of _send_if_acp
                 # Reason: when finally block executes, the original event loop may be closed
                 # _send_if_acp_robust uses an independent loop to ensure message delivery
-                self.config.io.acp_adapter._send_if_acp_robust(lambda: stop_animation_msg)
-            # else:
-            #     self.config.io.print_warning("Conversation interrupted by user.")
-
-    def print_split_line(self):
-        if self.config.io.pretty:
-            self.config.io.rule(
-                color=self.config.running_color_settings.split_line_color
-            )
-        else:
-            self.config.io.console.print(SPLIT_TAG, end="")
-
-    def get_response_mdstream(self):
-        mdargs = dict(
-            style=self.config.running_color_settings.assistant_output_color, 
-            code_theme=self.config.running_color_settings.code_theme,
-            inline_code_lexer="text",
-        )
-        mdStream = siada.io.components.mdstream.MarkdownRender(mdargs=mdargs)
-        return mdStream
+                adapter._send_if_acp_robust(lambda: stop_animation_msg)
 
     def _is_memory_enabled(self) -> bool:
         """Resolve the live memory master-switch state.
@@ -1513,46 +1256,35 @@ class ConversationTurn(RunTurn, AgentRuntime):
             self.config.io.print_tool_result(f"✓ Browser operation completed\n{display_text}")
 
     def _print_context_usage(self, usage=None):
-        """
-        Print context usage information.
-        
-        Args:
-            usage: Optional usage object from the response. If not provided, will use session state.
-        """
+        """Send context usage to the ACP client."""
+        if not self.config.io.acp_enabled:
+            return
+
         # Try to get usage from parameter first, then fall back to session state
         usage_obj = usage if usage and hasattr(usage, 'input_tokens') else self.session.state.usage
         
         if usage_obj and hasattr(usage_obj, 'input_tokens'):
-            # Context window usage = input tokens (including cached) only, not output tokens
-            cached_tokens = 0
-            if hasattr(usage_obj, 'input_tokens_details') and usage_obj.input_tokens_details:
-                cached_tokens = getattr(usage_obj.input_tokens_details, 'cached_tokens', 0) or 0
-            context_size = usage_obj.input_tokens + cached_tokens
+            total_tokens = getattr(usage_obj, "total_tokens", None)
+            output_tokens = getattr(usage_obj, "output_tokens", None)
+            if (type(total_tokens) is int and type(output_tokens) is int and output_tokens >= 0
+                    and total_tokens - output_tokens >= usage_obj.input_tokens):
+                context_size = total_tokens - output_tokens
+            else:
+                details = getattr(usage_obj, "input_tokens_details", None)
+                context_size = usage_obj.input_tokens + (getattr(details, "cached_tokens", 0) or 0)
         else:
             context_size = 0
         
         context_max = self.config.llm_config.context_window
         message = f"{context_size:,} / {context_max:,} tokens"
 
-        # Send token usage event in ACP mode
-        if self.config.io.acp_enabled:
-            self._send_lifecycle_event({
-                "type": "token_usage",
-                "context_size": context_size,
-                "context_max": context_max,
-                "message": message,
-                "timestamp": time.time()
-            })
-        else:
-            # Use console to print with right alignment in non-ACP mode
-            from rich.align import Align
-            from rich.text import Text
-
-            # Create styled text with a dim style for subtle display
-            text = Text(message, style="dim #5B9BD5") # rule
-            aligned_text = Align.right(text)
-
-            self.config.io.console.print(aligned_text)
+        self._send_lifecycle_event({
+            "type": "token_usage",
+            "context_size": context_size,
+            "context_max": context_max,
+            "message": message,
+            "timestamp": time.time()
+        })
 
     async def handle_interrupt(self, input_restored: "bool | None" = None):
         """Handle user interruption by adding appropriate interrupt marker to session.
@@ -1606,8 +1338,38 @@ class ConversationTurn(RunTurn, AgentRuntime):
         if should_add_note:
             await self.session.openai_session.add_items([interrupt_note])
 
+        if getattr(self.config, "acp_mode", False):
+            from siada.services.file_session import FileSession
+
+            store = getattr(self.session, "openai_session", None)
+            if isinstance(store, FileSession):
+                silent = self._is_silent_interrupt(store)
+                try:
+                    store.record_turn_interrupted(silent=silent)
+                except Exception as exc:
+                    logger.debug("[ConversationTurn] Failed to record turn interruption: %s", exc)
+
         # Note: Assistant messages don't need interrupt notes
         # They are handled by checking maybe_response_output_message
+
+    def _is_silent_interrupt(self, store) -> bool:
+        """Return True when Esc flushed queued prompts instead of showing an interrupt notice."""
+        from siada.io.stdin_interrupt_monitor import has_pending_injections
+        from siada.services import session_jsonl
+
+        if has_pending_injections():
+            return True
+        io = getattr(self.config, "io", None)
+        consume_silent = getattr(io, "_consume_silent_cancel", None)
+        if callable(consume_silent):
+            try:
+                return bool(consume_silent(
+                    session_id=store.session_id,
+                    turn_id=session_jsonl.current_turn_id(store),
+                ))
+            except Exception:
+                return False
+        return False
 
     def _restore_unpersisted_input(self, history: list) -> bool:
         """Hand the current user input back to the ACP input box if it was

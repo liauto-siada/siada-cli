@@ -104,6 +104,13 @@ try {
   }
   assert(screen.transcript().includes('productionViewport'), 'code block is retained');
   assert(raw.slice(start).includes('├─') && raw.slice(start).includes('└─'), 'tool calls retain their tree');
+  send('\x14');
+  await wait(() => has('Ctrl+End to live output'), 'Ctrl+T opens the reader on the main screen');
+  send('\x1b[5~');
+  await wait(() => has('Stream line 30:') && !has('Stream line 45:'), 'Page Up reads earlier output through the reader');
+  send('\x14');
+  await wait(() => !has('Ctrl+End to live'), 'Ctrl+T returns to native output');
+  assert(!pointerEnable.test(raw), 'reader does not capture the mouse or switch buffers');
   send('\x07');
   await wait(() => has('User messages') && has('Native scrollback PTY check'), 'full history directory');
   send('\r'); await pause(400);

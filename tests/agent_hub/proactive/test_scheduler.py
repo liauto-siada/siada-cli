@@ -8,6 +8,7 @@ import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, patch
 
 import pytest
@@ -284,6 +285,37 @@ class TestDynamicReload:
 
 
 class TestCrontabTaskExecution:
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("override", [False, True])
+    async def test_run_agent_consumes_stream_before_returning(
+        self, default_config, tmp_path, monkeypatch, override,
+    ):
+        from agents import RunConfig
+        from siada.services.siada_runner import SiadaRunner
+        from siada.session.session_manager import RunningSessionManager
+
+        scheduler = ProactiveScheduler(config=default_config, workspace=str(tmp_path))
+        session = object()
+        config = RunConfig(tracing_disabled=True) if override else None
+        completed = []
+
+        async def events():
+            yield object()
+            completed.append(True)
+
+        run = AsyncMock(return_value=SimpleNamespace(stream_events=events, run_loop_task=None))
+        monkeypatch.setattr(SiadaRunner, "run_agent", run)
+        monkeypatch.setattr(RunningSessionManager, "create_session", lambda _: session)
+        monkeypatch.setattr("siada.foundation.tools.user_info.get_username", lambda: "synthetic-user")
+
+        await scheduler._run_agent("coder", "Synthetic task", config)
+
+        run.assert_awaited_once_with(
+            "coder", "Synthetic task", workspace=str(tmp_path), session=session, stream=True,
+            runtime_source="daemon", run_config=config,
+        )
+        assert completed == [True]
 
     def test_run_cron_task_calls_run_agent_with_instruction(
         self, default_config, cron_storage, signal_file, tmp_path

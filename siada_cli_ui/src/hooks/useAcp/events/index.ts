@@ -1,6 +1,7 @@
 import { useEffect, useRef, MutableRefObject, Dispatch, SetStateAction } from 'react';
 import { SiadaACPClient } from '../../../acp/client.js';
-import { ClientConfig, Message, ConnectionStatus, type AgentMessageSubtype, type ACPStreamEnd } from '../../../types/index.js';
+import { bindMentionCompletion } from '../../../services/mentionCompletion.js';
+import { ClientConfig, Message, ConnectionStatus, type ACPStreamEnd } from '../../../types/index.js';
 import { logger } from '../../../utils/logger.js';
 import { recordFlicker } from '../../../utils/flickerMonitor.js';
 import { TokenUsage, InteractiveInputRequest, LoginState, TodoItem, BannerInfo, TodoMessageRange, CacheStatusData, GoalState, SubAgentItem, SubAgentMessageEntry } from '../types.js';
@@ -8,6 +9,7 @@ import { mergeSubAgentEntry } from '../../../utils/subAgentMessages.js';
 import { promptQueueStore } from '../../../store/promptQueueStore.js';
 import { inputRestoreStore } from '../../../store/inputRestoreStore.js';
 import { removeLastUserMessage } from './messageRemoval.js';
+import { createSystemMessage } from '../systemMessage.js';
 import { appendCommandResult, resolveCommitFilesResult, resolveDiffFileResult, resolveDiffRefreshResult, resolveDiffResult, type CommandResult, type CommitFilesResult, type DiffFileResult, type DiffRefreshResult } from './commandResult.js';
 import { updateContextWindow } from './contextWindow.js';
 import type { DiffViewState } from '../types.js';
@@ -18,11 +20,12 @@ import { isRenderableToolDiff } from '../../../utils/diff.js';
 import {
   beginProgramStatusTurn, finishProgramStatusTurn, interruptProgramStatusTurn,
   reportProgramStatus, resetProgramStatusSession, resumeProgramStatusInput,
-  setProgramStatusSubAgents,
+  setProgramStatusActivity, setProgramStatusProgress, setProgramStatusSubAgents,
 } from '../../../utils/programStatus.js';
 import { writeToStdout } from '../../../utils/stdio.js';
 import { parseTokenSpeed, type TokenSpeed } from '../../../utils/tokenSpeed.js';
 import { mergeCacheUsage, type AgentCacheUsage } from '../../../utils/cacheUsage.js';
+import { goalCard, latestGoalResult, mergePulledHistory, normalizeHistory, type HistoryPayload } from './history.js';
 
 interface EventHandlers {
   setClient: Dispatch<SetStateAction<SiadaACPClient | null>>;
@@ -31,7 +34,8 @@ interface EventHandlers {
   setStartupComplete: Dispatch<SetStateAction<boolean>>;
   setActiveStep?: Dispatch<SetStateAction<ThinkingStep | null>>;
   setTokenUsage: Dispatch<SetStateAction<TokenUsage | null>>;
-  setInteractiveInput: Dispatch<SetStateAction<InteractiveInputRequest | null>>;
+  interactiveInputRef: MutableRefObject<InteractiveInputRequest | null>;
+  setInteractiveInput: (input: InteractiveInputRequest | null) => void;
   setLoginState: Dispatch<SetStateAction<LoginState>>;
   setMessages: Dispatch<SetStateAction<Message[]>>;
   setDiffView: Dispatch<SetStateAction<DiffViewState | null>>;
@@ -63,7 +67,7 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
   const pendingTokenSpeed = useRef<TokenSpeed | null>(null);
   const {
     setClient, setConnectionStatus, setLoading, setStartupComplete, setActiveStep, setTokenUsage,
-    setInteractiveInput, setLoginState, setMessages, setDiffView,
+    interactiveInputRef, setInteractiveInput, setLoginState, setMessages, setDiffView,
     setTodoItems, setTodoMessageRanges, setGoalState, setSubAgentItems, setSubAgentMessages, messagesRef,
     clientRef, currentSessionIdRef,
     pendingHistoryRef, historyBufferRef, pendingUserMessageIdRef, pullHistoryTimeoutRef,
@@ -83,6 +87,7 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
         const _acpStart = Date.now();
         logger.info(`[PERF][acp] initClient start`);
         const acpClient = new SiadaACPClient(config);
+        bindMentionCompletion(acpClient);
         logger.info(`[PERF][acp] SiadaACPClient created | +${Date.now() - _acpStart}ms`);
         // Make acpClient available immediately so login-choice can be sent
         // during the startup window (before waitForReady / banner_info resolves).
@@ -90,6 +95,16 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
         setStartupComplete(false);
         const todoItemsLocal: { current: TodoItem[] } = { current: [] };
         const todoRangesLocal: { current: Map<string, TodoMessageRange> } = { current: new Map() };
+        let historySnapshot: HistoryPayload | undefined;
+        let activeVerification: string | undefined;
+        let turnActive = false;
+        let suspendedPrompt: InteractiveInputRequest | null = null;
+        const endInteractiveTurn = () => {
+          turnActive = false;
+          suspendedPrompt = null;
+        };
+        const seenGoalCards = new Set<string>();
+        const isCurrentSession = (id?: string) => !id || !currentSessionIdRef.current || currentSessionIdRef.current === id;
 
         acpClient.on('connected', () => {
           if (mounted) {
@@ -149,25 +164,20 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
         // (restored) banner_info. Register before connect() resolves; App's
         // later useAdapterEvents effect would miss history arriving in the
         // same stdout chunk as that ready signal.
-        acpClient.adapter.on('ui:loadHistory', (params: { messages?: Array<{ role: string; content: string; subtype?: string }> }) => {
-          if (!mounted) return;
+        acpClient.adapter.on('ui:loadHistory', (params: HistoryPayload) => {
+          if (!mounted || !isCurrentSession(params?.sessionId)) return;
           const rawMessages = params?.messages;
           logger.info('Received ui:loadHistory', { messageCount: rawMessages?.length ?? 0 });
           recordFlicker('clearMessages', `ui:loadHistory — replacing messages with ${rawMessages?.length ?? 0} history items`);
           // The backend follows restored history with the matching Goal snapshot.
-          setGoalState(null);
+          historySnapshot = params?.snapshotId ? params : undefined;
+          activeVerification = undefined;
+          seenGoalCards.clear();
+          setGoalState(historySnapshot ? {
+            goal: null, verifying: false, results: historySnapshot.goalResults,
+          } : null);
           setDiffView(null);
-          const historyMessages: Message[] = Array.isArray(rawMessages) ? rawMessages.filter(msg => msg.role && msg.content).map(msg => ({
-            id: `history-${Date.now()}-${Math.random()}`,
-            type: msg.role === 'user' ? 'user' : 'agent',
-            content: msg.content,
-            timestamp: new Date().toISOString(),
-            author: msg.role === 'user' ? 'User' : 'Assistant',
-            metadata: msg.subtype ? {
-              subtype: msg.subtype as AgentMessageSubtype,
-              ...(msg.subtype === 'tool_use' && isRenderableToolDiff(msg.content) ? { streamEnd: true } : {}),
-            } : undefined,
-          })) : [];
+          const historyMessages = normalizeHistory(params ?? {});
           // State snapshots can arrive in the same chunk as history replay.
           // Keep range anchors in sync before React commits the replacement.
           messagesRef.current = historyMessages;
@@ -214,6 +224,10 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
             const isSessionChange = previousSessionId !== null && previousSessionId !== sessionId;
 
             if (isSessionChange) {
+              endInteractiveTurn();
+              historySnapshot = undefined;
+              activeVerification = undefined;
+              seenGoalCards.clear();
               resetProgramStatusSession();
               setDiffView(null);
               setMessages([]);
@@ -317,6 +331,8 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
         });
         acpClient.on('animation:start', () => {
           if (mounted) {
+            turnActive = true;
+            suspendedPrompt = null;
             setActiveStep?.('reasoning');
             setLoading(true);
             beginProgramStatusTurn();
@@ -324,19 +340,25 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
         });
         acpClient.on('turn:end', () => {
           if (mounted) {
+            endInteractiveTurn();
             flushStreamingNow();
             finishProgramStatusTurn();
           }
         });
         acpClient.on('turn:cancelled', () => {
-          if (mounted) interruptProgramStatusTurn();
+          if (mounted) {
+            endInteractiveTurn();
+            interruptProgramStatusTurn();
+          }
         });
         acpClient.on('stream:start', (data: { messageType: string }) => {
           if (!mounted) return;
           if (data.messageType === 'thinking' || data.messageType === 'answer') {
             setActiveStep?.('reasoning');
+            setProgramStatusActivity(data.messageType === 'thinking' ? 'Thinking' : 'Writing response');
           } else if (data.messageType === 'tool_call' || data.messageType === 'tool_use' || data.messageType === 'tool_result') {
             setActiveStep?.('tool_execution');
+            setProgramStatusActivity('Running tools');
           }
         });
 
@@ -401,47 +423,51 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
 
         acpClient.on('interactive:input', (data: { prompt: string; inputType: string; isPassword: boolean }) => {
           if (mounted) {
-            setInteractiveInput({
+            const masked = data.isPassword || data.inputType === 'password';
+            const prompt: InteractiveInputRequest = {
               prompt: data.prompt,
               inputType: data.inputType as 'text' | 'password' | 'confirmation',
-              isPassword: data.isPassword,
-            });
+              isPassword: masked,
+            };
+            suspendedPrompt = turnActive ? prompt : null;
+            setInteractiveInput(prompt);
             setLoading(false);
             setActiveStep?.(null);
             // OSC 7501: the turn is parked until the human answers. A masked
             // prompt never carries its text into the terminal status line.
             reportProgramStatus({
               state: 'blocked',
-              kind: data.isPassword
+              kind: masked
                 ? 'auth'
                 : data.inputType === 'confirmation' ? 'permission' : 'question',
-              msg: data.isPassword ? 'Waiting for credentials' : data.prompt,
+              msg: masked ? 'Waiting for credentials' :
+                data.inputType === 'confirmation' ? 'Approval required' : 'Answer required',
             });
           }
         });
 
         acpClient.on('interactive:cancel', (data: { reason: string }) => {
           if (mounted) {
+            const shouldResume = suspendedPrompt !== null && suspendedPrompt === interactiveInputRef.current
+              && data.reason !== 'interrupted';
+            suspendedPrompt = null;
             setInteractiveInput(null);
+            if (shouldResume) setLoading(true);
             // OSC 7501: the wait is over, the turn is running again.
             resumeProgramStatusInput();
             if (data.reason === 'timeout') {
-              setMessages(prev => [...prev, {
-                id: `system_${Date.now()}`,
-                type: 'system',
-                content: 'Command timed out',
-                timestamp: new Date().toISOString(),
-                author: 'System',
-              }]);
+              const message = createSystemMessage('Command timed out');
+              setMessages(prev => [...prev, message]);
             }
           }
         });
 
         acpClient.on('error', (error: Error) => {
           if (mounted) {
+            endInteractiveTurn();
             setDiffView(null);
             logger.error('Client error', error);
-            reportProgramStatus({ state: 'error', msg: error.message });
+            reportProgramStatus({ state: 'error', msg: 'Connection error' });
             setConnectionStatus({ connected: false, connecting: false, ready: false, error: error.message });
             setMessages(prev => [...prev, {
               id: `error_${Date.now()}`,
@@ -457,18 +483,16 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
 
         acpClient.on('disconnected', () => {
           if (mounted) {
+            endInteractiveTurn();
+            setLoading(false);
+            setActiveStep?.(null);
             setDiffView(null);
             setCacheStatus(null);
             setCacheUsageByAgent?.(new Map());
             setConnectionStatus({ connected: false, connecting: false, ready: false });
             reportProgramStatus({ state: 'error', msg: 'Disconnected from siada-cli' });
-            setMessages(prev => [...prev, {
-              id: `system_${Date.now()}`,
-              type: 'system',
-              content: 'Disconnected from siada-cli',
-              timestamp: new Date().toISOString(),
-              author: 'System',
-            }]);
+            const message = createSystemMessage('Disconnected from siada-cli');
+            setMessages(prev => [...prev, message]);
           }
         });
 
@@ -478,9 +502,10 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
         // "Loading configuration…" spinner forever — the user can only force-kill.
         acpClient.adapter.on('startup:error', (params: { content: string; fatal?: boolean }) => {
           if (!mounted) return;
+          endInteractiveTurn();
           const errMsg = params?.content || 'Unknown startup error';
           logger.error('Startup error from backend', new Error(errMsg));
-          reportProgramStatus({ state: 'error', msg: `Startup failed: ${errMsg}` });
+          reportProgramStatus({ state: 'error', msg: 'Startup failed' });
           // 1) Stop the spinner / loading state
           setLoading(false);
           // 2) Mark connection as failed so App can render an error state
@@ -551,8 +576,8 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
 
         // Deferred rendering: handle session/pullHistoryDone from backend
         // Now receives history messages directly in params.messages (atomic, no separate appendHistory)
-        acpClient.on('session:pullHistoryDone', (data?: { messages?: any[] }) => {
-          if (mounted) {
+        acpClient.on('session:pullHistoryDone', (data?: HistoryPayload) => {
+          if (mounted && isCurrentSession(data?.sessionId)) {
             // Clear the timeout
             if (pullHistoryTimeoutRef.current) {
               clearTimeout(pullHistoryTimeoutRef.current);
@@ -564,21 +589,20 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
             pendingUserMessageIdRef.current = null;
             historyBufferRef.current = [];
             
-            // Normalize and insert history messages from pullHistoryDone params
-            const rawMessages = data?.messages || [];
-            if (rawMessages.length > 0) {
-              // Normalize backend format {role, content} → frontend format {id, type, content, ...}
-              const normalizedMessages: Message[] = rawMessages.map((m: any, i: number) => ({
-                id: `history_${Date.now()}_${i}`,
-                type: (m.type || (m.role === 'user' ? 'user' : 'agent')) as Message['type'],
-                content: m.content || '',
-                timestamp: m.timestamp || new Date().toISOString(),
-                author: m.author || (m.role === 'user' ? 'You' : 'Siada'),
-                metadata: m.subtype ? {
-                  subtype: m.subtype,
-                  ...(m.subtype === 'tool_use' && isRenderableToolDiff(m.content || '') ? { streamEnd: true } : {}),
-                } : undefined,
+            const snapshot = Boolean(data?.snapshotId);
+            if (snapshot) {
+              if (data?.snapshotId === historySnapshot?.snapshotId && data?.sessionId === historySnapshot?.sessionId) return;
+              historySnapshot = data;
+              seenGoalCards.clear();
+              setGoalState(previous => ({
+                goal: previous?.goal ?? null,
+                verifying: previous?.verifying ?? false,
+                results: data?.goalResults,
+                latestResult: latestGoalResult(data?.goalResults, previous?.goal?.id),
               }));
+            }
+            const normalizedMessages = normalizeHistory(data ?? {}, !snapshot);
+            if (snapshot || normalizedMessages.length > 0) {
 
               logger.info('📥 pullHistoryDone: inserting history messages', {
                 component: 'useACP',
@@ -587,20 +611,7 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
                 pendingUserMessageId: pendingUserMsgId,
               });
 
-              setMessages(prev => {
-                // Find the pending user message by its saved ID
-                const userIdx = pendingUserMsgId
-                  ? prev.findIndex(m => m.id === pendingUserMsgId)
-                  : -1;
-                if (userIdx >= 0) {
-                  // Insert history before the user message, preserve everything after
-                  const before = prev.slice(0, userIdx);
-                  const after = prev.slice(userIdx);
-                  return [...before, ...normalizedMessages, ...after];
-                }
-                // Fallback: append at end
-                return [...prev, ...normalizedMessages];
-              });
+              setMessages(prev => mergePulledHistory(prev, normalizedMessages, pendingUserMsgId, snapshot));
             } else {
               logger.info('📥 pullHistoryDone: no history messages', {
                 component: 'useACP',
@@ -650,6 +661,7 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
           }
 
           todoItemsLocal.current = newItems;
+          setProgramStatusProgress(newItems.filter(item => item.status === 'completed').length, newItems.length);
           setTodoItems([...newItems]);
           // Preserve earlier task ranges when applying confirmed transitions.
           setTodoMessageRanges(prev => {
@@ -669,14 +681,36 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
         // transitions bookkeeping to do here — the backend already computed
         // the full { goal, verifying, notice? } shape.
         const handleGoalState = (params: GoalState) => {
-
-          if (!mounted) return;
-          setGoalState(previous => ({
-            ...params,
-            latestResult: params.latestResult ?? params.result ??
-              (params.goal?.createdAt && params.goal.createdAt === previous?.goal?.createdAt
-                ? previous.latestResult ?? previous.result : undefined),
-          }));
+          if (!mounted || !isCurrentSession(params.sessionId ?? params.result?.sessionId)) return;
+          const result = params.result;
+          if (params.verifying) activeVerification = params.verificationId;
+          setGoalState(previous => {
+            const base = historySnapshot ? previous?.results : params.results ?? previous?.results;
+            const results = result?.id && !base?.some(item => item.id === result.id)
+              ? [...(base ?? []), result] : base;
+            const latest = latestGoalResult(results, params.goal?.id);
+            return {
+              ...params,
+              results,
+              latestResult: historySnapshot || result?.sessionId ? latest :
+                params.latestResult ?? result ??
+                (params.goal?.createdAt && params.goal.createdAt === previous?.goal?.createdAt
+                  ? previous.latestResult ?? previous.result : undefined),
+            };
+          });
+          if (result) {
+            const card = goalCard(result, params.goal?.createdAt);
+            if (!seenGoalCards.has(card.id) && !historySnapshot?.goalResults?.some(item => item.id === result.id)) {
+              if (!result.sessionId || (result.afterEventId && activeVerification === result.id)) {
+                flushStreamingNow();
+                setMessages(prev => prev.some(message => message.id === card.id) ? prev : [...prev, card]);
+                seenGoalCards.add(card.id);
+              } else if (result.afterEventId) {
+                acpClient.sendNotification('session/pullHistory', { forceSnapshot: true });
+              }
+            }
+          }
+          if (!params.verifying) activeVerification = undefined;
           logger.debug('[GoalState] updated', { status: params?.goal?.status, verifying: params?.verifying });
         };
 
@@ -780,6 +814,7 @@ export function useClientEvents(config: ClientConfig, handlers: EventHandlers): 
       } catch (error) {
         if (mounted) {
           logger.error('Failed to initialize client', error);
+          reportProgramStatus({ state: 'error', msg: 'Failed to connect' });
           setConnectionStatus({
             connected: false,
             connecting: false,

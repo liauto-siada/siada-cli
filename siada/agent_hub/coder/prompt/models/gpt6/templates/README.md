@@ -21,6 +21,15 @@ accepts provider-qualified names, case differences, dotted or underscore minor
 versions, and preview/date suffixes. Similar names such as `gpt-6.20-astra`
 and `gpt-6.2-solar` do not select the 6.2 templates.
 
+GPT-6.3 Astra uses `model_messages.instructions_template` from upstream checkout
+`f97d449bb661d270561823fe276e7682b2496064` (catalog change `219674a394`).
+It reuses the `gpt62` group for common literal text and Siada-specific wording,
+with its own section order and overrides for the changed instructions.
+All numbered GPT models from 6.3 onward use this template, including
+`gpt-6.3`, `gpt-6.10-sol`, and `gpt-7`. Selection compares the numeric
+major and minor versions; a provider prefix, variant or date suffix does
+not change the selection. The bare `astra` alias still selects GPT-6 Astra.
+
 OpenAI Codex, Copyright 2025 OpenAI. The Apache-2.0 license and attribution
 are reproduced in the repository's `docs/CREDITS.md` and packaged with Siada.
 
@@ -49,6 +58,7 @@ Python's standard library; no template engine or new dependency is used.
 | GPT-6.1 Sol | Adds its contrastive-writing wording and apology paragraph. |
 | GPT-6.1 Terra | Uses the Astra defaults and adds the Default-mode preference for making reasonable assumptions and executing the user's request. |
 | GPT-6.2 Astra / Sol | Share the newer personality, communication, task-ownership and authorization rules, frontend design, coding style, and revised section order. |
+| GPT-6.3 Astra | Adds writing for others, independent judgment and task completion, with revised progress, recovery, permissions and visualization guidance. |
 
 The `scannable` group moves personality before permissions, changes writing
 style, omits technical/PR communication, and selects its distinct authorization,
@@ -125,3 +135,7 @@ and readable snapshots track intentional content changes.
   rules, and final-answer disclosures. Siada's existing runtime permission,
   verification, file-tool, and explicit-request delegation rules remain active;
   this migration does not enable Codex code mode or Responses Lite.
+- GPT-6.3 Astra: preserve the upstream base template's section order and prose.
+  Reuse Siada's progress/final message transport, file-based skills and permission
+  explanations. The shared skills section retains its existing punctuation and
+  spelling. Connector confirmation policies are supplied by the Codex runtime.

@@ -1,0 +1,120 @@
+dialog.siada-tour {
+  box-sizing: border-box;
+  width: min(480px, 100vw - 24px);
+  max-height: calc(100dvh - 24px);
+  margin: auto;
+  padding: 16px clamp(16px, 5vw, 28px) 24px;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: var(--card);
+  color: var(--ink);
+  box-shadow: 0 20px 64px #001b1829, 0 4px 14px #001b1812;
+  font: 14px/1.65 system-ui, sans-serif;
+  -webkit-app-region: no-drag;
+}
+.siada-tour::backdrop { background: rgb(8 26 24 / 28%); }
+.tour-top, .tour-actions, .tour-tools, .tour-caption, .tour-row, .tour-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.tour-top { color: var(--accent); font-weight: 650; margin-bottom: 14px; }
+.tour-progress { gap: 4px; margin-inline: auto; }
+.tour-progress i { width: 6px; height: 6px; border-radius: 6px; background: var(--line); }
+.tour-progress [aria-current] { width: 20px; background: var(--focus); }
+.tour-stage {
+  display: grid;
+  place-items: center;
+  background: var(--surface);
+  border-radius: 12px;
+  padding: clamp(12px, 3vw, 26px);
+}
+.tour-paper {
+  box-sizing: border-box;
+  width: min(100%, 340px);
+  min-height: 158px;
+  padding: 16px 18px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: 0 6px 16px #002d2810, 0 1px 3px #002d280a;
+}
+.tour-caption { justify-content: space-between; color: var(--focus); font-size: 12px; margin-bottom: 12px; }
+.tour-caption span, .tour-row s, .tour-tools { color: var(--muted); }
+.tour-tools { margin-top: 18px; gap: 14px; }
+.tour-paper svg { width: 17px; height: 17px; }
+.tour-tools span {
+  display: grid;
+  place-items: center;
+  background: var(--brand);
+  color: white;
+  border-radius: 50%;
+}
+.tour-tools span { margin-left: auto; width: 28px; height: 28px; }
+.tour-caret { border-left: 2px solid var(--focus); }
+.tour-row { margin-top: 10px; font-size: 13px; }
+.tour-row small { min-width: 56px; font-size: 12px; color: var(--muted); }
+.tour-box { flex: none; width: 16px; height: 16px; }
+.tour-box { border: 1px solid var(--muted); border-radius: 50%; }
+.tour-task, .tour-task > span:last-child, .tour-branch div {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+.tour-task > span:last-child, .tour-link, .tour-branch span {
+  margin-left: auto;
+  color: var(--focus);
+  font-size: 12px;
+}
+.tour-link::before { content: '→'; margin-right: 6px; }
+.tour-branch { margin-left: 6px; }
+.tour-branch div { padding: 8px 0 0 16px; position: relative; }
+.tour-branch div::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  bottom: 10px;
+  width: 10px;
+  height: 100%;
+  border: solid var(--line);
+  border-width: 0 0 1px 1px;
+  border-bottom-left-radius: 4px;
+}
+.tour-branch div:first-child::before { height: 60%; }
+.tour-copy { margin: 22px 0 24px; }
+.tour-copy h2 { font: 600 23px/1.4 var(--serif); margin: 0 0 8px; color: var(--accent); }
+.tour-copy p { margin: 0; min-height: 3.3em; color: var(--muted); text-wrap: pretty; }
+@media (max-width: 414px) {
+  .tour-copy p { min-height: 4.95em; }
+}
+.siada-tour button {
+  font: 500 14px/1.4 system-ui, sans-serif;
+  color: var(--accent);
+  background: var(--surface);
+  border: none;
+  border-radius: 8px;
+  padding: 9px 16px;
+  cursor: pointer;
+}
+.siada-tour [data-step="skip"] { background: transparent; color: var(--muted); padding: 6px 10px; margin-right: -10px; font-size: 13px; }
+.siada-tour button:hover { background: var(--selected); }
+.siada-tour [data-step="next"] { margin-left: auto; background: var(--brand); color: white; min-width: 96px; }
+.siada-tour [data-step="next"]:hover { background: var(--brand-deep); }
+.siada-tour button:active { transform: scale(.97); }
+.siada-tour button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+@keyframes tour-in {
+  from { opacity: 0; transform: translateY(5px); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .siada-tour button { transition: background-color 140ms, transform 90ms; }
+  .tour-paper, .tour-copy { animation: tour-in 210ms cubic-bezier(.2,.7,.2,1) backwards; }
+  .tour-copy { animation-delay: 55ms; }
+  dialog.siada-tour, .siada-tour::backdrop {
+    transition: opacity 150ms, display 150ms allow-discrete, overlay 150ms allow-discrete;
+  }
+  .siada-tour:not([open]), .siada-tour:not([open])::backdrop { opacity: 0; }
+  @starting-style {
+    .siada-tour[open], .siada-tour[open]::backdrop { opacity: 0; }
+  }
+}

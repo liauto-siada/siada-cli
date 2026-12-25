@@ -19,6 +19,7 @@ from siada.entrypoint.runtime.turn_event import (
     translate_stream_events,
 )
 from siada.entrypoint.runtime.turn_orchestrator import TurnOrchestrator
+from siada.services.response_throughput import ThroughputTurn
 
 _BASE = dict(logprobs=[], sequence_number=0)
 
@@ -99,15 +100,17 @@ async def test_run_agent_turn_forwards_optional_kwargs(monkeypatch):
 
     orchestrator = TurnOrchestrator()
     mcp_servers = [SimpleNamespace(name="browser")]
+    turn = ThroughputTurn()
     async for _ in orchestrator.run_agent_turn(
         session=SimpleNamespace(session_id="s2"), user_input="x", agent_name="coder",
         workspace="/tmp/w", extra_mcp_servers=mcp_servers,
-        runtime_source="lark_controller",
+        runtime_source="lark_controller", throughput_turn=turn,
     ):
         pass
 
     assert captured_kwargs["extra_mcp_servers"] is mcp_servers
     assert captured_kwargs["runtime_source"] == "lark_controller"
+    assert captured_kwargs["throughput_turn"] is turn
 
 
 @pytest.mark.asyncio

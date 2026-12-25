@@ -9,6 +9,7 @@ from typing import Optional
 
 from siada.config.config_loader import Config
 from siada.foundation.logging import logger
+from siada.models.model_base_config import get_model_config
 from siada.models.model_run_config import ModelRunConfig
 
 
@@ -140,7 +141,8 @@ def get_config(args, io, conf: Optional[Config] = None) -> ModelRunConfig:
     config = ModelRunConfig.get_default_config()
     logger.debug(f"Default config loaded: {config.model_name}")
 
-    final_model = args.model or (conf.llm_config.model if conf and conf.llm_config else None)
+    configured_model = conf.llm_config.model if conf and conf.llm_config else None
+    final_model = args.model or configured_model
     final_provider = args.provider or (conf.llm_config.provider if conf and conf.llm_config else None) or config.provider
     # Save the user's explicitly configured provider before any auto-routing.
     # Used to re-resolve provider if the model falls back to a different model family.
@@ -169,8 +171,10 @@ def get_config(args, io, conf: Optional[Config] = None) -> ModelRunConfig:
         logger.debug(f"Loaded {len(user_models)} user-defined models")
         set_user_model_settings(user_models)
 
-        if final_model is None and conf.model_config.default_model:
-            final_model = conf.model_config.default_model
+        if not configured_model:
+            configured_model = conf.model_config.default_model
+        if final_model is None and configured_model:
+            final_model = configured_model
             logger.info(f"Using default model from user configuration: {final_model}")
             if args.verbose:
                 io.print_info(f"Using default model from user configuration: {final_model}")
@@ -178,6 +182,14 @@ def get_config(args, io, conf: Optional[Config] = None) -> ModelRunConfig:
     if final_provider == "default" and conf and conf.llm_config:
         # ACP bypasses interactive login; load the active catalogue on startup.
         _pre_load_default_provider_models(conf, final_model or "")
+
+    if args.model and final_provider != "default" and get_model_config(args.model) is None:
+        logger.warning(
+            "Requested model %r is unavailable; using configured model %r",
+            args.model, configured_model or config.model_name,
+        )
+        final_model = configured_model
+        final_provider = resolve_provider_by_model(final_model, user_preferred_provider)
 
     if final_model is not None:
         logger.info(f"Configuring model: {final_model}")
@@ -217,13 +229,6 @@ def get_config(args, io, conf: Optional[Config] = None) -> ModelRunConfig:
     if final_provider is not None:
         logger.info(f"Setting provider: {final_provider}")
         config.provider = final_provider
-
-    # Keep request callbacks aligned with the resolved provider.
-    try:
-        from siada.entrypoint import set_current_provider
-        set_current_provider(config.provider or "")
-    except Exception:
-        pass
 
     if config.provider is None:
         error_msg = "No provider specified. Please set provider in agent_config.yaml or use --provider option"

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 import httpx
 from aiohttp import ClientError
 from google import genai
@@ -26,6 +26,8 @@ class GeminiTransport:
     def __init__(self, client: genai.Client | None = None):
         self._borrowed_client = client
         self._clients: dict[tuple[str | None, str], genai.Client] = {}
+        self._client_headers: dict[tuple[str | None, str], tuple[tuple[str, str], ...]] = {}
+        self._retired_clients: list[genai.Client] = []
         self._lock = threading.Lock()
         self._loop = EventLoopOwnership()
         self._closed = False
@@ -38,21 +40,42 @@ class GeminiTransport:
     def _request_model_name(self, model: str) -> str:
         return model
 
-    def _client_for(self, base_url: str | None, api_key: str) -> genai.Client:
+    def _client_for(
+        self,
+        base_url: str | None,
+        api_key: str,
+        *,
+        default_headers: Mapping[str, str] | None = None,
+    ) -> genai.Client:
+        headers = dict(default_headers or {})
+        headers_key = tuple(sorted(headers.items()))
         with self._lock:
             self._loop.check()
             if self._closed:
                 raise RuntimeError("Gemini transport is closed.")
             key = (base_url, api_key)
             client = self._clients.get(key)
+            if client is not None and self._client_headers.get(key) != headers_key:
+                self._retired_clients.append(client)
+                client = None
             if client is None:
                 api_version = "v1beta"
                 if base_url and base_url.rstrip("/").endswith(("/v1beta", "/v1")):
                     base_url, api_version = base_url.rstrip("/").rsplit("/", 1)
-                client = genai.Client(vertexai=False, api_key=api_key, http_options=types.HttpOptions(
-                    base_url=base_url, api_version=api_version, retry_options=types.HttpRetryOptions(attempts=1),
-                ))
+                http_options: dict[str, object] = {
+                    "base_url": base_url,
+                    "api_version": api_version,
+                    "retry_options": types.HttpRetryOptions(attempts=1),
+                }
+                if headers:
+                    http_options["headers"] = headers
+                client = genai.Client(
+                    vertexai=False,
+                    api_key=api_key,
+                    http_options=types.HttpOptions(**http_options),
+                )
                 self._clients[key] = client
+                self._client_headers[key] = headers_key
             return client
 
     async def _prepare(self, config: types.GenerateContentConfig, model: str) -> tuple[genai.Client, types.GenerateContentConfig]:
@@ -115,8 +138,10 @@ class GeminiTransport:
                 return
             self._loop.check(bind=False)
             self._closed = True
-            clients = list(self._clients.values())
+            clients = [*self._retired_clients, *self._clients.values()]
+            self._retired_clients.clear()
             self._clients.clear()
+            self._client_headers.clear()
         failures = []
         for client in clients:
             try:

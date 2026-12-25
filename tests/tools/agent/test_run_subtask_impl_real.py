@@ -17,7 +17,6 @@ import tempfile
 import unittest
 
 import siada.tools.agent.sub_agent_compaction_filter as compaction_mod
-from siada.entrypoint import _configure_litellm, set_current_provider
 from siada.entrypoint.interaction.running_config import RunningConfig
 from siada.foundation.code_agent_context import CodeAgentContext
 from siada.io.io import InputOutput
@@ -61,13 +60,6 @@ def _build_real_session(workspace: str, *, context_window: int | None = None):
 
 class TestRunSubtaskImplReal(unittest.IsolatedAsyncioTestCase):
     """Real model request tests for run_subtask_impl."""
-
-    def setUp(self):
-        # Configure LiteLLM and register the IDaaS token-refresh callback so
-        # that calls through the ``li`` provider carry valid auth headers.
-        # Without this, real model calls fail with 403 Authentication failed.
-        set_current_provider(_PROVIDER)
-        _configure_litellm()
 
     async def test_run_subtask_impl_returns_summary(self):
         """A real sub-agent run produces a non-empty plain-text summary."""

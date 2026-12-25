@@ -39,7 +39,10 @@ async def test_native_control_sender_forwards_cumulative_entries_without_full_hi
         assert notification.args[0] == "context/agentEntry"
         assert notification.args[1] == {
             "rootId": "root", "agentId": "sa_a", "sequence": 2,
-            "entry": {"id": "r1", "kind": "thinking", "text": "latest text", "isComplete": True},
+            "entry": {
+                "id": "r1", "kind": "thinking", "text": "latest text",
+                "isComplete": True, "historyIndex": 1,
+            },
         }
         assert not runner._trajectory_tasks
     finally:

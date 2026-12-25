@@ -9,13 +9,33 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
-from typing import Awaitable, Callable
+from typing import TYPE_CHECKING, Awaitable, Callable
 from weakref import WeakKeyDictionary, ref
 
+if TYPE_CHECKING:
+    from siada.session.session_models import RunningSession
+
 current_agent_control: ContextVar = ContextVar("current_agent_control", default=None)
+_HISTORY_PAGE_BYTES = 256 * 1024
+_HISTORY_PAGE_ENTRIES = 64
+
+
+def _history_entry(entry: dict, index: int) -> tuple[dict, int]:
+    """Size the JSON projection without changing the stored entry."""
+    # The terminal already hides raw tool output beneath the corresponding call.
+    text = "" if entry["kind"] == "tool_output" else entry["text"]
+    projected = {**entry, "text": text, "historyIndex": index}
+    if len(text) <= _HISTORY_PAGE_BYTES:
+        size = len(json.dumps(projected, ensure_ascii=False).encode("utf-8"))
+        if size + 2 <= _HISTORY_PAGE_BYTES:
+            return projected, size
+    # JSON can use six bytes per character (for example, a control character).
+    projected["text"] = text[:32 * 1024] + "\n… [truncated for display]"
+    return projected, len(json.dumps(projected, ensure_ascii=False).encode("utf-8"))
 
 
 class AgentControlError(ValueError):
@@ -161,7 +181,7 @@ class AgentControl:
         finally:
             self._restoring.discard(agent_id)
 
-    def view(self, agent_id: str) -> dict:
+    def view(self, agent_id: str, *, include_history: bool = True) -> dict:
         agent = self._get(agent_id)
         meta = getattr(agent.session, "meta", {})
         identity = self.identities.items.get(agent_id, {})
@@ -169,8 +189,10 @@ class AgentControl:
         root_config = getattr(running_session, "siada_config", None)
         usage_owner = getattr(running_session, "state", None) if agent_id == self.root_id else agent.session
         cache_usage = getattr(usage_owner, "cache_usage", None)
-        return {
-            **asdict(self.snapshot(agent_id)),
+        pending = getattr(agent.session, "pending", [])
+        view = {
+            "agent_id": agent_id, "parent_id": agent.parent_id,
+            "status": agent.status, "turn_id": agent.turn_id,
             "rootId": self.root_id, "parentId": agent.parent_id,
             "title": identity.get("displayName", "Main agent" if agent_id == self.root_id else "Agent"),
             "displayName": identity.get("displayName", "Main agent"),
@@ -184,9 +206,54 @@ class AgentControl:
             "userStopped": meta.get("userStopped", False),
             "sequence": getattr(agent.session, "sequence", 0),
             "cacheUsage": cache_usage.to_payload() if cache_usage is not None else None,
-            "entries": copy.deepcopy(getattr(agent.session, "entries", [])),
-            "pending": copy.deepcopy(getattr(agent.session, "pending", [])),
+            "pendingCount": len(pending),
         }
+        if include_history:
+            view.update(
+                result=agent.result,
+                error=agent.error,
+                entries=copy.deepcopy(getattr(agent.session, "entries", [])),
+                pending=copy.deepcopy(pending),
+            )
+        return view
+
+    def history_page(self, agent_id: str, before: int | None = None) -> dict:
+        agent = self._get(agent_id)
+        history = getattr(agent.session, "entries", [])
+        if before is not None and (type(before) is not int or not 0 < before <= len(history)):
+            raise AgentControlError("Invalid agent history cursor")
+        start = len(history) if before is None else before
+        page = []
+        page_bytes = 2  # Array delimiters.
+        while start and len(page) < _HISTORY_PAGE_ENTRIES:
+            entry, size = _history_entry(history[start - 1], start - 1)
+            if page_bytes + size + (2 if page else 0) > _HISTORY_PAGE_BYTES:
+                break
+            page_bytes += size + (2 if page else 0)
+            page.append(entry)
+            start -= 1
+        return {
+            "rootId": self.root_id, "agent_id": agent_id,
+            "entries": list(reversed(page)), "historyBefore": start or None,
+        }
+
+    def history_view(self, agent_id: str) -> dict:
+        agent = self._get(agent_id)
+        return {
+            **self.view(agent_id, include_history=False),
+            **self.history_page(agent_id),
+            "error": agent.error[:5000],
+        }
+
+    def publish_history_entry(self, agent_id: str, entry_id: str) -> None:
+        session = self._get(agent_id).session
+        index, entry = next(
+            (index, entry) for index, entry in enumerate(session.entries) if entry.get("id") == entry_id
+        )
+        projected, _ = _history_entry(entry, index)
+        self.emit("context/agentEntry", {
+            "agentId": agent_id, "sequence": session.sequence, "entry": projected,
+        })
 
     async def save(self, agent_id: str) -> None:
         agent = self._get(agent_id)
@@ -217,7 +284,7 @@ class AgentControl:
                 agent.changed(self.snapshot(agent.agent_id))
             except Exception:
                 logger.warning("Agent status observer failed", exc_info=True)
-        self.emit("context/agentSnapshot", self.view(agent.agent_id))
+        self.emit("context/agentSnapshot", self.history_view(agent.agent_id))
 
     def _get(self, agent_id: str) -> _Agent:
         self._check_loop()
@@ -282,7 +349,7 @@ class AgentControl:
                     continue
             item = asdict(self.snapshot(agent_id))
             if self._agents[agent_id].session is not None:
-                view = self.view(agent_id)
+                view = self.view(agent_id, include_history=False)
                 item.update({key: view[key] for key in (
                     "title", "displayName", "number", "ordinal",
                     "model", "nextModel", "controlMode", "userStopped",
@@ -299,6 +366,7 @@ class AgentControl:
             and not (_reserved and agent.task is asyncio.current_task())
         ):
             raise AgentControlError(f"Agent is {agent.status}: {agent_id}")
+        from siada.services.command_scope import CommandScope, current_command_scope
         if not _reserved:
             agent.turn_id += 1
         agent.status = "running"
@@ -306,11 +374,10 @@ class AgentControl:
         agent.result = ""
         agent.task = asyncio.current_task()
         token = current_agent_control.set(self)
-        from siada.services.command_scope import CommandScope, current_command_scope
         agent.command_scope = CommandScope()
         command_token = current_command_scope.set(agent.command_scope)
-        self._publish(agent)
         try:
+            self._publish(agent)
             try:
                 yield agent
             finally:
@@ -318,8 +385,10 @@ class AgentControl:
                 if agent.session is not None:
                     await agent.session.finish_input_admissions()
         except asyncio.CancelledError:
-            await asyncio.to_thread(agent.command_scope.cancel)
-            agent.status = "cancelled"
+            try:
+                await asyncio.to_thread(agent.command_scope.cancel)
+            finally:
+                agent.status = "cancelled"
             raise
         except BaseException as exc:
             agent.status = "failed"
@@ -328,6 +397,8 @@ class AgentControl:
         else:
             agent.status = "completed"
         finally:
+            if agent.status == "running":
+                agent.status = "cancelled"
             agent.task = None
             if agent.session is not None:
                 if agent.session.meta.get("initiator") == "user":
@@ -336,10 +407,12 @@ class AgentControl:
                         "text": f"[User-directed agent {agent_id} turn {agent.turn_id} {agent.status}]\n{agent.result or agent.error}",
                     }
             try:
-                await self.save(agent_id)
-                await self._deliver_result(agent)
+                try:
+                    await self.save(agent_id)
+                    await self._deliver_result(agent)
+                finally:
+                    self._publish(agent)
             finally:
-                self._publish(agent)
                 current_agent_control.reset(token)
                 current_command_scope.reset(command_token)
             for queued in tuple(self._agents.values()):
@@ -541,12 +614,17 @@ class AgentControl:
         self._get(agent_id)
         if action == "list":
             await self.identities.save()
-            return {"agents": [self.view(key) for key in self._agents]}
+            return {"agents": [self.view(key, include_history=False) for key in self._agents]}
+        if action == "history":
+            before = params.get("before")
+            if before is None:
+                raise AgentControlError("Agent history cursor is required")
+            return self.history_page(agent_id, before)
         if action in {"get", "resume"}:
             await self.ensure_loaded(agent_id)
             # Viewing an agent must not wait for full-context persistence.
             # Runtime reconstruction persists its own changes when needed.
-            return self.view(agent_id)
+            return self.history_view(agent_id) if action == "resume" else self.view(agent_id)
         agent = self._get(agent_id)
         if action == "interrupt":
             expected = params.get("turnId")
@@ -556,10 +634,10 @@ class AgentControl:
                 agent.session.meta["userStopped"] = True
             await self.interrupt(agent_id)
             await self.save(agent_id)
-            return self.view(agent_id)
+            return self.history_view(agent_id)
         if action == "close":
             await self.close(agent_id)
-            return self.view(agent_id)
+            return self.history_view(agent_id)
         if action in {"takeover", "release"}:
             await self.ensure_loaded(agent_id)
             if agent.session is None:
@@ -571,7 +649,7 @@ class AgentControl:
             self._publish(agent)
             if action == "release" and agent.status != "running":
                 self._start_queued(agent)
-            return self.view(agent_id)
+            return self.history_view(agent_id)
         if action == "model":
             await self.ensure_loaded(agent_id)
             if agent.session is None or agent.status == "closed" or agent.closing:
@@ -591,7 +669,7 @@ class AgentControl:
                     agent.session.meta.update(before)
                     raise
                 self._publish(agent)
-                return self.view(agent_id)
+                return self.history_view(agent_id)
         if action == "input":
             await self.ensure_loaded(agent_id)
             if agent.status == "closed" or agent.closing or agent.session is None:
@@ -637,6 +715,26 @@ def get_agent_control(root_id: str) -> AgentControl:
     if root_id not in controls:
         controls[root_id] = AgentControl(root_id)
     return controls[root_id]
+
+
+def find_live_root_session(root_id: str) -> RunningSession | None:
+    """Find a lease-owning root on this loop without creating a control."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    control = _CONTROLS.get(loop, {}).get(root_id)
+    if control is None or control._agents[root_id].closing:
+        return None
+    if control._runtime_lease is None or not control._runtime_lease.is_locked:
+        return None
+    session = getattr(control.root_context, "session", None)
+    if session is None or session.session_id != root_id:
+        return None
+    folder = getattr(session.openai_session, "session_folder", None)
+    if folder is None or control.storage_dir != folder / "managed_agents":
+        return None
+    return session
 
 
 async def close_agent_control(root_id: str) -> None:

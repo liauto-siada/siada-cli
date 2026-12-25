@@ -37,6 +37,7 @@ class CheckPointData:
     usage: Optional[dict] = None
     data: Optional[dict] = None
     context_snapshot: Optional[dict] = None
+    history_records: Optional[list[dict]] = None
     
     def to_dict(self) -> dict:
         """Convert checkpoint data to dictionary for JSON serialization"""
@@ -54,6 +55,8 @@ class CheckPointData:
             result['usage'] = self.usage
         if self.context_snapshot is not None:
             result['context_snapshot'] = self.context_snapshot
+        if self.history_records is not None:
+            result['history_records'] = self.history_records
         return result
     
     @classmethod
@@ -69,6 +72,7 @@ class CheckPointData:
             usage=data.get('usage'),
             data=data.get('data'),
             context_snapshot=data.get('context_snapshot'),
+            history_records=data.get('history_records'),
         )
 
 
@@ -361,6 +365,7 @@ class CheckPointTracker:
             snapshot = copy.deepcopy(file_snapshot)
             history = snapshot["history_items"]
             context_snapshot = snapshot["context_snapshot"]
+            history_records = snapshot.get("history_records")
             call = next((item for item in reversed(history)
                          if item.get("type") == "function_call" and item.get("call_id") == tool_call_id), None)
             if call is None or not any(item.get("type") == "function_call_output"
@@ -375,6 +380,7 @@ class CheckPointTracker:
             real_api_msg = task_message_state_copy._real_messages
             real_api_msg_dict = real_api_msg.to_dict() if real_api_msg else None
             context_snapshot = None
+            history_records = None
 
         # Check if we should save checkpoint
         if not self._should_save_checkpoint(function_tool_name, arguments):
@@ -426,6 +432,7 @@ class CheckPointTracker:
             real_api_message=real_api_msg_dict,
             usage=usage_dict,
             context_snapshot=context_snapshot,
+            history_records=history_records,
             data=copy.deepcopy(structured_state),
         )
 

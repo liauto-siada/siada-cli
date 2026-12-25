@@ -545,6 +545,48 @@ async def test_uncommitted_guidance_rolls_back_context_and_keeps_queue(tmp_path,
 
 
 @pytest.mark.asyncio
+async def test_nested_completions_reach_next_request_and_survive_restart(environment, monkeypatch):
+    from siada.tools.agent.subagent_async import register_background_subtask, wait_for_session_background_subtasks
+
+    env = environment
+    env.context.allow_recursive_subagents = True
+    model = env.provider.models["gpt-5"]
+    model.block = model.tool_round = True
+    turn = asyncio.create_task(run_subtask_impl("parent task", env.context, env.config))
+    try:
+        await asyncio.wait_for(model.started.wait(), 5)
+        parent = env.control._get(env.context.sub_agent_items[0].id)
+        ids = [
+            register_background_subtask(parent.context, AsyncMock(return_value=summary))
+            for summary in ("first finding", "second finding")
+        ]
+        assert await wait_for_session_background_subtasks(parent.agent_id, timeout=5)
+        records = parent.context.background_tasks
+        notes = [records[identity]["notification_text"] for identity in ids]
+        assert set(parent.context.hook_pending_contexts) == set(notes)
+        assert not env.context.hook_pending_contexts
+
+        with monkeypatch.context() as patch:
+            patch.setattr(parent.session, "save", AsyncMock(side_effect=OSError("disk full")))
+            with pytest.raises(OSError, match="disk full"):
+                await parent.session.admit_notifications(parent.context)
+        assert set(parent.context.hook_pending_contexts) == set(notes)
+        assert all(parent.context.background_tasks[key]["notification_status"] == "pending" for key in ids)
+    finally:
+        model.release.set()
+        await turn
+
+    restored = ManagedAgentSession(parent.agent_id, parent.session.path)
+    for text in notes:
+        note = {"role": "system", "content": text}
+        assert note not in model.inputs[0]
+        assert model.inputs[1].count(note) == 1
+        assert (await restored.get_items()).count(note) == 1
+    assert restored.context_state["pending_notifications"] == []
+    assert all(restored.context_state["background_tasks"][key]["notification_status"] == "delivered" for key in ids)
+
+
+@pytest.mark.asyncio
 async def test_nested_result_save_failure_can_retry_without_losing_or_duplicating_notice(environment, monkeypatch):
     env = environment
     env.context.allow_recursive_subagents = True

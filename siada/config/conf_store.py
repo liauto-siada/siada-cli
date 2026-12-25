@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -58,6 +59,21 @@ def _warn_once(message: str) -> None:
         return
     _warned_errors.add(message)
     logger.warning(message)
+
+
+def resolve_llm_api_key(value: str | None) -> str | None:
+    """Resolve a whole-value environment reference without changing stored YAML."""
+    if not isinstance(value, str):
+        return value
+    match = re.fullmatch(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))", value)
+    if match is None:
+        return value
+    name = match[1] or match[2]
+    api_key = os.getenv(name)
+    if not api_key or not api_key.strip():
+        _warn_once(f"llm_config.api_key references environment variable {name}, which is unset or empty.")
+        return None
+    return api_key
 
 
 def _describe_yaml_error(exc: yaml.YAMLError) -> str:

@@ -154,6 +154,8 @@ class RunningSessionManager:
     def create_session(
         siada_config: RunningConfig,
         session_id: Optional[str] = None,
+        *,
+        persist_model_settings: bool = False,
     ) -> RunningSession:
         """
         Create a new interaction session
@@ -197,6 +199,8 @@ class RunningSessionManager:
                 on_items_added=_hook,
                 project_root=_root,
                 model_name=siada_config.llm_config.model_name,
+                default_to_jsonl=True,
+                initial_model_config=siada_config.llm_config if persist_model_settings else None,
             )
 
         session.state._openai_session_factory = _file_session_factory

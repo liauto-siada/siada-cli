@@ -5,31 +5,74 @@ from __future__ import annotations
 import json
 from copy import deepcopy
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
-from agents import ModelSettings
+from agents import Agent, ModelSettings, RunContextWrapper, function_tool
+from agents.mcp import MCPServerStdio
 from agents.models.interface import ModelTracing
+from agents.tool import Tool, tool_namespace
+from mcp.types import Tool as MCPTool
 from openai import AsyncOpenAI
 from openai.types.shared import Reasoning
 
 from siada.provider.default.responses_transport import DefaultResponsesTransport
 from siada.provider.responses.responses_model import ResponsesModel
+from siada.provider.token_counting import TokenCountingInfo, project_request_schemas
 
 
-def _build(model: str = "gpt-5.4", *, settings: ModelSettings | None = None) -> dict[str, Any]:
+def _build(
+    model: str = "gpt-5.4",
+    *,
+    settings: ModelSettings | None = None,
+    instructions: str | None = None,
+    input_text: str | None = None,
+    conversation_id: str | None = None,
+    tools: list[Tool] | None = None,
+) -> dict[str, Any]:
     return ResponsesModel(model=model, transport=MagicMock())._build_request_params(
-        system_instructions=None,
-        input=[{"role": "user", "content": "synthetic prompt"}],
+        system_instructions=instructions,
+        input=input_text if input_text is not None else [{"role": "user", "content": "synthetic prompt"}],
         model_settings=settings or ModelSettings(),
-        tools=[],
+        tools=tools or [],
         output_schema=None,
         handoffs=[],
         previous_response_id="resp_previous",
-        conversation_id=None,
+        conversation_id=conversation_id,
         prompt=None,
     )
+
+
+@pytest.mark.parametrize(("model", "conversation_id", "prepend"), [
+    ("gpt-6.2-sol", None, True),
+    ("openai/responses/gpt-6.2-astra", None, True),
+    ("azure-gpt-6_2-sol", None, True),
+    ("gpt-6.2-luna", None, True),
+    ("gpt-6.3-astra", None, True),
+    ("AZURE-GPT_6_3_ASTRA", None, True),
+    ("gpt-6.10", None, True),
+    ("gpt-7", None, True),
+    ("gpt-6.1-sol", None, False),
+    ("gpt-6-astra", None, False),
+    ("xgpt-6.3-astra", None, False),
+    ("astra", None, False),
+    ("gpt-6.2-sol", "conv_synthetic", False),
+    ("gpt-6.3-astra", "conv_synthetic", False),
+])
+def test_gpt62_and_newer_prepend_instructions_to_stateless_input(model, conversation_id, prepend):
+    params = _build(
+        model, instructions="Stable instructions", input_text="synthetic prompt", conversation_id=conversation_id,
+    )
+    if prepend:
+        assert "instructions" not in params
+        assert params["input"] == [
+            {"role": "developer", "content": "Stable instructions"},
+            {"role": "user", "content": "synthetic prompt"},
+        ]
+    else:
+        assert params["instructions"] == "Stable instructions"
+        assert params["input"] == "synthetic prompt"
 
 
 @pytest.mark.parametrize("model", ["gpt-5.4", "gpt-6", "o3-mini"])
@@ -146,10 +189,52 @@ def test_caller_include_is_merged_with_encrypted_reasoning():
     assert params["include"] == ["file_search_call.results", "reasoning.encrypted_content"]
 
 
-@pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.asyncio
-async def test_real_sdk_sends_stateless_full_turn_params_and_replays_history(monkeypatch, streaming):
+async def test_mcp_tools_opt_out_of_strict_without_changing_local_tools(monkeypatch):
+    @function_tool
+    def local_lookup(query: str) -> str:
+        """Look up a query locally."""
+        return query
+
+    server = MCPServerStdio(params={"command": "never-run"}, name="synthetic-mcp")
+    monkeypatch.setattr(server, "list_tools", AsyncMock(return_value=[
+        MCPTool(name=name, description="Look up a query remotely.", inputSchema={
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+            "additionalProperties": False,
+        })
+        for name in ("mcp_lookup", "mcp_namespaced_lookup")
+    ]))
+    agent = Agent(name="test", mcp_servers=[server], mcp_config={"convert_schemas_to_strict": True})
+    mcp_lookup, mcp_namespaced_lookup = await agent.get_all_tools(RunContextWrapper(context=None))
+    tools = [
+        mcp_lookup,
+        local_lookup,
+        *tool_namespace(
+            name="lookups", description="Search tools.", tools=[mcp_namespaced_lookup, local_lookup],
+        ),
+    ]
+
+    mcp_wire, local_wire, namespace_wire = _build(tools=tools)["tools"]
+
+    assert mcp_lookup.strict_json_schema is True
+    assert mcp_wire["strict"] is False
+    assert "strict" not in local_wire
+    assert namespace_wire["tools"][0]["strict"] is False
+    assert namespace_wire["tools"][1]["strict"] is True
+    info = TokenCountingInfo("gpt-5.4", "responses", "siada_responses")
+    assert project_request_schemas(info, tools, [], None)["tools"] == [
+        mcp_wire, local_wire, namespace_wire,
+    ]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("model_name", ["gpt-5.4", "gpt-6.2-sol", "gpt-6.3-astra"])
+@pytest.mark.asyncio
+async def test_real_sdk_sends_stateless_full_turn_params_and_replays_history(monkeypatch, streaming, model_name):
     requests = []
+    instructions = "Stable synthetic developer instructions"
 
     def respond(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
@@ -157,7 +242,7 @@ async def test_real_sdk_sends_stateless_full_turn_params_and_replays_history(mon
         turn = len(requests)
         response = {
             "id": f"resp_synthetic_{turn}", "created_at": 1, "object": "response",
-            "model": "gpt-5.4", "status": "completed", "parallel_tool_calls": False,
+            "model": model_name, "status": "completed", "parallel_tool_calls": False,
             "tool_choice": "auto", "tools": [],
             "output": [
                 {
@@ -191,11 +276,11 @@ async def test_real_sdk_sends_stateless_full_turn_params_and_replays_history(mon
     ) as client:
         transport = DefaultResponsesTransport()
         monkeypatch.setattr(transport, "_get_client", lambda: client)
-        model = ResponsesModel(model="gpt-5.4", transport=transport)
+        model = ResponsesModel(model=model_name, transport=transport)
         history = [{"role": "user", "content": "synthetic first prompt"}]
         for turn in range(3):
             kwargs = {
-                "system_instructions": None, "input": history, "model_settings": ModelSettings(),
+                "system_instructions": instructions, "input": history, "model_settings": ModelSettings(),
                 "tools": [], "output_schema": None, "handoffs": [],
                 "tracing": ModelTracing.DISABLED, "previous_response_id": None,
                 "conversation_id": None, "prompt": None,
@@ -210,6 +295,18 @@ async def test_real_sdk_sends_stateless_full_turn_params_and_replays_history(mon
 
     assert len(requests) == 3
     for turn, body in enumerate(requests):
+        if model_name in ("gpt-6.2-sol", "gpt-6.3-astra"):
+            assert "instructions" not in body
+            assert [item for item in body["input"] if item.get("role") == "developer"] == [
+                {"role": "developer", "content": instructions},
+            ]
+            assert body["input"][0]["role"] == "developer"
+        else:
+            assert body["instructions"] == instructions
+            assert body["input"][0]["role"] == "user"
+        if turn:
+            previous_input = requests[turn - 1]["input"]
+            assert body["input"][:len(previous_input)] == previous_input
         assert body["reasoning"] == {
             "effort": "low", "summary": "detailed", "context": "all_turns",
         }

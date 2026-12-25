@@ -8,9 +8,10 @@
  *   Enter          Submit message
  *   Shift/Alt/Ctrl+Enter  Insert newline
  *   Ctrl+J         Insert newline
+ *   Ctrl+Z         Undo the last draft edit
  *   Up / Down      Navigate input history (or move cursor in multi-line buffers)
  *   Ctrl+A / E     Move to line start / end
- *   Ctrl+F         Move cursor right one char (readline)
+ *   Ctrl+F         Search conversation when hosted by the main layout (otherwise cursor right)
  *   Ctrl+P / N     History prev / next (readline)
  *   Ctrl+W         Delete word left
  *   Alt+D          Delete word right
@@ -35,22 +36,25 @@
  */
 
 import React, { useState, useCallback, useRef, useEffect, useLayoutEffect, useMemo } from 'react';
+import { randomUUID } from 'node:crypto';
 import { Box, Text, useStdout, type DOMElement } from '@jrichman/ink';
 import { githubTheme } from './theme.js';
 import { InputStatusBar } from './InputStatusBar.js';
 import { useThemeVersion } from '../../themes/index.js';
 import chalk from 'chalk';
 import { useCommandCompletion } from '../../hooks/useCommandCompletion.js';
+import { findActiveHashTrigger } from '../../hooks/useHashCompletion.js';
 import { SuggestionsDisplay } from '../AutoComplete/SuggestionsDisplay.js';
 import { LanguageSelector } from '../LanguageSelector/LanguageSelector.js';
 import { useUiLanguage, saveUiLanguage, t, type UiLanguage } from '../../i18n/index.js';
 import { CompletionMode } from '../../types/autocomplete.js';
 import { useAppState, useAppDispatch } from '../../store/context.js';
-import { toggleShellMode, setShellMode } from '../../store/reducers.js';
+import { setShellMode } from '../../store/reducers.js';
 import { ShellModeIndicator } from '../Shell/ShellModeIndicator.js';
 import { useShellCommand } from '../../hooks/useShellCommand.js';
 import { useShellHistory } from '../../hooks/useShellHistory.js';
-import { useEnhancedTextBuffer } from './TextBuffer.js';
+import { calculateLayout, logicalToVisualCursor, useEnhancedTextBuffer } from './TextBuffer.js';
+import type { TextBufferState } from './TextBufferReducer.js';
 import { EditorDialog, useEditorDialog } from '../EditorDialog/index.js';
 import { StatusBarDialog, StatusDialog, useStatusBarDialog, useStatusDialog } from '../StatusBarDialog/index.js';
 import { resolveEditorCommand } from '../../utils/editor.js';
@@ -61,7 +65,7 @@ import { join } from 'path';
 import { tmpdir, homedir } from 'os';
 import { spawnSync, execSync } from 'child_process';
 import { logger } from '../../utils/logger.js';
-import { Message } from '../../types/index.js';
+import { Message, type SessionRefHint } from '../../types/index.js';
 import { useKeypress, type Key } from '../../hooks/useKeypress.js';
 import { isConversationNavigationKey } from '../../utils/conversationNavigation.js';
 import type { CtrlCContext } from '../../hooks/useQuitShortcut.js';
@@ -96,11 +100,11 @@ function formatPasteRef(id: number, numLines: number): string {
 }
 
 /** Match a paste placeholder immediately before the cursor */
-const PASTE_REF_SUFFIX_RE = /\[Pasted text #(\d+) \+\d+ lines\]$/;
+const PASTE_REF_SUFFIX_RE = /\[Pasted text #\d+ \+\d+ lines\]$/;
 
 /** Expand all paste placeholders back to their original text before submission */
-function expandPasteRefs(text: string, map: Map<number, string>): string {
-  return text.replace(/\[Pasted text #(\d+) \+\d+ lines\]/g, (_, id) => map.get(Number(id)) ?? '');
+function expandPasteRefs(text: string, attachments: ReadonlyMap<string, string>): string {
+  return text.replace(/\[Pasted text #\d+ \+\d+ lines\]/g, token => attachments.get(token) ?? token);
 }
 
 function formatImageRef(id: number): string {
@@ -108,20 +112,40 @@ function formatImageRef(id: number): string {
 }
 
 /** Match an image placeholder immediately before the cursor */
-const IMAGE_REF_SUFFIX_RE = /\[Image #(\d+)\]$/;
+const IMAGE_REF_SUFFIX_RE = /\[Image #\d+\]$/;
 
-/** Extract all image IDs referenced in text, return their file paths in insertion order. */
-function collectImagePaths(text: string, map: Map<number, string>): string[] {
+/** Match a `#[session-<id>]` reference token immediately before the cursor */
+const SESSION_REF_SUFFIX_RE = /#\[session-([A-Za-z0-9][A-Za-z0-9._-]{0,127})\]$/;
+
+/** Match all `#[session-<id>]` reference tokens in a string */
+const SESSION_REF_TOKEN_RE = /#\[session-([A-Za-z0-9][A-Za-z0-9._-]{0,127})\]/g;
+
+/** Return attached image paths in order of first appearance in the draft. */
+function collectImagePaths(text: string, attachments: ReadonlyMap<string, string>): string[] {
   const paths: string[] = [];
-  const seen = new Set<number>();
-  for (const m of text.matchAll(/\[Image #(\d+)\]/g)) {
-    const id = Number(m[1]);
-    if (!seen.has(id) && map.has(id)) {
-      seen.add(id);
-      paths.push(map.get(id)!);
+  const seen = new Set<string>();
+  for (const [token] of text.matchAll(/\[Image #\d+\]/g)) {
+    const path = attachments.get(token);
+    if (path !== undefined && !seen.has(token)) {
+      seen.add(token);
+      paths.push(path);
     }
   }
   return paths;
+}
+
+/** Extract all session reference hints whose `#[session-<id>]` token remains in text. */
+function collectSessionRefs(text: string, map: Map<string, SessionRefHint>): SessionRefHint[] {
+  const refs: SessionRefHint[] = [];
+  const seen = new Set<string>();
+  for (const m of text.matchAll(SESSION_REF_TOKEN_RE)) {
+    const sessionId = m[1];
+    if (!seen.has(sessionId) && map.has(sessionId)) {
+      seen.add(sessionId);
+      refs.push(map.get(sessionId)!);
+    }
+  }
+  return refs;
 }
 
 export interface InputPromptWithWrapUseKPCProps {
@@ -134,7 +158,7 @@ export interface InputPromptWithWrapUseKPCProps {
   selectionRootOverride?: React.RefObject<DOMElement | null>;
   demoPresentation?: boolean;
   fullStatusBar?: boolean;
-  onSubmit: (value: string, imagePaths?: string[]) => void;
+  onSubmit: (value: string, imagePaths?: string[], sessionRefs?: SessionRefHint[]) => void;
   onAddMessage?: (message: Message) => void;
   onUpdateMessage?: (id: string, updates: Partial<Message>) => void;
   /** Export the current conversation to a .txt file (/export command). */
@@ -151,11 +175,14 @@ export interface InputPromptWithWrapUseKPCProps {
    * /btw is an independent side flow.
    */
   disabledMessage?: string;
+  submissionPending?: boolean;
   focus?: boolean;
   maxLines?: number;
   onInputRowsChange?: (rows: number) => void;
   /** Reserve history navigation bindings for the surrounding conversation view. */
   conversationNavigation?: boolean;
+  /** Let the surrounding search panel reserve its shortcut and own input while open. */
+  onConversationSearchKey?: (key: Key) => boolean;
   historyReading?: boolean;
   selectionSurface?: React.RefObject<SelectionSurface>;
   width?: number; // Terminal width for border
@@ -196,6 +223,7 @@ export interface InputPromptWithWrapUseKPCProps {
   tokenSpeed?: TokenSpeed | null;
   workingDir?: string;
   draftKey?: string;
+  hashCompletionEnabled?: boolean;
 }
 
 export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps> = React.memo(({
@@ -203,14 +231,16 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
   onAddMessage,
   onUpdateMessage,
   onExport,
-  placeholder = t('输入消息、/命令或 @文件路径…', 'Type your message, /command, or @path/to/file ...'),
+  placeholder = t('输入消息、/命令、@文件路径或 #会话…', 'Type your message, /command, @path/to/file, or #session ...'),
   disabled = false,
   preserveLayoutWhenDisabled = false,
   disabledMessage = t('等待回复…', 'Waiting for response...'),
+  submissionPending = false,
   focus = true,
   maxLines = 20,
   onInputRowsChange,
   conversationNavigation = false,
+  onConversationSearchKey,
   historyReading = false,
   selectionSurface,
   demoPresentation = false,
@@ -246,6 +276,7 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
   tokenSpeed = null,
   workingDir,
   draftKey = 'root',
+  hashCompletionEnabled = true,
 }) => {
   useThemeVersion(); // repaint on theme change (memo blocks prop-driven re-renders)
   const uiLanguage = useUiLanguage();
@@ -382,16 +413,19 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
     return inputRestoreStore.subscribe(apply);
   }, [buffer]);
 
-  const [historyIndex, setHistoryIndex] = useState(-1);
-  const [tempInput, setTempInput] = useState('');
+  // History keys can arrive together before React renders the recalled text.
+  const historyNavigation = useRef<{
+    index: number;
+    text: string;
+    attachments: TextBufferState['attachments'];
+  } | null>(null);
   const historyRef = useRef<string[]>([]);
-  // Stores original text for large paste placeholders: id → full text
-  const pastedTextsRef = useRef<Map<number, string>>(new Map());
+  // Allocate IDs outside the undo snapshots. Old history text must not alias a
+  // new paste after undoing, recalling an interrupted draft or sending a prompt.
   const nextPasteIdRef = useRef(1);
-  // Stores temp image file paths for image paste placeholders: id → filePath
-  const imagePathsRef = useRef<Map<number, string>>(new Map());
   const nextImageIdRef = useRef(1);
-  const clearedDraftTextRef = useRef<string | null>(null);
+  // Stores metadata hints for `#[session-<id>]` placeholders selected via `#` completion
+  const sessionRefsRef = useRef<Map<string, SessionRefHint>>(new Map());
   const deleteStreak = useRef({ count: 0, lastAt: 0, shownAt: 0 });
   const tipTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const tipGeneration = useRef(0);
@@ -418,10 +452,8 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
   }, [onTipChange]);
   const interruptedDraftRef = useRef<{
     text: string;
-    pastedTexts: Map<number, string>;
-    nextPasteId: number;
-    imagePaths: Map<number, string>;
-    nextImageId: number;
+    attachments: ReadonlyMap<string, string>;
+    sessionRefs: Map<string, SessionRefHint>;
     shellMode: boolean;
   } | null>(null);
   const [expandedIndex, setExpandedIndex] = useState(-1);
@@ -435,6 +467,20 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
   const appState = useAppState();
   const dispatch = useAppDispatch();
   const shellModeActive = appState.shellModeActive;
+  const shellModeRef = useRef(shellModeActive);
+  useLayoutEffect(() => { shellModeRef.current = shellModeActive; }, [shellModeActive]);
+  const updateShellMode = useCallback((active: boolean) => {
+    // Mode changes and Enter can arrive in the same PTY read, before React commits.
+    shellModeRef.current = active;
+    dispatch(setShellMode(active));
+  }, [dispatch]);
+  const insertPastedText = (text: string, numLines: number) => {
+    if (text.length > PASTE_THRESHOLD || numLines > PASTE_LINE_THRESHOLD) {
+      buffer.insert(formatPasteRef(nextPasteIdRef.current++, numLines), text);
+    } else {
+      buffer.insert(text);
+    }
+  };
   const clipboard = useClipboard({
     active: focus && !disabled && (interactionActive || !!onDemoReturnFocus) && !editorDialog.isOpen &&
       !statusBarDialog.isOpen && !statusDialog.isOpen && !languageDialogOpen &&
@@ -442,20 +488,11 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
     owner: `${sessionId ?? ''}\0${draftKey}\0${cwd}\0${buffer.text}\0${buffer.cursorRow}:${buffer.cursorCol}`,
     onPaste: content => {
       if (content.kind === 'image') {
-        const imageId = nextImageIdRef.current++;
-        imagePathsRef.current.set(imageId, content.image.filePath);
-        buffer.insert(formatImageRef(imageId));
+        buffer.insert(formatImageRef(nextImageIdRef.current++), content.image.filePath);
         showTip(INPUT_TIPS.imagePasted);
       } else {
         const text = content.text;
-        const numLines = text.split('\n').length;
-        if (text.length > PASTE_THRESHOLD || numLines > PASTE_LINE_THRESHOLD) {
-          const pasteId = nextPasteIdRef.current++;
-          pastedTextsRef.current.set(pasteId, text);
-          buffer.insert(formatPasteRef(pasteId, numLines));
-        } else {
-          buffer.insert(text);
-        }
+        insertPastedText(text, text.split('\n').length);
         showTip(INPUT_TIPS.textPasted);
       }
     },
@@ -465,37 +502,31 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
     if (clipboard.message) showTip(clipboard.message, 10000);
   }, [clipboard.message, showTip]);
   const agentDrafts = useRef(new Map<string, {
-    text: string; pastedTexts: Map<number, string>; imagePaths: Map<number, string>;
+    bufferState: TextBufferState;
+    sessionRefs: Map<string, SessionRefHint>;
     nextPasteId: number; nextImageId: number; history: string[]; shellMode: boolean;
   }>());
   const previousDraftKey = useRef(draftKey);
   useLayoutEffect(() => {
     if (previousDraftKey.current === draftKey) return;
     agentDrafts.current.set(previousDraftKey.current, {
-      text: buffer.text, pastedTexts: new Map(pastedTextsRef.current),
-      imagePaths: new Map(imagePathsRef.current), nextPasteId: nextPasteIdRef.current,
+      bufferState: buffer.state,
+      sessionRefs: new Map(sessionRefsRef.current),
+      nextPasteId: nextPasteIdRef.current,
       nextImageId: nextImageIdRef.current, history: [...historyRef.current], shellMode: shellModeActive,
     });
     const draft = agentDrafts.current.get(draftKey);
+    agentDrafts.current.delete(draftKey);
     previousDraftKey.current = draftKey;
-    buffer.setText(draft?.text ?? '');
-    pastedTextsRef.current = new Map(draft?.pastedTexts);
-    imagePathsRef.current = new Map(draft?.imagePaths);
+    buffer.dispatch({ type: 'reset', state: draft?.bufferState });
+    sessionRefsRef.current = new Map(draft?.sessionRefs);
     nextPasteIdRef.current = draft?.nextPasteId ?? 1;
     nextImageIdRef.current = draft?.nextImageId ?? 1;
     historyRef.current = [...(draft?.history ?? [])];
     interruptedDraftRef.current = null;
-    clearedDraftTextRef.current = null;
-    setHistoryIndex(-1);
-    setTempInput('');
-    dispatch(setShellMode(draft?.shellMode ?? false));
+    historyNavigation.current = null;
+    updateShellMode(draft?.shellMode ?? false);
   }, [draftKey]);
-
-  // Use ref to always access latest shellModeActive value
-  const shellModeRef = useRef(shellModeActive);
-  useEffect(() => {
-    shellModeRef.current = shellModeActive;
-  }, [shellModeActive]);
 
 
   // Calculate cursor offset using code points (proper Unicode handling)
@@ -543,7 +574,7 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
     };
   }, []);
 
-  // Unified command completion hook (@ and / support)
+  // Unified command completion hook (@, #, and / support)
   const {
     suggestions,
     activeIndex,
@@ -551,6 +582,8 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
     showSuggestions,
     visibleStartIndex,
     mode: completionMode,
+    hashScope,
+    toggleHashScope,
     navigateUp: completionNavigateUp,
     navigateDown: completionNavigateDown,
     acceptSuggestion,
@@ -559,9 +592,22 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
     inputText: buffer.text,
     cursorPosition: cursorOffset,
     cwd,
+    currentSessionId: sessionId,
     enabled: focus && !disabled && interactionActive,
+    hashCompletionEnabled,
     mcpResources,
   });
+
+  // Track whether the user explicitly interacted with the `#` session picker
+  // (↑/↓ or Ctrl+A). Without explicit interaction, Enter submits normally so
+  // plain text like `fix issue #1` is never hijacked even during fast typing;
+  // Tab always confirms.
+  const hashNavigatedRef = useRef(false);
+  useEffect(() => {
+    if (completionMode !== CompletionMode.HASH || !showSuggestions) {
+      hashNavigatedRef.current = false;
+    }
+  }, [completionMode, showSuggestions]);
 
   // Inline "ghost text" argument hint (e.g. "/goal" -> "[<objective> | clear]")
   // shown right after the cursor once a known command name has been fully
@@ -589,8 +635,6 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
     maxEntries: 100,
     autoSave: true,
   });
-
-  const [visualRow, visualCol] = buffer.visualCursor;
 
   const runInEditorTerminal = useEditorTerminal();
   const openExternalEditor = useCallback(async () => {
@@ -659,9 +703,12 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
     }
   }, [buffer, disabled, runInEditorTerminal]);
 
-  const handleSubmit = useCallback(async () => {
-    const trimmed = buffer.text.trim();
+  const handleSubmit = useCallback(async (trimmed: string, attachments: TextBufferState['attachments']) => {
     if (!trimmed || disabled) return;
+    if (submissionPending) {
+      showTip(t('正在初始化智能体，请稍后提交。', 'Agent is initializing. Submit again in a moment.'));
+      return;
+    }
 
     if (trimmed === '/language' || trimmed.startsWith('/language ')) {
       const value = trimmed.slice('/language'.length).trim().toLowerCase();
@@ -714,14 +761,13 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
 
     if (isShellCommand) {
       const command = isOneTimeCommand ? trimmed.slice(1).trim() : trimmed;
-      
-      if (!command) {
-        buffer.clear();
-        return;
-      }
+      buffer.clear();
+      if (!command) return;
+      resetShellHistoryIndex();
+      if (isOneTimeCommand) updateShellMode(false);
 
+      const shellMessageId = `shell-${randomUUID()}`;
       try {
-        const shellMessageId = `shell-${Date.now()}`;
         const executingMessage: Message = {
           id: shellMessageId,
           type: 'tool',
@@ -762,19 +808,11 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
         onUpdateMessage?.(shellMessageId, completedMessage);
 
         addToShellHistory(command, cwd, result.exitCode ?? undefined);
-        
-        if (isOneTimeCommand) {
-          dispatch(setShellMode(false));
-        }
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : String(error);
         
-        const errorShellMessage: Message = {
-          id: `shell-error-${Date.now()}`,
-          type: 'tool',
+        const failure: Pick<Message, 'content' | 'metadata'> = {
           content: t(`执行失败：${command}`, `Failed: ${command}`),
-          timestamp: new Date().toISOString(),
-          author: 'system',
           metadata: {
             subtype: 'shell',
             shellExecution: {
@@ -787,11 +825,15 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
           },
         };
         
-        onAddMessage?.(errorShellMessage);
+        if (onUpdateMessage) {
+          onUpdateMessage(shellMessageId, failure);
+        } else {
+          onAddMessage?.({
+            id: `shell-error-${randomUUID()}`, type: 'tool',
+            timestamp: new Date().toISOString(), author: 'system', ...failure,
+          });
+        }
       }
-      
-      buffer.clear();
-      resetShellHistoryIndex();
     } else {
       historyRef.current.unshift(trimmed);
       if (historyRef.current.length > 100) {
@@ -799,26 +841,31 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
       }
 
       // Expand any large-paste placeholders back to their original text before submitting
-      const expandedText = expandPasteRefs(trimmed, pastedTextsRef.current);
-      pastedTextsRef.current.clear();
-      nextPasteIdRef.current = 1;
+      const expandedText = expandPasteRefs(trimmed, attachments);
 
       // Collect image file paths referenced in the message
-      const imagePaths = collectImagePaths(trimmed, imagePathsRef.current);
-      imagePathsRef.current.clear();
-      nextImageIdRef.current = 1;
+      const imagePaths = collectImagePaths(trimmed, attachments);
 
-      onSubmit(expandedText, imagePaths.length > 0 ? imagePaths : undefined);
-      buffer.clear();
-      setHistoryIndex(-1);
+      // Collect metadata hints for `#[session-<id>]` tokens remaining in the message
+      const sessionRefs = collectSessionRefs(expandedText, sessionRefsRef.current);
+      sessionRefsRef.current.clear();
+
+      if (sessionRefs.length > 0) {
+        onSubmit(expandedText, imagePaths.length > 0 ? imagePaths : undefined, sessionRefs);
+      } else {
+        onSubmit(expandedText, imagePaths.length > 0 ? imagePaths : undefined);
+      }
+      buffer.dispatch({ type: 'reset' });
+      historyNavigation.current = null;
     }
   }, [
     buffer,
     disabled,
+    submissionPending,
     cwd,
     executeShellCommand,
     addToShellHistory,
-    dispatch,
+    updateShellMode,
     onSubmit,
     onExport,
     resetShellHistoryIndex,
@@ -833,9 +880,15 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
   ]);
 
 
+  const editorActive = focus && !disabled && (interactionActive || !!onDemoReturnFocus);
   useKeypress((key: Key) => {
-    if (historyReading && key.name === 'escape' && !showSuggestions &&
-        !editorDialog.isOpen && !statusBarDialog.isOpen && !statusDialog.isOpen && !languageDialogOpen) return;
+    const inputDialogOpen = editorDialog.isOpen || statusBarDialog.isOpen || statusDialog.isOpen || languageDialogOpen;
+    if (!inputDialogOpen && onConversationSearchKey?.(key)) {
+      clipboard.onKey(key);
+      return;
+    }
+    if (!editorActive) return;
+    if (historyReading && key.name === 'escape' && !showSuggestions && !inputDialogOpen) return;
     // Wheel input belongs to the viewport, not draft/history or clipboard state.
     if (key.name === 'wheelup' || key.name === 'wheeldown') return;
     // Reserve conversation scrolling before completion and history handle arrows.
@@ -844,8 +897,7 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
     if (key.name === 'mouseright' && (key.ctrl || key.cmd || key.alt || key.shift)) return;
     if (!['mousemove', 'mouserelease', 'selectioncopy', 'selectionclear'].includes(key.name)) clipboard.onKey(key);
     const isCtrlC = key.ctrl && key.name === 'c';
-    if (!isCtrlC) clearedDraftTextRef.current = null;
-    if (isCtrlC && onCtrlC && (editorDialog.isOpen || statusBarDialog.isOpen || statusDialog.isOpen || languageDialogOpen)) {
+    if (isCtrlC && onCtrlC && inputDialogOpen) {
       editorDialog.closeDialog();
       statusBarDialog.closeDialog();
       statusDialog.closeDialog();
@@ -853,8 +905,7 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
       onCtrlC('modal');
       return;
     }
-    if (editorDialog.isOpen || statusBarDialog.isOpen || statusDialog.isOpen || languageDialogOpen) return;
-    if (disabled || !focus) return;
+    if (inputDialogOpen) return;
     const textInput = key.name === 'paste' || isClipboardPasteKey(key) ||
       (key.insertable && !key.ctrl && !key.cmd && !key.alt);
     if (!interactionActive) {
@@ -892,14 +943,15 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
       }
       setTodoFocused(false);
       setSubAgentFocused(false);
-      if (buffer.text.length > 0 && clearedDraftTextRef.current !== buffer.text) {
+      const draft = buffer.getSnapshot();
+      const text = draft.lines.join('\n');
+      if (text.length > 0) {
         interruptedDraftRef.current = {
-          text: buffer.text, pastedTexts: new Map(pastedTextsRef.current), nextPasteId: nextPasteIdRef.current,
-          imagePaths: new Map(imagePathsRef.current), nextImageId: nextImageIdRef.current, shellMode: shellModeActive,
+          text, attachments: draft.attachments,
+          sessionRefs: new Map(sessionRefsRef.current), shellMode: shellModeRef.current,
         };
-        clearedDraftTextRef.current = buffer.text;
         buffer.clear();
-        setHistoryIndex(-1);
+        historyNavigation.current = null;
         onCtrlC('draft');
       } else {
         onCtrlC('main');
@@ -969,15 +1021,15 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
       }
     }
 
-    if (key.sequence === '!' && buffer.text.trim() === '' && !showSuggestions) {
-      dispatch(toggleShellMode());
+    if (key.sequence === '!' && buffer.getSnapshot().lines.every(line => !line.trim()) && !showSuggestions) {
+      updateShellMode(!shellModeRef.current);
       buffer.clear();
       return;
     }
 
     if (key.name === 'escape') {
-      if (shellModeActive) {
-        dispatch(setShellMode(false));
+      if (shellModeRef.current) {
+        updateShellMode(false);
       } else if (showSuggestions) {
         resetCompletion();
       } else if (loading) {
@@ -992,49 +1044,80 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
     }
 
 
-    const trimmedInput = buffer.text.trim();
+    const isEnter = key.name === 'return' || key.name === 'enter';
+    const draft = buffer.getSnapshot();
+    const trimmedInput = isEnter ? draft.lines.join('\n').trim() : '';
     const activeSuggestion = showSuggestions ? suggestions[activeIndex]?.value : undefined;
-    if ((key.name === 'return' || key.name === 'enter') && !key.shift && !key.alt && !key.ctrl &&
-      ['/language', '/status', '/statusbar', '/editor', '/edit', '/effort'].includes(trimmedInput) &&
-      (!showSuggestions || !activeSuggestion || `/${activeSuggestion}` === trimmedInput)) {
-      handleSubmit();
+    if (isEnter && !key.shift && !key.alt && !key.ctrl &&
+      (trimmedInput === '/agents' ||
+        ['/language', '/status', '/statusbar', '/editor', '/edit', '/effort'].includes(trimmedInput) &&
+        (!showSuggestions || !activeSuggestion || `/${activeSuggestion}` === trimmedInput))) {
+      handleSubmit(trimmedInput, draft.attachments);
       return;
     }
 
     if (showSuggestions) {
-      if (key.name === 'up') {
-        completionNavigateUp();
+      if (completionMode === CompletionMode.HASH && key.ctrl && key.name === 'a') {
+        hashNavigatedRef.current = true;
+        toggleHashScope?.();
         return;
       }
-      if (key.name === 'down') {
-        completionNavigateDown();
-        return;
-      }
-      if (key.name === 'tab' || (key.name === 'return' && !key.shift)) {
-        const completed = acceptSuggestion();
-        if (completed) {
-          buffer.setText(completed);
+      if (completionMode !== CompletionMode.HASH || suggestions.length > 0) {
+        if (key.name === 'up') {
+          if (completionMode === CompletionMode.HASH) {
+            hashNavigatedRef.current = true;
+          }
+          completionNavigateUp();
+          return;
         }
-        return;
-      }
-      if (key.name === 'right' && activeIndex >= 0) {
-        setExpandedIndex(activeIndex);
-        return;
-      }
-      if (key.name === 'left' && expandedIndex >= 0) {
-        setExpandedIndex(-1);
-        return;
+        if (key.name === 'down') {
+          if (completionMode === CompletionMode.HASH) {
+            hashNavigatedRef.current = true;
+          }
+          completionNavigateDown();
+          return;
+        }
+        const liveHashTrigger =
+          completionMode === CompletionMode.HASH
+            ? findActiveHashTrigger(buffer.text, cursorOffset)
+            : null;
+        const isBareHashTrigger =
+          liveHashTrigger !== null && liveHashTrigger.query === '';
+        const allowEnterAccept =
+          completionMode !== CompletionMode.HASH ||
+          hashNavigatedRef.current ||
+          isBareHashTrigger;
+        if (key.name === 'tab' || (key.name === 'return' && !key.shift && allowEnterAccept)) {
+          const selected = suggestions[activeIndex];
+          const completed = acceptSuggestion();
+          if (completed) {
+            if (selected?.sessionRef) {
+              sessionRefsRef.current.set(selected.sessionRef.session_id, selected.sessionRef);
+            }
+            buffer.setText(completed);
+          }
+          hashNavigatedRef.current = false;
+          return;
+        }
+        if (key.name === 'right' && activeIndex >= 0) {
+          setExpandedIndex(activeIndex);
+          return;
+        }
+        if (key.name === 'left' && expandedIndex >= 0) {
+          setExpandedIndex(-1);
+          return;
+        }
       }
     }
 
     // Note: Some terminals send 'return' with shift flag, others send 'enter'
-    if ((key.name === 'return' || key.name === 'enter') && (key.shift || key.alt || key.ctrl)) {
+    if (isEnter && (key.shift || key.alt || key.ctrl)) {
       buffer.insert('\n');
       return;
     }
 
-    if ((key.name === 'return' || key.name === 'enter') && !key.shift) {
-      handleSubmit();
+    if (isEnter) {
+      handleSubmit(trimmedInput, draft.attachments);
       return;
     }
 
@@ -1044,103 +1127,90 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
       return;
     }
 
-    // At the first visual row, recall queued prompts before navigating history.
+    // A paste or cursor move can precede an arrow in the same PTY read.
+    let visualRow = buffer.visualCursor[0];
+    let visualLineCount = buffer.visualLines.length;
+    if ((key.name === 'up' || key.name === 'down') && draft !== buffer.state) {
+      const layout = draft.lines === buffer.lines ? buffer.visualLayout : calculateLayout(draft.lines, viewportWidth);
+      visualRow = logicalToVisualCursor(layout, [draft.cursorRow, draft.cursorCol])[0];
+      visualLineCount = layout.visualLines.length;
+    }
+
+    // Shell history must never consume prompts queued for the agent.
     // Preserve the current draft after the recalled content. Tell the backend
     // to drop pending injections so the recalled prompts are not also consumed
     // mid-turn / flushed as a new turn.
     if (
       key.name === 'up' &&
+      !shellModeRef.current &&
       !showSuggestions &&
       visualRow === 0 &&
       promptQueueStore.getLength() > 0
     ) {
       const drained = promptQueueStore.popAllEditable();
-      if (drained.text) {
-        buffer.setText(buffer.text ? `${drained.text}\n${buffer.text}` : drained.text);
+      if (drained.sessionRefs.length > 0) {
+        for (const ref of drained.sessionRefs) {
+          sessionRefsRef.current.set(ref.session_id, ref);
+        }
       }
-      setHistoryIndex(-1);
+      if (drained.text) {
+        const currentText = draft.lines.join('\n');
+        buffer.setText(currentText ? `${drained.text}\n${currentText}` : drained.text, draft.attachments);
+      }
+      historyNavigation.current = null;
       onCancelPendingQueue?.();
       return;
     }
 
-    if (key.name === 'up' && !showSuggestions && buffer.text.length === 0 && interruptedDraftRef.current) {
+    if (key.name === 'up' && !showSuggestions && draft.lines.length === 1 && !draft.lines[0] && interruptedDraftRef.current) {
       const draft = interruptedDraftRef.current;
       interruptedDraftRef.current = null;
-      pastedTextsRef.current = draft.pastedTexts;
-      nextPasteIdRef.current = draft.nextPasteId;
-      imagePathsRef.current = draft.imagePaths;
-      nextImageIdRef.current = draft.nextImageId;
-      dispatch(setShellMode(draft.shellMode));
-      buffer.setText(draft.text);
-      setHistoryIndex(-1);
+      sessionRefsRef.current = draft.sessionRefs;
+      updateShellMode(draft.shellMode);
+      buffer.setText(draft.text, draft.attachments);
+      historyNavigation.current = null;
       return;
     }
-    if (key.name === 'up' && !showSuggestions && visualRow === 0) {
-      if (shellModeActive) {
+    // Arrow keys respect multiline cursor movement. Ctrl+P/N always navigate history.
+    const previous = (key.name === 'up' && visualRow === 0) || (key.ctrl && key.name === 'p');
+    const next = (key.name === 'down' && visualRow === visualLineCount - 1) || (key.ctrl && key.name === 'n');
+    if (!showSuggestions && previous) {
+      if (shellModeRef.current) {
         const cmd = shellHistoryUp();
-
-        if (cmd !== null) {
-          buffer.setText(cmd);
-        }
+        if (cmd !== null) buffer.setText(cmd);
       } else if (historyRef.current.length > 0) {
-        if (historyIndex === -1) {
-          setTempInput(buffer.text);
-        }
-        const newIndex = Math.min(historyIndex + 1, historyRef.current.length - 1);
-        if (newIndex >= 0) {
-          buffer.setText(historyRef.current[newIndex]);
-          setHistoryIndex(newIndex);
-        }
+        const navigation = historyNavigation.current ??= {
+          index: -1, text: draft.lines.join('\n'), attachments: draft.attachments,
+        };
+        navigation.index = Math.min(navigation.index + 1, historyRef.current.length - 1);
+        buffer.setText(historyRef.current[navigation.index]);
       }
       return;
     }
 
-    if (key.name === 'down' && !showSuggestions && visualRow === buffer.visualLines.length - 1) {
-      if (shellModeActive) {
+    if (!showSuggestions && next) {
+      const navigation = historyNavigation.current;
+      if (shellModeRef.current) {
         const cmd = shellHistoryDown();
-        if (cmd !== null) {
-          buffer.setText(cmd);
-        } else {
-          buffer.clear();
-        }
-      } else if (historyIndex > 0) {
-        const newIndex = historyIndex - 1;
-        buffer.setText(historyRef.current[newIndex]);
-        setHistoryIndex(newIndex);
-      } else if (historyIndex === 0) {
-        buffer.setText(tempInput);
-        setHistoryIndex(-1);
+        if (cmd !== null) buffer.setText(cmd);
+        else buffer.clear();
+      } else if (navigation && navigation.index > 0) {
+        navigation.index--;
+        buffer.setText(historyRef.current[navigation.index]);
+      } else if (navigation) {
+        historyNavigation.current = null;
+        buffer.setText(navigation.text, navigation.attachments);
       }
       return;
     }
 
-    // Ctrl+P / Ctrl+N: readline-style history navigation (no Kitty needed)
-    if (key.ctrl && key.name === 'p' && !showSuggestions) {
-      if (shellModeActive) {
-        const cmd = shellHistoryUp();
-        if (cmd !== null) { buffer.setText(cmd); }
-      } else if (historyRef.current.length > 0) {
-        if (historyIndex === -1) { setTempInput(buffer.text); }
-        const newIndex = Math.min(historyIndex + 1, historyRef.current.length - 1);
-        if (newIndex >= 0) { buffer.setText(historyRef.current[newIndex]); setHistoryIndex(newIndex); }
+    if (key.ctrl && !key.alt && !key.cmd && !key.shift && key.name === 'z') {
+      if (!todoFocused && !subAgentFocused) {
+        buffer.undo();
+        historyNavigation.current = null;
       }
       return;
     }
-    if (key.ctrl && key.name === 'n' && !showSuggestions) {
-      if (shellModeActive) {
-        const cmd = shellHistoryDown();
-        if (cmd !== null) { buffer.setText(cmd); } else { buffer.clear(); }
-      } else if (historyIndex > 0) {
-        const newIndex = historyIndex - 1;
-        buffer.setText(historyRef.current[newIndex]);
-        setHistoryIndex(newIndex);
-      } else if (historyIndex === 0) {
-        buffer.setText(tempInput);
-        setHistoryIndex(-1);
-      }
-      return;
-    }
-
     if (key.ctrl && key.name === 'w') { buffer.deleteWordLeft(); return; }
     if (key.ctrl && key.name === 'k') { buffer.killLineRight(); return; }
     if (key.ctrl && key.name === 'u') { buffer.killLineLeft(); return; }
@@ -1158,8 +1228,8 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
     if (key.ctrl && key.name === 'b') {
       // Copy expanded text rather than internal paste/image placeholder tokens.
       let textToCopy = buffer.text;
-      textToCopy = expandPasteRefs(textToCopy, pastedTextsRef.current);
-      textToCopy = textToCopy.replace(/\[Image #(\d+)\]/g, (match, id) => imagePathsRef.current.get(Number(id)) ?? match);
+      textToCopy = expandPasteRefs(textToCopy, buffer.state.attachments);
+      textToCopy = textToCopy.replace(/\[Image #\d+\]/g, token => buffer.state.attachments.get(token) ?? token);
       clipboard.copy(textToCopy);
       return;
     }
@@ -1183,18 +1253,22 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
         streak.shownAt = now;
         showTip(INPUT_TIPS.repeatedDelete, 7000);
       }
-      // If cursor is immediately after a paste or image placeholder, delete the whole token
-      const beforeCursor = buffer.text.slice(0, cursorOffset);
+      // If cursor is immediately after a paste, image, or session placeholder, delete the whole token.
+      // cursorOffset is measured in Unicode code points, so slice with cpSlice to avoid Emoji misalignment.
+      const beforeCursor = cpSlice(buffer.text, 0, cursorOffset);
       const pasteMatch = PASTE_REF_SUFFIX_RE.exec(beforeCursor);
       if (pasteMatch) {
-        buffer.backspace(pasteMatch[0].length);
-        pastedTextsRef.current.delete(Number(pasteMatch[1]));
+        buffer.backspace(cpLen(pasteMatch[0]));
         return;
       }
       const imageMatch = IMAGE_REF_SUFFIX_RE.exec(beforeCursor);
       if (imageMatch) {
-        buffer.backspace(imageMatch[0].length);
-        imagePathsRef.current.delete(Number(imageMatch[1]));
+        buffer.backspace(cpLen(imageMatch[0]));
+        return;
+      }
+      const sessionMatch = SESSION_REF_SUFFIX_RE.exec(beforeCursor);
+      if (sessionMatch) {
+        buffer.backspace(cpLen(sessionMatch[0]));
         return;
       }
       buffer.backspace();
@@ -1234,20 +1308,14 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
         pasteLength: text.length,
         numLines,
       });
-      if (text.length > PASTE_THRESHOLD || numLines > PASTE_LINE_THRESHOLD) {
-        const pasteId = nextPasteIdRef.current++;
-        pastedTextsRef.current.set(pasteId, text);
-        buffer.insert(formatPasteRef(pasteId, numLines));
-      } else {
-        buffer.insert(text);
-      }
+      insertPastedText(text, numLines);
       return;
     }
 
     if (key.insertable && key.sequence && !key.ctrl && !key.alt) {
       buffer.insert(key.sequence);
     }
-  }, { isActive: focus && !disabled && (interactionActive || !!onDemoReturnFocus) });
+  }, { isActive: editorActive || Boolean(onConversationSearchKey) });
 
 
   const selectLanguage = useCallback((language: UiLanguage) => {
@@ -1272,12 +1340,12 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
     : statusDialog.isOpen
       ? <StatusDialog model={model} agent={agent} sessionId={sessionId} workingDir={workingDir || cwd}
           onClose={statusDialog.closeDialog} />
-    : showSuggestions ? <DemoCompletionList suggestions={suggestions} activeIndex={activeIndex} width={terminalWidth} />
+    : showSuggestions ? <DemoCompletionList suggestions={suggestions} activeIndex={activeIndex} width={terminalWidth} mode={completionMode} hashScope={hashScope} />
     : null, [demoPresentation, languageDialogOpen, languagePanel,
       uiLanguage, editorDialog.isOpen, editorDialog.currentEditor, editorDialog.handleSelect,
       editorDialog.closeDialog, statusBarDialog.isOpen, statusBarDialog.visibleItems, statusBarDialog.handleToggle,
       statusBarDialog.closeDialog, statusDialog.isOpen, statusDialog.closeDialog, model, agent, sessionId, workingDir, cwd,
-      showSuggestions, suggestions, activeIndex,
+      showSuggestions, suggestions, activeIndex, completionMode, hashScope,
       isCompletionLoading, terminalWidth, visibleStartIndex, expandedIndex]);
   useLayoutEffect(() => {
     onDemoCompletion?.(demoCompletion, editorDialog.isOpen || statusBarDialog.isOpen || statusDialog.isOpen || languageDialogOpen,
@@ -1489,23 +1557,51 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
                   );
                 };
 
+                const pushSegmentWithSessionTokens = (segment: string, baseOffset: number, keyPrefix: string) => {
+                  const re = new RegExp(SESSION_REF_TOKEN_RE.source, 'g');
+                  let lastCharIdx = 0;
+                  let colOffset = baseOffset;
+                  let matchIdx = 0;
+                  let m: RegExpExecArray | null;
+                  while ((m = re.exec(segment)) !== null) {
+                    if (m.index > lastCharIdx) {
+                      const plain = segment.slice(lastCharIdx, m.index);
+                      renderedLine.push(
+                        <Text key={`${keyPrefix}-p-${matchIdx}`} color={githubTheme.input.text}>
+                          {withCursor(plain, colOffset)}
+                        </Text>,
+                      );
+                      colOffset += cpLen(plain);
+                    }
+                    const tokenText = m[0];
+                    renderedLine.push(
+                      <Text key={`${keyPrefix}-s-${matchIdx}`} color={githubTheme.primary} bold>
+                        {withCursor(tokenText, colOffset)}
+                      </Text>,
+                    );
+                    colOffset += cpLen(tokenText);
+                    lastCharIdx = m.index + tokenText.length;
+                    matchIdx++;
+                  }
+                  if (lastCharIdx < segment.length || matchIdx === 0) {
+                    const tail = segment.slice(lastCharIdx);
+                    renderedLine.push(
+                      <Text key={`${keyPrefix}-t-${matchIdx}`} color={githubTheme.input.text}>
+                        {withCursor(tail, colOffset)}
+                      </Text>,
+                    );
+                  }
+                };
+
                 if (cmdTokenLen > 0) {
                   renderedLine.push(
                     <Text key="cmd-token" color={githubTheme.primary} bold>
                       {withCursor(cpSlice(lineText, 0, cmdTokenLen), 0)}
                     </Text>,
                   );
-                  renderedLine.push(
-                    <Text key={`token-0`} color={githubTheme.input.text}>
-                      {withCursor(cpSlice(lineText, cmdTokenLen), cmdTokenLen)}
-                    </Text>,
-                  );
+                  pushSegmentWithSessionTokens(cpSlice(lineText, cmdTokenLen), cmdTokenLen, 'after-cmd');
                 } else {
-                  renderedLine.push(
-                    <Text key={`token-0`} color={githubTheme.input.text}>
-                      {withCursor(lineText, 0)}
-                    </Text>,
-                  );
+                  pushSegmentWithSessionTokens(lineText, 0, 'token');
                 }
 
                 if (isOnCursorLine) {
@@ -1610,6 +1706,8 @@ export const InputPromptWithWrapUseKPC: React.FC<InputPromptWithWrapUseKPCProps>
             scrollOffset={visibleStartIndex}
             expandedIndex={expandedIndex}
             dualColumnLayout={completionMode === CompletionMode.SLASH || completionMode === CompletionMode.PROMPT}
+            mode={completionMode}
+            hashScope={hashScope}
           />
         </Box>
       )}

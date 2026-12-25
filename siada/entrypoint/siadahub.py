@@ -25,12 +25,14 @@ if _project_root not in sys.path:
 # ---------------------------------------------------------------------------
 import siada.foundation.sdk_patches  # noqa: E402,F401  # installs the import gate
 
-from siada.config.config_loader import Config, load_conf  # noqa: E402
+from siada.config.config_loader import Config, initialize_process_request_config, load_conf  # noqa: E402
 from siada.entrypoint.interaction.running_config import RunningConfig
 from siada.entrypoint.interaction.controller import Controller
 from siada.entrypoint.interaction.nointeractive_controller import NoInteractiveController
 from siada.entrypoint.helpers.daemon_commands import (
     ensure_daemon_running, handle_stop_daemon, handle_restart_daemon, handle_daemon_status, handle_task_list,
+    handle_open_web,
+    handle_web_url,
 )
 from siada.entrypoint.helpers.startup_guard import (
     missing_launch_directory_error,
@@ -42,8 +44,7 @@ from siada.entrypoint.helpers.model_setup import (
     merge_provider_models_into_user_settings,
 )
 from siada.foundation import herdr_reporter
-from siada.foundation.logging import redirect_agents_logger, redirect_aiohttp_asyncio_logger, redirect_openhands_aci_logger, toggle_console_output, logger, get_log_directory, cleanup_old_logs
-from siada.io.color_settings import RunningConfigColorSettings
+from siada.foundation.logging import redirect_agents_logger, redirect_aiohttp_asyncio_logger, toggle_console_output, logger, get_log_directory, cleanup_old_logs
 from siada.session.session_manager import RunningSessionManager
 from siada.support.envprocessor import load_dotenv_files
 from siada.support.repo import get_git_root
@@ -79,7 +80,6 @@ def _suppress_third_party_warnings():
     warnings.filterwarnings("ignore", message=".*pkg_resources is deprecated.*", category=UserWarning, module="jieba._compat")
     redirect_aiohttp_asyncio_logger()
     redirect_agents_logger()
-    redirect_openhands_aci_logger()
 
 
 def _option_typo_hints(unknown, parser) -> list:
@@ -129,41 +129,30 @@ def _parse_args_and_setup_environment(argv):
     args = SiadaArgs(_raw_args)
     toggle_console_output(not args.disable_console_output)
 
+    if not args.prompt and os.environ.get("TERM_PROGRAM") == "Orca":
+        from siada.services.mcp.orca import OrcaMCP
+        args.orca_mcp = OrcaMCP.from_terminal()
+
     loaded_dotenvs = load_dotenv_files(git_root, args.env_file, args.encoding)
     if args.verbose:
         for fname in loaded_dotenvs:
             logger.info(f"Loaded {fname}")
 
     interactive_mode = not bool(args.prompt)
-    if not interactive_mode:
-        args.pretty = False
 
     return args, git_root, workspace_arg, parser, interactive_mode
 
 
 def acp_enabled(args=None) -> bool:
-    """Use one ACP decision for explicit flags and frontend environment signals."""
     return bool(
         getattr(args, "acp", False)
         or os.environ.get("SIADA_ACP_MODE", "").lower() in ("1", "true", "yes")
     )
 
 
-def get_io(args, pretty=None):
-    """Create and return a configured InputOutput instance.
-
-    Raises:
-        ValueError: if the theme name is invalid.
-    """
-    from siada.io.color_settings import ColorSettings
-
+def get_io(args) -> InputOutput:
+    """Create and return a configured InputOutput instance."""
     acp_mode = acp_enabled(args)
-
-    color_settings = ColorSettings.from_theme(args.theme)
-    running_color_settings = RunningConfigColorSettings(color_settings=color_settings, pretty=args.pretty)
-    color_settings.apply_to_args(args)
-
-    editing_mode = "VI" if args.vim else "EMACS"
     if acp_mode:
         # In ACP mode, stdin is a pipe (not a TTY).  The Node.js frontend
         # writes \x03 (ETX) to the pipe as the primary interrupt mechanism
@@ -179,29 +168,14 @@ def get_io(args, pretty=None):
         install_sigint_handler()
         logger.info("Started StdinInterruptMonitor and custom SIGINT handler for ACP mode")
 
-        return InputOutput(
-            pretty=args.pretty,
-            running_color_settings=running_color_settings,
-            encoding=args.encoding,
-            line_endings=args.line_endings,
-            editingmode=editing_mode,
-            fancy_input=args.fancy_input,
-            multiline_mode=False,
-            notifications=True,
-            acp_enabled=acp_mode,
-            acp_fallback=True,
-        ), running_color_settings
-    else:
-        return InputOutput(
-            pretty=args.pretty,
-            running_color_settings=running_color_settings,
-            encoding=args.encoding,
-            line_endings=args.line_endings,
-            editingmode=editing_mode,
-            fancy_input=args.fancy_input,
-            multiline_mode=False,
-            notifications=True,
-        ), running_color_settings
+    return InputOutput(
+        encoding=args.encoding,
+        line_endings=args.line_endings,
+        editingmode="VI" if args.vim else "EMACS",
+        fancy_input=args.fancy_input,
+        notifications=True,
+        acp_enabled=acp_mode,
+    )
 
 
 def set_env(args, io):
@@ -246,21 +220,6 @@ def validate_agent_compatibility(agent_name, interactive_mode, io, verbose=False
     elif agent_config and agent_config.supported_modes == "interactive" and not interactive_mode:
         io.print_error(f"Agent '{agent_name}' only supports interactive mode, but current execution is in non-interactive mode.")
         io.print_info("Please remove --prompt (-p) option to run in interactive mode.")
-        sys.exit(1)
-
-
-def show_banner(io):
-    """Clear the terminal and display the Siada banner."""
-    from siada.io.banner import show_siada_banner
-    os.system('clear' if os.name != 'nt' else 'cls')
-    try:
-        io.rule()
-        show_siada_banner(pretty=io.pretty, console=io.console)
-    except UnicodeEncodeError as err:
-        io.print_error("Terminal does not support pretty output (UnicodeDecodeError)")
-        sys.exit(1)
-    except Exception as err:
-        io.print_error(f"Error showing banner: {err}")
         sys.exit(1)
 
 
@@ -386,6 +345,10 @@ def _handle_pre_init_commands() -> Optional[int]:
         return handle_restart_daemon()
     if '--daemon-status' in sys.argv:
         return handle_daemon_status()
+    if '--open-web' in sys.argv:
+        return handle_open_web()
+    if '--web-url' in sys.argv:
+        return handle_web_url()
     return None
 
 
@@ -433,6 +396,10 @@ def handle_special_commands(args, conf: Config, io) -> Optional[int]:
         return handle_restart_daemon()
     if args.daemon_status:
         return handle_daemon_status()
+    if args.open_web:
+        return handle_open_web()
+    if getattr(args, "web_url", False):
+        return handle_web_url()
     if args.task_list:
         return handle_task_list()
 
@@ -537,36 +504,26 @@ def _apply_login(io, args, model, controller) -> Optional[int]:
     # If user logged in via API key (provider=default), apply to running model
     if logged_in_user and logged_in_user.startswith("api-key-"):
         try:
-            from siada.entrypoint.login.login_prompt import get_applied_api_key_config, _field_text
+            from siada.entrypoint.login.login_prompt import _field_text, get_applied_api_key_config
 
             api_cfg = get_applied_api_key_config()
             if api_cfg:
                 model.provider = 'default'
                 provider_id = _field_text(api_cfg.get('provider_id')) or ''
-                new_model_name = _field_text(api_cfg.get('model')) or ''
+                explicit_model = _field_text(getattr(args, "model", None))
+                configured_model = _field_text(api_cfg.get('model')) or ''
+                new_model_name = explicit_model or configured_model
                 base_url = _field_text(api_cfg.get('base_url')) or ''
-                args_model = _field_text(getattr(args, 'model', None)) or ''
-                new_model_name = args_model or new_model_name
                 provider_models = get_api_key_provider_models(provider_id, new_model_name, base_url) or []
-                if args_model and not any(entry.model_name == args_model for entry in provider_models):
-                    provider_models = list(provider_models) + [_local_model_settings_entry(args_model)]
+                if explicit_model and not any(entry.model_name == explicit_model for entry in provider_models):
+                    provider_models = [*provider_models, _local_model_settings_entry(explicit_model)]
                 if provider_models:
                     # Merge, never replace: models.json stays authoritative for
                     # the models it defines (see the helper's docstring).
                     merge_provider_models_into_user_settings(provider_models)
                 if new_model_name:
-                    try:
-                        model.configure_model_settings(new_model_name)
-                    except ValueError:
-                        logger.warning(f"Could not configure model settings for {new_model_name}, keeping existing")
+                    model.configure_model_settings(new_model_name)
                 logger.info(f"[login] Applied API key config: provider=default, model={model.model_name}")
-                # Update the global provider tracker so the litellm token-refresh
-                # callback knows to skip IDaaS auth for 'default' provider calls.
-                try:
-                    from siada.entrypoint import set_current_provider
-                    set_current_provider('default')
-                except Exception:
-                    pass
                 # NOTE: Do NOT call controller.show_announcements() here.
                 # _run_interactive() calls it right after _apply_login() returns,
                 # so it will pick up the updated model name automatically.
@@ -576,7 +533,7 @@ def _apply_login(io, args, model, controller) -> Optional[int]:
     return None
 
 
-def _build_session(args, conf, io, running_color_settings, model, workspace, interactive_mode):
+def _build_session(args, conf, io, model, workspace, interactive_mode):
     """Build all runtime components and create the session."""
     from siada.support.slash_commands import SlashCommands
     commands = SlashCommands(io=io, verbose=args.verbose, editor=args.editor)
@@ -609,7 +566,6 @@ def _build_session(args, conf, io, running_color_settings, model, workspace, int
         workspace=workspace,
         agent_name=args.agent,
         completer=completer,
-        running_color_settings=running_color_settings,
         console_output=not args.disable_console_output if interactive_mode else True,
         interactive=interactive_mode,
         mcp_config=conf.mcp_config,
@@ -621,16 +577,20 @@ def _build_session(args, conf, io, running_color_settings, model, workspace, int
     )
     logger.log_timing("create_running_config")
 
-    session = RunningSessionManager.create_session(siada_config=running_config, session_id=session_id)
+    session = RunningSessionManager.create_session(
+        siada_config=running_config, session_id=session_id, persist_model_settings=True,
+    )
     if completer is not None:
         completer.append_custom_command(session=session)
     logger.log_timing("create_session")
 
     validate_agent_compatibility(args.agent, interactive_mode, io, args.verbose)
 
-    if running_config.mcp_config and running_config.mcp_config.enabled and running_config.mcp_config.servers:
+    orca_mcp = getattr(args, "orca_mcp", None) if interactive_mode else None
+    local_mcp = running_config.mcp_config
+    if orca_mcp or (local_mcp and local_mcp.enabled and local_mcp.servers):
         try:
-            _setup_mcp_config(running_config)
+            _setup_mcp_config(running_config, orca=orca_mcp)
             _start_mcp_warmup_async()
         except Exception as e:
             logger.error(f"MCP configuration setup failed: {e}", exc_info=True)
@@ -649,7 +609,7 @@ def _try_restore_session(args, session, io):
     """
     if args.resume is None:
         return None
-    from siada.services.background_task_state import ActiveSessionError
+    from siada.services.session_storage import SessionStorageError
     from siada.support.resume_service import ResumeService
     resume_id = args.resume or 'latest'
     logger.info(f"Restoring session: {resume_id!r}")
@@ -672,9 +632,19 @@ def _try_restore_session(args, session, io):
     result = resume_service.execute(resume_id)
     if result and result[0]:
         session_data, msg = result
+        explicit_model = getattr(args, "model", None)
         try:
-            resume_service.restore_to_running_session(session_data, session)
-        except ActiveSessionError as exc:
+            resume_service.restore_to_running_session(
+                session_data, session, migrate_jsonl=True, use_startup_model=bool(explicit_model),
+                use_startup_effort=bool(explicit_model) and (
+                    session.siada_config.llm_config.model_name != explicit_model
+                    or getattr(args, "reasoning_effort", None) is not None
+                ),
+                use_current_model_as_fallback=True,
+            )
+            if explicit_model:
+                Controller._save_session_model_settings(session)
+        except (SessionStorageError, OSError, ValueError) as exc:
             io.print_error(str(exc))
             return False, None
         logger.info(f"Session resumed: {msg}")
@@ -688,10 +658,6 @@ def _run_noninteractive(args, session, running_config, io, model, commands=None)
     """Run non-interactive (--prompt) mode. Returns exit code."""
     logger.info(f"Starting non-interactive mode, prompt: {args.prompt}")
 
-    outcome = _try_restore_session(args, session, io)
-    if outcome is not None and not outcome[0]:
-        return 1
-
     controller = NoInteractiveController(
         config=running_config, session=session, slash_commands=commands,
     )
@@ -704,12 +670,15 @@ def _run_noninteractive(args, session, running_config, io, model, commands=None)
     # FileSession lazily imports agents.memory.session on first access.
     # Join the agents-init thread now so the import lock is free.
     _ensure_agents_ready()
+    outcome = _try_restore_session(args, session, io)
+    if outcome is not None and not outcome[0]:
+        return 1
     exit_code = controller.run(args.prompt)
     logger.info("Non-interactive controller finished")
 
     try:
         io.print_info(f"Session history: {session.state.openai_session.session_file}")
-        model_name = getattr(model, 'model_name', '') or getattr(model, 'model', '')
+        model_name = running_config.llm_config.model_name
         io.print_info(f"Model: {model_name}")
         io.print_info(f"To continue this session, run: siada-cli --resume {session.session_id}")
     except Exception:
@@ -742,19 +711,34 @@ def _run_interactive(args, session, running_config, commands, io, model) -> Opti
             controller.ui.close()
             return login_err
 
+    resuming = getattr(args, "resume", None) is not None
+    if resuming:
+        # Restoring opens FileSession, which imports agents.memory.session.
+        _ensure_agents_ready()
+        login_err = _ensure_login_ready()
+        if login_err is not None:
+            controller.ui.close()
+            return login_err
+
     # On --resume, the newly created session is only a placeholder. Restore its
     # original session_id before sending the first banner_info: otherwise the
     # UI paints the placeholder's banner, then remounts Static to paint the
     # resumed session's banner a second time a few hundred milliseconds later.
     # Without --resume this check returns immediately, preserving fast startup.
     outcome = _try_restore_session(args, session, io)
-    controller.show_announcements()
+    if outcome is not None and not outcome[0] and getattr(args, "model", None):
+        controller.ui.close()
+        return 1
+    controller.show_announcements(startup_pending=not resuming)
     logger.log_timing("ui_ready")
+
+    if not resuming:
+        _ensure_agents_ready()
 
     if outcome is not None and outcome[0]:
         _, session_data = outcome
-        if acp_enabled(args):
-            commands._send_history_to_ui(session_data.items)
+        if args.acp:
+            commands._send_session_history_to_ui(session, session_data.items)
             # Re-push the resumed session's goal state (if any) so the
             # GoalStatusBar reappears immediately on startup, rather than
             # staying blank until the next conversation turn happens to
@@ -776,58 +760,18 @@ def _run_interactive(args, session, running_config, commands, io, model) -> Opti
     if login_err is not None:
         controller.ui.close()
         return login_err
+    if not resuming:
+        controller.ui.publish_history_binding(session)
+    if outcome is None and session.state.openai_session_if_loaded is not None:
+        controller._save_session_model_settings(session)
 
-    # Banner readiness precedes restore replay; only this signal admits the
-    # frontend's automatic initial prompt after startup state is synchronized.
-    controller.ui.send_notification("ui/startupComplete", {})
-
-    # FileSession lazily imports agents.memory.session on first access.
-    # Join the agents-init thread now so the import lock is free.
-    _ensure_agents_ready()
     logger.info("Entering main interaction loop")
     return controller.run()
 
 
-_litellm_init_thread = None
 _agents_init_thread = None
 _login_init_thread = None
 _login_init_result: Optional[int] = None  # None = not done, int = exit code (0 = ok, nonzero = fail)
-
-
-def _start_litellm_init_async():
-    """Start litellm import + configuration in a background thread.
-
-    Kicks off immediately at process start so the heavy import overlaps with
-    all other startup work (arg parsing, IO init, session build, etc.).
-    Call _ensure_litellm_ready() before the first LLM call to join.
-    """
-    import threading
-    from siada.entrypoint import _configure_litellm
-
-    global _litellm_init_thread
-    _litellm_init_thread = threading.Thread(
-        target=_configure_litellm,
-        daemon=True,
-        name="litellm-init",
-    )
-    _litellm_init_thread.start()
-
-
-def _ensure_litellm_ready():
-    """Join the litellm init thread before the first LLM call.
-
-    Safe to call multiple times: after the first join the thread reference is
-    cleared so subsequent calls are instant no-ops.
-    """
-    global _litellm_init_thread
-    if _litellm_init_thread is None:
-        # Thread not set: either we're in the daemon process (litellm already loaded)
-        # or the thread was already joined on a previous call. Either way, nothing to do.
-        return
-    if _litellm_init_thread.is_alive():
-        _litellm_init_thread.join(timeout=15)
-    logger.log_timing("litellm_ready")
-    _litellm_init_thread = None  # mark consumed — future calls return immediately
 
 
 def _start_agents_init_async():
@@ -916,7 +860,7 @@ def _start_mcp_warmup_async():
     producing empty tool results and an infinite retry loop on the model side.
 
     Therefore the warmup is now restricted to lightweight, loop-agnostic work:
-      * preloading litellm / agents SDK modules
+      * preloading agents SDK modules
       * refreshing the Lark OAuth token via plain HTTP
     Real MCP server connections are established lazily by ``MCPManagerService.
     initialize()`` inside the agent's own event loop on first use.
@@ -927,9 +871,8 @@ def _start_mcp_warmup_async():
             import asyncio
             import time
 
-            # Wait for litellm, agents SDK, and model providers to be fully loaded and registered
+            # Wait for the agents SDK and model providers to be fully loaded and registered
             # to prevent Python multi-threading module import & registry race conditions.
-            _ensure_litellm_ready()
             _ensure_agents_ready()
 
             from siada.services.mcp.manager_service import _mcp_manager_service
@@ -1058,8 +1001,8 @@ def _preload_c_extensions_on_main_thread():
     High-risk packages in this venv:
       - numpy (OpenBLAS/MKL init in DllMain)
       - pandas (depends on numpy)
-      - pydantic_core (Rust extension, litellm types)
-      - aiohttp (4 C extensions, litellm HTTP layer)
+      - pydantic_core (Rust extension, validation)
+      - aiohttp (4 C extensions, HTTP layer)
       - yaml (C extension, config loading)
       - cryptography (Rust extension, token/auth)
 
@@ -1072,7 +1015,7 @@ def _preload_c_extensions_on_main_thread():
         # Each import is individually try/except'd so a missing optional
         # package doesn't block startup.
         try:
-            import pydantic_core  # noqa: F401 — Rust extension, litellm types
+            import pydantic_core  # noqa: F401 — Rust extension
         except ImportError:
             pass
         try:
@@ -1096,10 +1039,9 @@ def _preload_c_extensions_on_main_thread():
 def _prepare_startup():
     _maybe_start_debugpy()
     _suppress_third_party_warnings()
-    # litellm init runs in background thread started at top of main()
 
 
-def _setup_and_build_session(args, conf, io, running_color_settings, git_root, workspace_arg, parser, interactive_mode):
+def _setup_and_build_session(args, conf, io, git_root, workspace_arg, parser, interactive_mode):
     """Configure model, workspace, and build the session.
 
     Returns (None, session, running_config, commands, model) on success,
@@ -1132,7 +1074,7 @@ def _setup_and_build_session(args, conf, io, running_color_settings, git_root, w
     logger.log_timing("setup_workspace")
 
     session, running_config, commands = _build_session(
-        args, conf, io, running_color_settings, model, workspace, interactive_mode
+        args, conf, io, model, workspace, interactive_mode
     )
     logger.log_timing("build_session")
 
@@ -1147,6 +1089,7 @@ def _setup_and_build_session(args, conf, io, running_color_settings, git_root, w
 
 def _load_conf_and_args():
     conf = load_conf()
+    initialize_process_request_config(conf)
     args, git_root, workspace_arg, parser, interactive_mode = _parse_args_and_setup_environment(sys.argv[1:])
     return conf, args, git_root, workspace_arg, parser, interactive_mode
 
@@ -1257,6 +1200,9 @@ def _inject_headroom_mcp_config(conf):
         )
     # MCPConfig is a frozen dataclass; use object.__setattr__ to flip enabled.
     if not mcp_config.enabled:
+        # Headroom's local injection must not undo a user's global MCP opt-out.
+        if not mcp_config.source_missing:
+            object.__setattr__(mcp_config, "auto_discover", False)
         object.__setattr__(mcp_config, "enabled", True)
     logger.info('[headroom] MCP server "headroom" injected into config')
 
@@ -1392,10 +1338,10 @@ def main():
     Startup sequence:
       1. Pre-init commands  — handle --stop-daemon / --daemon-status before any imports
       2. Launch directory   — refuse a deleted working directory with a clear error
-      3. Startup warmup     — pre-load C extensions, import litellm/agents in background
+      3. Startup warmup     — pre-load C extensions and import agents in background
       4. Prepare startup    — start debugpy if requested, suppress noisy third-party warnings
       5. Load conf & args   — read conf.yaml, parse CLI args, detect git root, load .env files
-      6. Init IO            — create InputOutput (theme, color settings, ACP mode)
+      6. Init IO            — create InputOutput for the selected mode
       7. Special commands   — handle one-shot flags (--api-server, --list-models, --upgrade …)
       8. Ensure daemon      — start background daemon if not already running
       9. Setup & build      — configure LLM model, resolve workspace, build the session object
@@ -1437,8 +1383,7 @@ def main():
     _preload_c_extensions_on_main_thread()
 
     # Phase 2: Background threads can now safely import pure-Python heavy
-    # modules (litellm, agents SDK) that depend on the C extensions above.
-    _start_litellm_init_async()   # litellm (~960ms cold)
+    # modules that depend on the C extensions above.
     _start_agents_init_async()    # openai-agents SDK / provider_factory (~474ms cold)
 
     # 4. Prepare startup
@@ -1451,9 +1396,9 @@ def main():
 
     # 6. Init IO
     try:
-        io, running_color_settings = get_io(args)
+        io = get_io(args)
     except ValueError as e:
-        _send_startup_error_to_ui(f"Invalid theme configuration: {e}", args)
+        _send_startup_error_to_ui(f"Invalid I/O configuration: {e}", args)
         return 1
     logger.log_timing("init_io")
 
@@ -1462,7 +1407,7 @@ def main():
         # One-shot commands return while background daemon threads may still
         # hold locks the interpreter finalizer needs: in ACP mode the stdin
         # interrupt monitor keeps reading stdin (fatal `_enter_buffered_busy`
-        # at shutdown → SIGABRT), and the litellm/agents warmup threads may
+        # at shutdown → SIGABRT), and the agent warmup threads may
         # still be importing. Flush and hard-exit to skip finalization.
         import logging
         logging.shutdown()
@@ -1507,7 +1452,7 @@ def main():
         pass
 
     err, session, running_config, commands, model = _setup_and_build_session(
-        args, conf, io, running_color_settings, git_root, workspace_arg, parser, interactive_mode
+        args, conf, io, git_root, workspace_arg, parser, interactive_mode
     )
     if err is not None:
         return err

@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import time
+from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,10 @@ from acp.helpers import (
     update_tool_call,
 )
 
+from siada.acp_server.agent_desktop import SERVER_NAME, connect_desktop_server
+from siada.acp_server.prompt_content import AcpPrompt, InputPart
+from siada.agent_hub.context_filter.compaction_threshold import get_compaction_token_threshold
+from siada.config.mcp_config import CHROME_ACP_BROWSER_MCP_NAME
 from siada.entrypoint.interaction.running_config import RunningConfig, build_running_config_from_conf
 from siada.entrypoint.runtime.turn_event import (
     REASONING_DELTA,
@@ -44,6 +49,8 @@ from siada.services.browser_skill.pipeline import BrowserLearningWorker
 from siada.services.browser_skill.playbook import PlaybookStore
 from siada.services.browser_skill.verification import parse_tool_result, verify_conditions
 from siada.services.memory.holographic.marker import wrap_user_input
+from siada.services.cache_usage import CacheUsage, cache_hit_rate
+from siada.services.response_throughput import ThroughputTurn, ttft_p90
 from siada.session import RunningSessionManager
 from siada.session.session_models import RunningSession
 from siada.tools.coder.apply_patch_presentation import render_apply_patch_display
@@ -376,45 +383,42 @@ class SiadaTurnRunner:
             session=RunningSessionManager.create_session(runtime_config, session_id=session_id),
         )
 
+    def history_store(self, session_id: str):
+        runtime_session = self._sessions.get(session_id)
+        return runtime_session.session.openai_session if runtime_session is not None else None
+
+    async def get_conversation_status(self, session_id: str) -> dict[str, Any]:
+        """Read the desktop status from the committed session measurements."""
+        session = self._sessions[session_id].session
+        config = session.siada_config
+        state = session.state
+        usage = state.usage
+        tokens = CacheUsage.from_tokens(
+            getattr(usage, "input_tokens", None),
+            getattr(getattr(usage, "input_tokens_details", None), "cached_tokens", 0) or 0,
+        )
+        cache = state.cache_usage
+        turn = state.throughput_turn
+        return {
+            "balance": None,
+            "contextTokens": tokens.prompt_total if usage is not None else None,
+            "contextLimit": config.llm_config.context_window,
+            "contextCompactionThreshold": get_compaction_token_threshold(config.llm_config.context_window)
+            if config.auto_compact else None,
+            "tokensPerSecond": turn.output_tokens / turn.decode_seconds if turn and turn.samples else None,
+            "ttftP90Seconds": ttft_p90(state.ttft_samples),
+            "cacheHitPercent": cache_hit_rate(cache.cache_read, cache.prompt_total) if cache else None,
+        }
+
     def list_sessions(self, cwd: str | None = None) -> list[dict[str, Any]]:
-        """List persisted (on-disk) sessions for the ACP ``session/list`` method.
+        """List persisted sessions for the ACP ``session/list`` method."""
+        from siada.services.session_management import list_acp_sessions
 
-        Reuses SessionManager's disk scan (the same data source as the
-        ``/resume`` command's session browser), so sessions survive agent
-        restarts — unlike the in-memory sessions tracked by SiadaAcpAgent.
-        Returned dicts carry the fields of an ACP SessionInfo: session_id /
-        cwd / title / updated_at.
-
-        When a cwd filter is given, only that project's sessions directory is
-        scanned (scope='current'): the cross-project scan (scope='all')
-        json-loads the api_history.json of every session on the machine,
-        which takes tens of seconds with thousands of sessions.
-        """
-        from siada.services.session_management import SessionManager
-
-        manager = SessionManager(cwd or str(Path.cwd()))
         try:
-            infos = manager.list_sessions(scope="current" if cwd else "all")
+            return list_acp_sessions(cwd)
         except Exception:
             logger.exception("[acp] Failed to list persisted sessions")
             return []
-
-        sessions: list[dict[str, Any]] = []
-        for info in infos:
-            project_root = info.project_root or ""
-            if cwd and project_root and project_root != "Unknown" and (
-                os.path.normpath(project_root) != os.path.normpath(cwd)
-            ):
-                continue
-            sessions.append({
-                "session_id": info.session_id,
-                "cwd": project_root or (cwd or ""),
-                "title": (info.first_user_message or "")[:80] or None,
-                "updated_at": info.last_updated,
-            })
-        # Newest first, matching how clients render thread history.
-        sessions.sort(key=lambda s: s.get("updated_at") or "", reverse=True)
-        return sessions
 
     def restore_session(
         self,
@@ -426,8 +430,8 @@ class SiadaTurnRunner:
 
         Mirrors ``/resume`` (SlashCommands.cmd_resume): loads the session
         from disk and applies it to a freshly created RunningSession,
-        reusing the original session_id and storage path. Idempotent — a
-        session already restored in this process is reused as-is.
+        reusing the original session_id and storage path. A retained session
+        keeps its history and picks up changes to the configured model.
 
         Locates the session via the workspace's project-hash directory
         (SessionManager.resolve_session_path), the same O(1) lookup
@@ -435,6 +439,9 @@ class SiadaTurnRunner:
         full-machine scan takes tens of seconds with thousands of sessions.
         """
         if session_id in self._sessions:
+            self._refresh_retained_model(session_id)
+            if mcp_servers is not None:
+                self._session_mcp_configs[session_id] = list(mcp_servers)
             return
         workspace = str(Path(cwd).resolve())
         if not Path(workspace).is_dir():
@@ -495,6 +502,26 @@ class SiadaTurnRunner:
         )
         logger.info("[acp] Restored session %s from disk (cwd=%s)", session_id, workspace)
 
+    def _refresh_retained_model(self, session_id: str) -> None:
+        from siada.config.conf_store import get_conf_value
+        from siada.config.config_loader import load_conf
+        from siada.entrypoint.helpers.model_setup import get_config_from_conf
+
+        if session_id in self._active_turn_sessions or session_id in self._browser_skill_executing:
+            return
+        config = self._sessions[session_id].session.siada_config
+        model_name = get_conf_value("llm_config.model")
+        if not isinstance(model_name, str) or not model_name or model_name == config.llm_config.model_name:
+            return
+        try:
+            conf = load_conf()
+            resolved = get_config_from_conf(config.io, conf)
+        except Exception:
+            logger.exception("[acp] Failed to reload model for retained session %s", session_id)
+            return
+        if resolved.model_name == conf.llm_config.model:
+            config.llm_config = resolved
+
     def load_history_messages(self, session_id: str) -> list[dict[str, Any]]:
         """Display-ready user/assistant messages for replaying a session.
 
@@ -504,13 +531,25 @@ class SiadaTurnRunner:
         optionally subtype.
         """
         runtime_session = self._sessions[session_id]
-        storage = runtime_session.session.openai_session
-        items = storage.get_history_items_sync(include_injected=False) if storage is not None else []
-        if not items:
+        return self._format_history(runtime_session.session.openai_session)
+
+    def load_saved_history_messages(self, session_id: str, cwd: str) -> list[dict[str, Any]]:
+        """Read history after restore validated the workspace but hit an active lease."""
+        from siada.services.file_session import FileSession
+        from siada.services.session_management import SessionManager
+
+        session_dir = SessionManager.resolve_session_path(str(Path(cwd).resolve()), session_id)
+        return self._format_history(FileSession.from_file(session_dir / "api_history.json"))
+
+    @staticmethod
+    def _format_history(storage) -> list[dict[str, Any]]:
+        if storage is None:
             return []
         from siada.support.message_classifier import format_native_items_for_display
 
-        return format_native_items_for_display(items, include_tool_metadata=True)
+        return format_native_items_for_display(
+            storage.get_history_items_sync(include_injected=False), include_tool_metadata=True,
+        )
 
     def _build_running_config(self, workspace: str) -> RunningConfig:
         """Build the session's RunningConfig from ~/.siada-cli/conf.yaml.
@@ -525,7 +564,7 @@ class SiadaTurnRunner:
         from siada.entrypoint.helpers.model_setup import get_config_from_conf
         from siada.services.mcp.setup import setup_mcp_config
 
-        session_io = InputOutput(pretty=False, fancy_input=False, output=io.StringIO())
+        session_io = InputOutput(fancy_input=False, output=io.StringIO(), allow_stdin=False)
 
         try:
             conf = load_conf()
@@ -555,7 +594,7 @@ class SiadaTurnRunner:
         setup_mcp_config(runtime_config)
         return runtime_config
 
-    async def _connect_session_mcp(self, session_id: str) -> list[Any]:
+    async def _connect_session_mcp(self, session_id: str, stack: AsyncExitStack) -> list[Any]:
         """Build and connect the ACP-injected MCP servers for a session.
 
         Returns a list of connected ``MCPServer`` instances ready to be handed
@@ -565,15 +604,19 @@ class SiadaTurnRunner:
         configs = self._session_mcp_configs.get(session_id, [])
         if not configs:
             return []
+        from agents.mcp import MCPServerManager
         from siada.services.mcp.manager_service import MCPServerFactory
 
         servers: list[Any] = []
         for idx, config in enumerate(configs):
-            # MCPServerConfig has no name field; derive a stable one from the
-            # endpoint / command so MCPServer(tool-name prefixing) is readable.
+            if config.name == SERVER_NAME:
+                continue
+            # Keep the Chrome browser origin available to the model adapter.
             url = getattr(config, "url", None) or getattr(config, "http_url", None)
             command = getattr(config, "command", None)
-            if url:
+            if config.name == CHROME_ACP_BROWSER_MCP_NAME:
+                name = config.name
+            elif url:
                 name = f"acp-{url.split('://')[-1].split('/')[0].replace('.', '-')}"
             elif command:
                 name = f"acp-{Path(command).stem}"
@@ -581,19 +624,23 @@ class SiadaTurnRunner:
                 name = f"acp-mcp-{idx}"
             try:
                 server = MCPServerFactory.create_server(name, config)
-                if server is None:
-                    continue
-                # The mcp SDK's streamable-http client can deadlock on its
-                # anyio cancel-scope teardown when the transport fails (the
-                # exception is swallowed and the await never returns), which
-                # silently hangs the whole turn. A hard timeout keeps the
-                # contract above: a broken server never blocks the turn.
-                await asyncio.wait_for(server.connect(), timeout=30)
-                servers.append(server)
-                logger.info("[acp] Connected MCP server %r (%s)", name, url or command)
+                if server is not None:
+                    servers.append(server)
             except Exception:
-                logger.exception("[acp] Failed to connect MCP server %r", name)
-        return servers
+                logger.exception("[acp] Failed to create MCP server %r", name)
+        if not servers:
+            return []
+        # Let the SDK own each transport's task and keep it alive through the
+        # entire turn, including browser verification and cancellation.
+        manager = MCPServerManager(
+            servers=servers, connect_timeout_seconds=30, cleanup_timeout_seconds=10,
+            drop_failed_servers=True, strict=False, connect_in_parallel=True,
+        )
+        stack.push_async_callback(manager.cleanup_all)
+        await manager.connect_all()
+        if manager.failed_servers:
+            logger.warning("[acp] Failed to connect %d MCP server(s)", len(manager.failed_servers))
+        return list(manager.active_servers)
 
     def list_available_models(self) -> list[str]:
         return [model.model_name for model in get_model_settings()]
@@ -809,7 +856,7 @@ class SiadaTurnRunner:
             return False
         return True
 
-    async def __call__(self, session_id: str, prompt: str):
+    async def __call__(self, session_id: str, prompt: str | AcpPrompt):
         """Yield standard ACP session updates, mirroring the event types that
         ConversationTurn.output_stream_content() maps to the legacy ACP adapter
         (answer / thinking / tool_call), without invoking that legacy UI layer.
@@ -841,18 +888,25 @@ class SiadaTurnRunner:
         async with self._turn_lock(session_id):
             from siada.services.steering import SteeringQueue, current_steering
 
+            throughput_turn = ThroughputTurn()
             queue = self._steering_queues.setdefault(session_id, SteeringQueue(session_id))
             token = current_steering.set(queue)
             self._active_turn_sessions.add(session_id)
             try:
-                async for update in self._stream_turn(session_id, prompt):
-                    yield update
+                turn = (
+                    self._stream_turn(session_id, prompt.text, throughput_turn, attachments=prompt.attachments)
+                    if isinstance(prompt, AcpPrompt) else self._stream_turn(session_id, prompt, throughput_turn)
+                )
+                async with aclosing(turn):
+                    async for update in turn:
+                        yield update
                 # Input received during the final response still gets a model
                 # request before completing the original ACP prompt.
                 while queue.pending:
                     pending_ids = [identity for identity, _ in queue.pending]
-                    async for update in self._stream_turn(session_id, ""):
-                        yield update
+                    async with aclosing(self._stream_turn(session_id, "", throughput_turn)) as turn:
+                        async for update in turn:
+                            yield update
                     if pending_ids == [identity for identity, _ in queue.pending]:
                         raise RuntimeError("Steering input did not reach a model request boundary")
             finally:
@@ -1148,12 +1202,18 @@ class SiadaTurnRunner:
                 ),
             )
             from acp.schema import PermissionOption, ToolCallUpdate
+            from siada.services.file_session import FileSession
+            from siada.services.session_jsonl import timestamp
 
+            permission_id = f"skill-{capacity_id}"
+            store = self.history_store(session_id)
+            nonce = uuid4().hex
+            binding = await asyncio.to_thread(store.frontend_history_binding, nonce) if isinstance(store, FileSession) else None
             permission = await asyncio.wait_for(
                 conn.request_permission(
                     session_id,
                     ToolCallUpdate(
-                        tool_call_id=f"skill-{capacity_id}",
+                        tool_call_id=permission_id,
                         kind="execute",
                         status="pending",
                         title=f"执行浏览器技能「{skill_name}」",
@@ -1181,6 +1241,18 @@ class SiadaTurnRunner:
 
         outcome = getattr(permission, "outcome", None)
         option_id = getattr(outcome, "option_id", None)
+        if binding is not None and getattr(outcome, "outcome", None) == "selected" and option_id in ("allow_once", "reject_once"):
+            try:
+                await asyncio.to_thread(
+                    store.record_frontend_operation,
+                    {
+                        **binding, "type": "ui.permission_decided", "requestId": nonce,
+                        "payload": {"permission_request_id": permission_id, "option_id": option_id},
+                    },
+                    nonce, received_at=timestamp(),
+                )
+            except Exception:
+                logger.exception("[acp] Failed to record permission decision")
         if getattr(outcome, "outcome", None) != "selected" or option_id != "allow_once":
             logger.info(
                 "[browser-skill] user did not allow_once for session %s (outcome=%r option=%r)",
@@ -1397,11 +1469,34 @@ class SiadaTurnRunner:
             return "", []
         return f"[低信任经验建议 · browser-skill · {domain}]\n{text}", list(entry_ids or [])
 
-    async def _stream_turn(self, session_id: str, prompt: str):
+    async def _stream_turn(
+        self, session_id: str, prompt: str, throughput_turn: ThroughputTurn, *,
+        attachments: list[InputPart] | None = None,
+    ):
         """Run one agent turn and yield ACP updates (see ``__call__``)."""
-        runtime_session = self._sessions[session_id]
-        extra_mcp_servers = await self._connect_session_mcp(session_id)
+        async with AsyncExitStack() as stack:
+            extra_mcp_servers = await self._connect_session_mcp(session_id, stack)
+            config = next(
+                (item for item in self._session_mcp_configs.get(session_id, [])
+                 if item.name == SERVER_NAME),
+                None,
+            )
+            if config is not None:
+                desktop = await connect_desktop_server(config, stack)
+                if desktop is not None:
+                    extra_mcp_servers.append(desktop)
+            turn = self._stream_agent_turn(
+                session_id, prompt, throughput_turn, extra_mcp_servers, attachments,
+            )
+            async with aclosing(turn):
+                async for update in turn:
+                    yield update
 
+    async def _stream_agent_turn(
+        self, session_id: str, prompt: str, throughput_turn: ThroughputTurn,
+        extra_mcp_servers: list[Any], attachments: list[InputPart] | None,
+    ):
+        runtime_session = self._sessions[session_id]
         # The pending acceptance contract is snapshotted at turn START: the
         # next turn — browser or not, with events or not — consumes it, so a
         # stale contract can never leak into a later unrelated prompt.
@@ -1428,8 +1523,12 @@ class SiadaTurnRunner:
         # items so history/display consumers can hide the runtime-only items.
         # Reminder tags are application boundaries, not system wire roles.
         user_input = wrap_user_input(user_prompt)
-        if page_context or context_text:
+        if attachments:
+            parts: list[InputPart] = [{"type": "input_text", "text": user_input}] if user_input else []
+            user_input = [{"role": "user", "content": [*parts, *attachments]}]
+        elif page_context or context_text:
             user_input = [{"role": "user", "content": user_input}]
+        if page_context or context_text:
             for text in (page_context, context_text):
                 if text:
                     user_input.append(_browser_reminder_item(text))
@@ -1455,6 +1554,7 @@ class SiadaTurnRunner:
                 agent_name=self._agent_name,
                 workspace=runtime_session.workspace,
                 extra_mcp_servers=extra_mcp_servers,
+                throughput_turn=throughput_turn,
             ):
                 if te.kind == TEXT_DELTA and te.delta:
                     yield update_agent_message_text(te.delta)
@@ -1842,12 +1942,18 @@ def _apply_patch_operation(raw_call: Any) -> Any:
 
 def _stringify_tool_output(output: Any) -> str:
     """Render a tool's raw output as text for the ACP tool_call content block."""
-    from agents import ToolOutputText
+    from agents import ToolOutputImage, ToolOutputText
 
     if isinstance(output, str):
         return output
     if isinstance(output, ToolOutputText):
         return output.text
+    if isinstance(output, dict) and output.get("type") == "text" and isinstance(output.get("text"), str):
+        return output["text"]
+    if isinstance(output, ToolOutputImage) or (
+        isinstance(output, dict) and output.get("type") == "image" and "image_url" in output
+    ):
+        return "[Image]"
     if isinstance(output, list):
         return "\n".join(_stringify_tool_output(item) for item in output)
     return str(output)

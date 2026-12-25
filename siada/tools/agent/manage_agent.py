@@ -21,12 +21,16 @@ async def manage_agent(
 
     list returns stable agent ids, status, turn number, result and error.
     send starts a follow-up turn in the same child history; busy agents reject
-    input, so wait or interrupt first. wait is bounded and never cancels work.
+    input, so wait or interrupt first. wait targets one agent's current turn.
+    timeout is in seconds (default 30, range 0–300). Zero reads the status
+    immediately. If the wait expires, the agent keeps running and the tool
+    returns its current status.
     message queues attributed context without waking an idle agent.
     interrupt stops the target turn; a later send can continue its history.
     close cancels the whole target subtree and releases its history. Closed
     agents cannot restart. You cannot control yourself, ancestors or siblings.
-    Use list to obtain agent_id; background task_id is a notification receipt.
+    Use the agent_id returned by run_subtask to address the child immediately.
+    The task_id identifies its background completion notification.
     """
     context = run_ctx.context
     if not getattr(context, "subagent_enabled", True):

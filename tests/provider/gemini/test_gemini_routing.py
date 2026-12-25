@@ -88,15 +88,13 @@ async def test_derived_names_share_native_route_and_counting(monkeypatch, provid
 @pytest.mark.parametrize("model_name", [
     "gemini-3.5-flash", "google/gemini-3.5-flash", "google-gemini-3.5-flash",
     "vendor-gemini-3.5-flash", "my-team-gemini-3.5-flash",
-    "openrouter/vendor-gemini-3.5-flash",
 ])
-def test_openrouter_keeps_compatibility_route(monkeypatch, model_name):
+def test_hostname_does_not_override_native_gemini(monkeypatch, model_name):
     monkeypatch.setenv("BASE_URL", "https://openrouter.ai/api/v1")
     provider = DefaultProvider()
     route, info = provider._resolve_model_route(model_name, "https://openrouter.ai/api/v1")
-    assert route == "litellm"
-    assert info.protocol == "chat"
-    assert info.model_name.startswith("openrouter/")
+    assert route == info.protocol == "gemini"
+    assert info.model_name == wire_model_name(model_name)
     assert provider.get_token_counting_info(model_name) == info
     assert provider._gemini_transport is None
 
@@ -135,56 +133,16 @@ async def test_derived_name_sends_native_request_to_configured_endpoint(endpoint
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model_name", ["vendor-gemini-3.5-flash", "my-team-gemini-3.5-flash"])
-async def test_openrouter_wins_over_native_gemini_configuration(monkeypatch, model_name):
-    from unittest.mock import AsyncMock
-
-    import litellm
-    import siada.entrypoint
-    from litellm.types.utils import Choices, Message, ModelResponse
-
-    monkeypatch.setenv("BASE_URL", "https://openrouter.ai/api/v1")
-    monkeypatch.setenv("API_KEY", "synthetic-openrouter-key")
-    monkeypatch.setenv("GEMINI_BASE_URL", "https://gemini.test/v1beta")
-    monkeypatch.setenv("GEMINI_API_KEY", "synthetic-gemini-key")
-    monkeypatch.setattr(siada.entrypoint, "_configure_litellm", lambda: None)
-    completion = AsyncMock(return_value=ModelResponse(
-        id="synthetic-response",
-        choices=[Choices(message=Message(role="assistant", content="done"), finish_reason="stop")],
-    ))
-    monkeypatch.setattr(litellm, "acompletion", completion)
-    provider = DefaultProvider()
-    try:
-        model = provider.get_model(model_name)
-        assert not isinstance(model, GeminiModel)
-        await model.get_response(**request_args())
-        assert completion.await_count == 1
-        kwargs = completion.await_args.kwargs
-        assert kwargs["model"] == f"openrouter/{model_name}"
-        assert kwargs["base_url"] == "https://openrouter.ai/api/v1"
-        assert kwargs["api_key"] == "synthetic-openrouter-key"
-        assert provider.get_token_counting_info(model_name) == token_counting_info_from_model(model)
-        assert provider._gemini_transport is None
-    finally:
-        await provider.aclose()
-
-
-@pytest.mark.asyncio
-async def test_openrouter_priority_uses_request_local_endpoint(monkeypatch):
-    from agents.extensions.models.litellm_model import LitellmModel
-
-    import siada.entrypoint
-
+async def test_request_local_endpoint_preserves_gemini_protocol(monkeypatch):
     monkeypatch.setenv("BASE_URL", "https://gateway.test/v1beta")
-    monkeypatch.setattr(siada.entrypoint, "_configure_litellm", lambda: None)
     provider = DefaultProvider()
     model_name = "vendor-gemini-3.5-flash"
     try:
         assert isinstance(provider.get_model(model_name), GeminiModel)
         with provider.request_scope(base_url="https://openrouter.ai/api/v1", api_key="synthetic-key"):
             model = provider.get_model(model_name)
-            assert isinstance(model, LitellmModel)
-            assert model.model == f"openrouter/{model_name}"
+            assert isinstance(model, GeminiModel)
+            assert model.model == wire_model_name(model_name)
             assert provider.get_token_counting_info(model_name) == token_counting_info_from_model(model)
         assert isinstance(provider.get_model(model_name), GeminiModel)
         assert provider.get_token_counting_info(model_name).protocol == "gemini"

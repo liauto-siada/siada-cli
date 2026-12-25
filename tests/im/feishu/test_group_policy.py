@@ -112,35 +112,20 @@ class TestGroupPolicyAllowlist:
 
 
 class TestGroupPolicyRelayMode:
-    """Relay mode does not support group chat, should always reject."""
+    """The Gateway enforces group access in relay mode."""
 
-    def test_relay_always_rejects(self):
-        config = {
-            "lark": {
-                "access": {
-                    "group_policy": "open",
-                },
-            },
-        }
+    @pytest.mark.parametrize(
+        "config",
+        [
+            {"lark": {"access": {"group_policy": "disabled"}}},
+            {"lark": {"access": {"group_policy": "allowlist", "group_allow_from": ["oc_other"]}}},
+            {},
+        ],
+        ids=["disabled", "not-allowlisted", "no-config"],
+    )
+    def test_relay_does_not_apply_local_group_policy(self, config):
         ac = LarkAccessControl(config, mode="relay")
-        assert ac.check_group_access(_make_msg("oc_any")) is False
-
-    def test_relay_rejects_even_with_allowlist(self):
-        config = {
-            "lark": {
-                "access": {
-                    "group_policy": "allowlist",
-                    "group_allow_from": ["oc_any"],
-                },
-            },
-        }
-        ac = LarkAccessControl(config, mode="relay")
-        assert ac.check_group_access(_make_msg("oc_any")) is False
-
-    def test_relay_rejects_without_config(self):
-        config = {}
-        ac = LarkAccessControl(config, mode="relay")
-        assert ac.check_group_access(_make_msg("oc_any")) is False
+        assert ac.check_group_access(_make_msg("oc_any")) is True
 
 
 class TestGroupPolicyNoConfig:

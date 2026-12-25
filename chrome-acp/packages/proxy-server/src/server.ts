@@ -666,7 +666,7 @@ async function handleListSessions(
   // return every session on the machine, which is both noisy and slow.
   // Reference: Zed passes the connection's cwd to session/list.
   const effectiveParams = {
-    cwd: params.cwd ?? getClientCwd(ws),
+    cwd: expandHome(params.cwd ?? getClientCwd(ws)),
     cursor: params.cursor,
   };
 

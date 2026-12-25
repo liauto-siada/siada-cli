@@ -7,10 +7,9 @@ import tempfile
 import shutil
 import os
 
+from siada.tools.coder.file_operator import _edit_file
 from siada.tools.coder.observation.file_observation import FileEditObservation
 from siada.tools.coder.observation.observation import FileEditSource
-from openhands_aci.editor import OHEditor
-from openhands_aci.utils.diff import get_diff
 
 
 class MockCoderAgentContext:
@@ -25,97 +24,7 @@ class MockRunContextWrapper:
         self.context = context
 
 
-def _execute_file_editor(
-    editor: OHEditor,
-    command: str,
-    path: str,
-    file_text: str | None = None,
-    view_range: list[int] | None = None,
-    old_str: str | None = None,
-    new_str: str | None = None,
-    insert_line: int | str | None = None,
-    enable_linting: bool = False,
-) -> tuple[str, tuple[str | None, str | None]]:
-    """Execute file editor command and handle exceptions."""
-    from openhands_aci.editor import ToolResult, ToolError
-    
-    result = None
-
-    # Convert insert_line from string to int if needed
-    if insert_line is not None and isinstance(insert_line, str):
-        try:
-            insert_line = int(insert_line)
-        except ValueError:
-            return (
-                f"ERROR:\nInvalid insert_line value: '{insert_line}'. Expected an integer.",
-                (None, None),
-            )
-
-    try:
-        result = editor(
-            command=command,
-            path=path,
-            file_text=file_text,
-            view_range=view_range,
-            old_str=old_str,
-            new_str=new_str,
-            insert_line=insert_line,
-            enable_linting=enable_linting,
-        )
-    except ToolError as e:
-        result = ToolResult(error=e.message)
-    except TypeError as e:
-        # Handle unexpected arguments or type errors
-        return f'ERROR:\n{str(e)}', (None, None)
-
-    if result.error:
-        return f'ERROR:\n{result.error}', (None, None)
-
-    if not result.output:
-        return '', (None, None)
-
-    return result.output, (result.old_content, result.new_content)
-
-
-async def edit_direct(
-    context: MockRunContextWrapper, 
-    command: str,
-    path: str,
-    file_text: str | None = None,
-    old_str: str | None = None,
-    new_str: str | None = None,
-    insert_line: int | None = None,
-    view_range: list[int] | None = None
-):
-    """直接调用编辑逻辑，不通过装饰器"""
-    file_editor = OHEditor(workspace_root=context.context.root_dir)
-    result_str, (old_content, new_content) = _execute_file_editor(
-        file_editor,
-        command=command,
-        path=path,
-        file_text=file_text,
-        old_str=old_str,
-        new_str=new_str,
-        insert_line=insert_line,
-        view_range=view_range,
-        enable_linting=False,
-    )
-
-    return FileEditObservation(
-        content=result_str,
-        path=path,
-        old_content=old_str,
-        new_content=new_str,
-        impl_source=FileEditSource.OH_ACI,
-        diff=get_diff(
-            old_contents=old_content or '',
-            new_contents=new_content or '',
-            filepath=path,
-        ),
-    )
-
-
-class TestEditFunctionDirect(unittest.IsolatedAsyncioTestCase):
+class TestEditFunctionDirect(unittest.TestCase):
     """直接测试 edit 函数的核心逻辑"""
 
     def setUp(self):
@@ -139,12 +48,12 @@ class TestEditFunctionDirect(unittest.IsolatedAsyncioTestCase):
         with open(filepath, 'r', encoding='utf-8') as f:
             return f.read()
 
-    async def test_edit_create_file(self):
+    def test_edit_create_file(self):
         """测试创建新文件"""
         new_file_path = os.path.join(self.test_dir, "test_create.py")
         file_content = "def test(): pass"
         
-        result = await edit_direct(
+        result = _edit_file(
             context=self.context,
             command="create",
             path=new_file_path,
@@ -160,12 +69,12 @@ class TestEditFunctionDirect(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(actual_content, file_content)
         print("✓ 文件创建测试通过")
 
-    async def test_edit_str_replace(self):
+    def test_edit_str_replace(self):
         """测试字符串替换"""
         original_content = "def test(): pass"
         test_file = self._create_test_file("test_replace.py", original_content)
         
-        result = await edit_direct(
+        result = _edit_file(
             context=self.context,
             command="str_replace",
             path=test_file,
@@ -180,12 +89,12 @@ class TestEditFunctionDirect(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(new_content, "def test(): return True")
         print("✓ 字符串替换测试通过")
 
-    async def test_edit_insert(self):
+    def test_edit_insert(self):
         """测试插入内容"""
         original_content = "line 1\nline 2"
         test_file = self._create_test_file("test_insert.py", original_content)
         
-        result = await edit_direct(
+        result = _edit_file(
             context=self.context,
             command="insert",
             path=test_file,
