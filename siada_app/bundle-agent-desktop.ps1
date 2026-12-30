@@ -95,13 +95,21 @@ if (Test-Path $RustArchive) {
 }
 if ($NeedDownload) {
     $RustTemp = Join-Path $RustCacheDir ".download-$([guid]::NewGuid().ToString('N')).tar.xz"
+    $RustUrl = "$RustDistServer/dist/$RustRelease.tar.xz"
     $prevProgress = $ProgressPreference
     try {
         $ProgressPreference = "SilentlyContinue"
         Write-Host "Fetching Rust license archive ($RustRelease)..."
-        Invoke-WebRequest -UseBasicParsing -TimeoutSec 120 `
-            -Uri "$RustDistServer/dist/$RustRelease.tar.xz" `
-            -OutFile $RustTemp
+        # Prefer native curl.exe over PowerShell 5.1 Invoke-WebRequest for large (~80MB) downloads.
+        $CurlExe = Get-Command curl.exe -ErrorAction SilentlyContinue
+        if ($CurlExe) {
+            & $CurlExe.Source -fsSL --retry 3 --retry-delay 5 --max-time 180 $RustUrl -o $RustTemp
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to download $RustUrl (curl exit code $LASTEXITCODE)"
+            }
+        } else {
+            Invoke-WebRequest -UseBasicParsing -TimeoutSec 120 -Uri $RustUrl -OutFile $RustTemp
+        }
         $DownloadedSha = (Get-FileHash -Algorithm SHA256 -Path $RustTemp).Hash.ToLowerInvariant()
         if ($DownloadedSha -ne $RustSha256) {
             throw "Rust license archive SHA-256 mismatch: expected $RustSha256, got $DownloadedSha"
@@ -115,7 +123,10 @@ if ($NeedDownload) {
 
 $RustNoticesDir = Join-Path $LicensesDir "rust-1.89.0"
 New-Item -ItemType Directory -Force -Path $RustNoticesDir | Out-Null
-& tar -xf $RustArchive -C $RustNoticesDir --strip-components=5 `
+Write-Host "Extracting Rust license notices from $RustRelease..."
+$TarExe = Join-Path $env:SystemRoot "System32\tar.exe"
+if (-not (Test-Path $TarExe)) { $TarExe = "tar" }
+& $TarExe -xf $RustArchive -C $RustNoticesDir --strip-components=5 `
     "$RustRelease/rustc/share/doc/rust/COPYRIGHT-library.html" `
     "$RustRelease/rustc/share/doc/rust/licenses"
 if ($LASTEXITCODE -ne 0) {
