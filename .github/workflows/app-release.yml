@@ -1,6 +1,9 @@
 name: Build Desktop App platform packages
 
 on:
+  push:
+    branches:
+      - mac-app-install
   workflow_dispatch:
     inputs:
       tag:
@@ -43,7 +46,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ inputs.tag || github.ref_name }}
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -54,8 +57,8 @@ jobs:
         id: version
         shell: bash
         env:
-          RELEASE_TAG: ${{ inputs.tag }}
-          RELEASE_PUBLISH: ${{ inputs.publish }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          RELEASE_PUBLISH: ${{ inputs.publish || false }}
         run: |
           python - <<'PY'
           import os, re, tomllib
@@ -273,7 +276,7 @@ jobs:
             app-release/app-manifest.json
 
   publish:
-    if: ${{ inputs.publish }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
     needs: manifest
     runs-on: ubuntu-24.04
     permissions:
