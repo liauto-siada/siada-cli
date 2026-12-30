@@ -145,11 +145,7 @@ xcrun swiftc -swift-version 6 -parse-as-library -O \
   -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$plist" \
   "$source_dir/ConversationDictation.swift" -o "$contents/Helpers/siada-dictation"
 siada_codesign_target "$contents/Helpers/siada-dictation" --identifier "$bundle_id.dictation"
-if siada_codesign_is_adhoc; then
-  siada_codesign_target "$(dirname "$contents")"
-else
-  siada_codesign_target "$(dirname "$contents")" --entitlements "$source_dir/entitlements.mac.plist"
-fi
+siada_codesign_target "$(dirname "$contents")" --entitlements "$source_dir/entitlements.mac.plist"
 siada_codesign_verify_bundle "$(dirname "$contents")"
 /bin/mv "$(dirname "$contents")" "$output"
 printf '%s\n' "$output"

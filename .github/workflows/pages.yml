@@ -10,6 +10,8 @@ on:
       - 'scripts/build_website.py'
       - 'scripts/install-browser.sh'
       - 'scripts/install-browser.ps1'
+      - 'scripts/install-siada.sh'
+      - 'scripts/install-siada.ps1'
       - '.github/workflows/pages.yml'
 
 permissions:

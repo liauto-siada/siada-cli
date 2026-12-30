@@ -1,0 +1,295 @@
+name: Build Desktop App platform packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (e.g. v1.7.52 or v1.7.52rc1), or branch for a dry-run build
+        required: true
+        type: string
+      publish:
+        description: Upload verified packages to the GitHub Release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  ELECTRON_VERSION: "44.9.3"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            platform: macos-arm64
+            os_family: macos
+            electron_asset: electron-v44.9.3-darwin-arm64.zip
+            electron_sha256: 4af51382278d00291dfcda265eddd9bab6e98cebb09f46aadc8438bf606de162
+          - runner: macos-15-intel
+            platform: macos-x64
+            os_family: macos
+            electron_asset: electron-v44.9.3-darwin-x64.zip
+            electron_sha256: 451363b59bb7d2c1c9e0c4baa99106004eaabe724aa21a0c6b4c87469293531a
+          - runner: windows-2022
+            platform: windows-x64
+            os_family: windows
+            electron_asset: electron-v44.9.3-win32-x64.zip
+            electron_sha256: 41a1ffa0541cb0f2c9b9fe920dd2cef1793ad0ea2ada1a9582958880f4d1b23c
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify tag and CLI version
+        id: version
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_PUBLISH: ${{ inputs.publish }}
+        run: |
+          python - <<'PY'
+          import os, re, tomllib
+          with open("pyproject.toml", "rb") as f:
+              ver = tomllib.load(f)["tool"]["poetry"]["version"]
+          ref = os.environ["RELEASE_TAG"]
+          publish = os.environ["RELEASE_PUBLISH"].lower() == "true"
+          if publish or re.match(r"^v[0-9]", ref):
+              if not re.fullmatch(r"v\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?", ref):
+                  raise SystemExit(f"Invalid release tag format: {ref!r}")
+              if ref != f"v{ver}":
+                  raise SystemExit(f"Tag {ref!r} does not match pyproject.toml version {ver!r}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={ver}\n")
+          PY
+
+      - name: Install uv (macOS Voice standalone build)
+        if: matrix.os_family == 'macos'
+        shell: bash
+        run: |
+          if ! command -v uv >/dev/null 2>&1; then
+            curl -fsSL https://astral.sh/uv/install.sh | sh
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Build and package macOS Desktop App
+        if: matrix.os_family == 'macos'
+        shell: bash
+        env:
+          CLI_VERSION: ${{ steps.version.outputs.version }}
+          PLATFORM_TAG: ${{ matrix.platform }}
+          ELECTRON_ASSET: ${{ matrix.electron_asset }}
+          ELECTRON_SHA256: ${{ matrix.electron_sha256 }}
+        run: |
+          set -euo pipefail
+          work_dir="$RUNNER_TEMP/siada-app-$PLATFORM_TAG"
+          mkdir -p "$work_dir/runtime" "$work_dir/out" "dist-app"
+
+          electron_zip="$work_dir/$ELECTRON_ASSET"
+          curl -fsSL --retry 3 --retry-delay 5 \
+            "https://github.com/electron/electron/releases/download/v${ELECTRON_VERSION}/${ELECTRON_ASSET}" \
+            -o "$electron_zip"
+          actual_sha="$(shasum -a 256 "$electron_zip" | awk '{print $1}')"
+          if [ "$actual_sha" != "$ELECTRON_SHA256" ]; then
+            echo "Electron SHA-256 mismatch: expected $ELECTRON_SHA256, got $actual_sha" >&2
+            exit 1
+          fi
+          ditto -x -k "$electron_zip" "$work_dir/runtime"
+
+          bash siada_app/build-macos.sh "$work_dir/runtime/Electron.app" "" Siada "" "$work_dir/out"
+
+          archive_name="siada-desktop-${CLI_VERSION}-${PLATFORM_TAG}.zip"
+          archive_path="dist-app/${archive_name}"
+          ditto -c -k --keepParent "$work_dir/out/Siada.app" "$archive_path"
+          archive_sha="$(shasum -a 256 "$archive_path" | awk '{print $1}')"
+
+          python - "$PLATFORM_TAG" "$archive_name" "$archive_sha" "$CLI_VERSION" "$ELECTRON_VERSION" <<'PY'
+          import json, sys
+          platform_tag, filename, sha256, version, electron_version = sys.argv[1:]
+          fragment = {
+              "version": version,
+              "electron_version": electron_version,
+              "platform": platform_tag,
+              "filename": filename,
+              "sha256": sha256,
+          }
+          with open(f"dist-app/app-manifest-{platform_tag}.json", "w", encoding="utf-8") as f:
+              json.dump(fragment, f, indent=2)
+              f.write("\n")
+          PY
+
+      - name: Build and package Windows Desktop App
+        if: matrix.os_family == 'windows'
+        shell: pwsh
+        env:
+          CLI_VERSION: ${{ steps.version.outputs.version }}
+          PLATFORM_TAG: ${{ matrix.platform }}
+          ELECTRON_ASSET: ${{ matrix.electron_asset }}
+          ELECTRON_SHA256: ${{ matrix.electron_sha256 }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $workDir = Join-Path $env:RUNNER_TEMP "siada-app-$env:PLATFORM_TAG"
+          $runtimeDir = Join-Path $workDir "runtime"
+          $outDir = Join-Path $workDir "out"
+          New-Item -ItemType Directory -Force -Path $runtimeDir, $outDir, "dist-app" | Out-Null
+
+          $electronZip = Join-Path $workDir $env:ELECTRON_ASSET
+          $electronUrl = "https://github.com/electron/electron/releases/download/v$env:ELECTRON_VERSION/$env:ELECTRON_ASSET"
+          Invoke-WebRequest -UseBasicParsing -Uri $electronUrl -OutFile $electronZip
+          $actualSha = (Get-FileHash -Algorithm SHA256 $electronZip).Hash.ToLowerInvariant()
+          if ($actualSha -ne $env:ELECTRON_SHA256) {
+              throw "Electron SHA-256 mismatch: expected $env:ELECTRON_SHA256, got $actualSha"
+          }
+          Expand-Archive -Path $electronZip -DestinationPath $runtimeDir -Force
+
+          & pwsh -NoProfile -ExecutionPolicy Bypass -File siada_app/build-windows.ps1 `
+              -RuntimeDir $runtimeDir -AppName Siada -OutputParent $outDir -Arch x64
+          if ($LASTEXITCODE -ne 0) { throw "build-windows.ps1 failed with exit code $LASTEXITCODE" }
+
+          $archiveName = "siada-desktop-$env:CLI_VERSION-$env:PLATFORM_TAG.zip"
+          $archivePath = Join-Path (Resolve-Path "dist-app") $archiveName
+          @'
+          import hashlib, json, sys, zipfile
+          from pathlib import Path
+
+          out_dir, archive_path, platform_tag, filename, version, electron_version = sys.argv[1:]
+          app_root = Path(out_dir) / "Siada"
+          if not (app_root / "Siada.exe").is_file():
+              raise SystemExit(f"Missing Siada.exe in {app_root}")
+
+          with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for path in sorted(app_root.rglob("*")):
+                  rel = path.relative_to(Path(out_dir)).as_posix()
+                  if path.is_dir():
+                      continue
+                  zf.write(path, rel)
+
+          digest = hashlib.sha256()
+          with open(archive_path, "rb") as f:
+              for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                  digest.update(chunk)
+
+          fragment = {
+              "version": version,
+              "electron_version": electron_version,
+              "platform": platform_tag,
+              "filename": filename,
+              "sha256": digest.hexdigest(),
+          }
+          with open(f"dist-app/app-manifest-{platform_tag}.json", "w", encoding="utf-8") as f:
+              json.dump(fragment, f, indent=2)
+              f.write("\n")
+          '@ | python - "$outDir" "$archivePath" "$env:PLATFORM_TAG" "$archiveName" "$env:CLI_VERSION" "$env:ELECTRON_VERSION"
+          if ($LASTEXITCODE -ne 0) { throw "Windows archive packaging failed with exit code $LASTEXITCODE" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-${{ matrix.platform }}
+          path: |
+            dist-app/siada-desktop-*.zip
+            dist-app/app-manifest-${{ matrix.platform }}.json
+          if-no-files-found: error
+
+  manifest:
+    needs: build
+    runs-on: ubuntu-24.04
+    outputs:
+      prerelease: ${{ steps.merge.outputs.prerelease }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: app-*
+          path: app-release
+          merge-multiple: true
+      - name: Merge and verify platform manifests
+        id: merge
+        run: |
+          python - <<'PY'
+          import hashlib, json, os, re
+          from pathlib import Path
+
+          release_dir = Path("app-release")
+          fragments = sorted(release_dir.glob("app-manifest-*.json"))
+          if not fragments:
+              raise SystemExit("No platform manifest fragments found.")
+
+          version = None
+          electron_version = None
+          platforms = {}
+          for frag_path in fragments:
+              data = json.loads(frag_path.read_text(encoding="utf-8"))
+              if version is None:
+                  version = data["version"]
+                  electron_version = data["electron_version"]
+              elif data["version"] != version or data["electron_version"] != electron_version:
+                  raise SystemExit("Mismatched version or electron_version across platform fragments.")
+
+              archive = release_dir / data["filename"]
+              if not archive.is_file():
+                  raise SystemExit(f"Missing archive {archive}")
+              digest = hashlib.sha256()
+              with archive.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      digest.update(chunk)
+              actual = digest.hexdigest()
+              if actual != data["sha256"]:
+                  raise SystemExit(f"SHA-256 mismatch for {archive}: expected {data['sha256']}, got {actual}")
+
+              platforms[data["platform"]] = {
+                  "filename": data["filename"],
+                  "sha256": actual,
+              }
+
+          manifest = {
+              "schema_version": 1,
+              "version": version,
+              "electron_version": electron_version,
+              "platforms": dict(sorted(platforms.items())),
+          }
+          (release_dir / "app-manifest.json").write_text(
+              json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+          )
+          is_prerelease = bool(re.search(r"(a|b|rc)\d+$", version))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"prerelease={'true' if is_prerelease else 'false'}\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-release
+          path: |
+            app-release/siada-desktop-*.zip
+            app-release/app-manifest.json
+
+  publish:
+    if: ${{ inputs.publish }}
+    needs: manifest
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    environment: app-release
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: app-release
+          path: app-release
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          prerelease: ${{ needs.manifest.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.manifest.outputs.prerelease == 'true' && 'false' || 'legacy' }}
+          files: |
+            app-release/siada-desktop-*.zip
+            app-release/app-manifest.json
+          fail_on_unmatched_files: true
