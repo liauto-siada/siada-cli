@@ -43,6 +43,7 @@ jobs:
             electron_asset: electron-v44.9.3-win32-x64.zip
             electron_sha256: 41a1ffa0541cb0f2c9b9fe920dd2cef1793ad0ea2ada1a9582958880f4d1b23c
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
@@ -140,6 +141,7 @@ jobs:
           ELECTRON_SHA256: ${{ matrix.electron_sha256 }}
         run: |
           $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
           $workDir = Join-Path $env:RUNNER_TEMP "siada-app-$env:PLATFORM_TAG"
           $runtimeDir = Join-Path $workDir "runtime"
           $outDir = Join-Path $workDir "out"
@@ -147,14 +149,16 @@ jobs:
 
           $electronZip = Join-Path $workDir $env:ELECTRON_ASSET
           $electronUrl = "https://github.com/electron/electron/releases/download/v$env:ELECTRON_VERSION/$env:ELECTRON_ASSET"
-          Invoke-WebRequest -UseBasicParsing -Uri $electronUrl -OutFile $electronZip
+          & curl.exe -fsSL --retry 3 --retry-delay 5 --max-time 300 $electronUrl -o $electronZip
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download $electronUrl (exit code $LASTEXITCODE)" }
           $actualSha = (Get-FileHash -Algorithm SHA256 $electronZip).Hash.ToLowerInvariant()
           if ($actualSha -ne $env:ELECTRON_SHA256) {
               throw "Electron SHA-256 mismatch: expected $env:ELECTRON_SHA256, got $actualSha"
           }
-          Expand-Archive -Path $electronZip -DestinationPath $runtimeDir -Force
+          & tar -xf $electronZip -C $runtimeDir
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract $electronZip (exit code $LASTEXITCODE)" }
 
-          & pwsh -NoProfile -ExecutionPolicy Bypass -File siada_app/build-windows.ps1 `
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File siada_app/build-windows.ps1 `
               -RuntimeDir $runtimeDir -AppName Siada -OutputParent $outDir -Arch x64
           if ($LASTEXITCODE -ne 0) { throw "build-windows.ps1 failed with exit code $LASTEXITCODE" }
 

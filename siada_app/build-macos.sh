@@ -40,7 +40,8 @@ for helper in "$contents/Frameworks/$runtime_name Helper"*.app; do
   helper_name="$(basename "$helper" .app)"
   branded_name="Siada${helper_name#"$runtime_name"}"
   helper_plist="$helper/Contents/Info.plist"
-  helper_executable="$(plutil -extract CFBundleExecutable raw "$helper_plist" 2>/dev/null || printf '%s' "$helper_name")"
+  # macOS plutil writes missing-key errors to stdout; assign fallback outside $() to avoid capturing error text.
+  helper_executable="$(plutil -extract CFBundleExecutable raw "$helper_plist" 2>/dev/null)" || helper_executable="$helper_name"
   if [[ "$helper_executable" != "$branded_name" ]]; then
     mv "$helper/Contents/MacOS/$helper_executable" "$helper/Contents/MacOS/$branded_name"
   fi
