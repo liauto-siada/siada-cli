@@ -43,7 +43,7 @@ jobs:
             electron_asset: electron-v44.9.3-win32-x64.zip
             electron_sha256: 41a1ffa0541cb0f2c9b9fe920dd2cef1793ad0ea2ada1a9582958880f4d1b23c
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:

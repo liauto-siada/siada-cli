@@ -124,11 +124,57 @@ if ($NeedDownload) {
 $RustNoticesDir = Join-Path $LicensesDir "rust-1.89.0"
 New-Item -ItemType Directory -Force -Path $RustNoticesDir | Out-Null
 Write-Host "Extracting Rust license notices from $RustRelease..."
-$TarExe = Join-Path $env:SystemRoot "System32\tar.exe"
-if (-not (Test-Path $TarExe)) { $TarExe = "tar" }
-& $TarExe -xf $RustArchive -C $RustNoticesDir --strip-components=5 `
-    "$RustRelease/rustc/share/doc/rust/COPYRIGHT-library.html" `
-    "$RustRelease/rustc/share/doc/rust/licenses"
-if ($LASTEXITCODE -ne 0) {
-    throw "Failed to extract Rust license notices from $RustArchive"
+# Windows Server 2022's built-in bsdtar can hang on large multi-stream .tar.xz archives;
+# prefer Python's built-in lzma/tarfile when available.
+$PythonExe = Get-Command python.exe -ErrorAction SilentlyContinue
+if (-not $PythonExe) { $PythonExe = Get-Command python -ErrorAction SilentlyContinue }
+if ($PythonExe) {
+    $ExtractScript = @'
+import os, shutil, sys, tarfile
+from pathlib import Path
+
+archive_path, dest_dir, rust_release = sys.argv[1:4]
+dest = Path(dest_dir)
+file_target = f"{rust_release}/rustc/share/doc/rust/COPYRIGHT-library.html"
+dir_prefix = f"{rust_release}/rustc/share/doc/rust/licenses/"
+extracted = 0
+
+with tarfile.open(archive_path, "r:xz") as tf:
+    for member in tf:
+        name = member.name.lstrip("./")
+        if name == file_target and member.isfile():
+            out = dest / "COPYRIGHT-library.html"
+            with tf.extractfile(member) as src, out.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+            extracted += 1
+        elif name.startswith(dir_prefix):
+            rel = name[len(dir_prefix):]
+            if not rel or ".." in Path(rel).parts:
+                continue
+            out = dest / "licenses" / Path(*rel.split("/"))
+            if member.isdir():
+                out.mkdir(parents=True, exist_ok=True)
+            elif member.isfile():
+                out.parent.mkdir(parents=True, exist_ok=True)
+                with tf.extractfile(member) as src, out.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                extracted += 1
+
+if extracted == 0:
+    raise SystemExit("No Rust license notices found in archive")
+print(f"Extracted {extracted} Rust license notice files.")
+'@
+    $ExtractScript | & $PythonExe.Source - $RustArchive $RustNoticesDir $RustRelease
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to extract Rust license notices from $RustArchive using Python tarfile"
+    }
+} else {
+    $TarExe = Join-Path $env:SystemRoot "System32\tar.exe"
+    if (-not (Test-Path $TarExe)) { $TarExe = "tar" }
+    & $TarExe -xf $RustArchive -C $RustNoticesDir --strip-components=5 `
+        "$RustRelease/rustc/share/doc/rust/COPYRIGHT-library.html" `
+        "$RustRelease/rustc/share/doc/rust/licenses"
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to extract Rust license notices from $RustArchive"
+    }
 }
